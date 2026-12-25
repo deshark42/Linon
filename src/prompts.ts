@@ -1,0 +1,65 @@
+export const prompts = {
+  system: [
+    'Context compression:',
+    '- Compress finished work proactively with `compress`, keeping user preferences, decisions and their reasons, pending work, and useful identifiers or references.',
+    '- Write each summary yourself; no template is required.',
+    '- Merge adjacent summaries only at the same level, starting with the first available pair.',
+    '- Treat reminders as suggestions and retrieve original context on demand with `decompress` or `search_context`.',
+  ].join('\n'),
+  compress: [
+    'Compress completed context into a summary node and return its node id.',
+    '',
+    '- String source: replace a contiguous run of completed events with a level-1 leaf. Use "E0" for one event or "E0-5" for a range. The run must begin at the next compressible event; skipping events fails.',
+    '- Array source: merge exactly two visible, adjacent nodes at the same level, for example ["N0", "N1"]. The merged parent replaces both summaries.',
+    '',
+    'The summary replaces the source in later context. Write it yourself; no template is required.',
+  ].join('\n'),
+  decompress:
+    'Restore compressed context by id. A parent node id returns its two child summaries; a leaf node id returns its original events. An event id or range returns the original messages in order. Use search_context if you do not know which id to read.',
+  search:
+    'Search original events and all summaries, including summaries hidden inside merged nodes, for a literal keyword. Matches are case-sensitive. Results are newest first, up to 10 per page, each with its E or N id and a truncated snippet; decompress by id to read more.',
+  status:
+    'Show context token usage, visible summary count, and the next event available for compression. Uses the same <context-reminder> format as automatic reminders.',
+  source:
+    'Source to compress: an event range ("E0" or "E0-5") starting at the next compressible event, or exactly two visible adjacent same-level node ids such as ["N0", "N1"].',
+  summary:
+    'Summary replacing that range or node pair in later context. Write it yourself; there is no template or length limit.',
+  target:
+    'Target to restore: a node id ("N0" or "N0-1"), or an event id or range ("E5" or "E5-9").',
+  keyword: 'Literal keyword to find (case-sensitive).',
+  page: 'Page number starting at 1; each page returns up to 10 results.',
+  expired: 'This status is stale after a later compression. Call context_status for current values.',
+  blocked: 'Native context compaction is disabled; use the compress tool instead.',
+  success: (id: string): string => `Compressed into summary ${id}.`,
+  reference: (id: string): string => `Summary ${id}.`,
+  error: (detail: string): string => `Context error: ${detail}`,
+  contextLabel: 'Context:',
+  tokenUnit: 'tokens',
+  visibleSummariesLabel: 'Visible summaries:',
+  nextEventLabel: 'Next compressible event:',
+  hint: 'Consider compressing completed work.',
+  noResults: 'No matching context found.',
+  errors: {
+    anchorMissing: 'Cannot locate the current response; anchor id:',
+    summaryType: 'Summary must be a string.',
+    invalidRange: 'Invalid event range:',
+    notBeforeAnchor: 'Range must come before the current response:',
+    overlap: 'Range overlaps an already compressed event:',
+    sourceType: 'Source must be an event range string or an array of two visible node ids.',
+    mergeShape: 'Merging requires exactly two node ids.',
+    notVisible: 'Both nodes must be currently visible.',
+    notAdjacent: 'The nodes must be adjacent in context order.',
+    levelMismatch: 'Only nodes at the same level can be merged.',
+    metadata: 'Cannot resolve the leaf ranges; node metadata is incomplete.',
+    persist: 'Could not save summary',
+    emptyTarget: 'Decompress target is empty; provide a node id or event range.',
+    missingChildren: 'Missing child summaries for node',
+    unknownNode: 'Unknown summary node:',
+    invalidTarget:
+      'Expected a node id (for example "N0" or "N0-1") or an event id or range (for example "E5" or "E5-9"), got',
+    emptyKeyword: 'Search keyword is empty.',
+    page: 'Page must be a positive integer.',
+    gap: 'Cannot skip events; next compressible event is',
+    outsideBranch: 'Event range is outside the current branch:',
+  },
+};

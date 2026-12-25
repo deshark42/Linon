@@ -1,9 +1,25 @@
 {
+  "name": "omp-context-tree",
+  "version": "0.1.0",
+  "private": true,
   "type": "module",
+  "description": "Binary summary tree context compression for omp",
+  "omp": {
+    "extensions": [
+      "./src/omp/index.ts"
+    ]
+  },
   "scripts": {
     "verify": "npm run verify-agent-note-classification && npm run verify-agent-note-format && npm run verify-archived-agent-notes",
     "verify-agent-note-classification": "node scripts/verify-agent-note-classification.ts",
     "verify-agent-note-format": "node scripts/verify-agent-note-format.ts",
-    "verify-archived-agent-notes": "node scripts/verify-archived-agent-notes.ts"
+    "verify-archived-agent-notes": "node scripts/verify-archived-agent-notes.ts",
+    "typecheck": "tsc --noEmit",
+    "test": "bun test"
+  },
+  "devDependencies": {
+    "@oh-my-pi/pi-coding-agent": "19.8.12",
+    "@types/bun": "1.4.4",
+    "typescript": "5.9.3"
   }
 }

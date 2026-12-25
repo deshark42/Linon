@@ -1,0 +1,141 @@
+import type { ImageContent } from "@oh-my-pi/pi-ai";
+import type { AgentToolResult, ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
+import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import type { State } from "../core.ts";
+import { decompress, searchContext, status, type CompressResult, type HistoryEvent, type Operation } from "../core.ts";
+import { prompts } from "../prompts.ts";
+import { imagesForEvents } from "./media.ts";
+
+export interface QuerySnapshot {
+  /** Branch entries before the invoking assistant response; their ids are `event.ids`. */
+  entries: SessionEntry[];
+  events: HistoryEvent[];
+  ops: Operation[];
+  state: State;
+}
+
+export interface ToolHost {
+  snapshot(callId: string, ctx: ExtensionContext): Promise<QuerySnapshot>;
+  compress(
+    callId: string,
+    source: unknown,
+    summary: unknown,
+    signal: AbortSignal | undefined,
+    ctx: ExtensionContext,
+  ): Promise<CompressResult>;
+}
+
+type ToolResult = AgentToolResult<unknown>;
+
+function textResult(
+  text: string,
+  details?: unknown,
+  isError = false,
+  images: readonly ImageContent[] = [],
+): ToolResult {
+  return {
+    content: [{ type: "text", text }, ...images],
+    ...(details === undefined ? {} : { details }),
+    ...(isError ? { isError: true } : {}),
+  };
+}
+
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : prompts.error(String(error));
+}
+
+function failure(error: unknown): ToolResult {
+  const text = errorText(error);
+  return textResult(text, { error: text }, true);
+}
+
+export function registerTools(pi: ExtensionAPI, host: ToolHost): void {
+  const z = pi.zod;
+  const compressParameters = z.object({
+    source: z
+      .union([z.string(), z.array(z.string())])
+      .describe(prompts.source),
+    summary: z.string().describe(prompts.summary),
+  });
+  const decompressParameters = z.object({
+    target: z.string().describe(prompts.target),
+  });
+  const searchParameters = z.object({
+    keyword: z.string().describe(prompts.keyword),
+    page: z.number().int().positive().optional().describe(prompts.page),
+  });
+  const statusParameters = z.object({});
+
+  pi.registerTool<typeof compressParameters>({
+    name: "compress",
+    label: "Compress context",
+    description: prompts.compress,
+    loadMode: "essential",
+    approval: "write",
+    parameters: compressParameters,
+    async execute(toolCallId, params, signal, _onUpdate, ctx) {
+      try {
+        const result = await host.compress(toolCallId, params.source, params.summary, signal, ctx);
+        if ("error" in result) return textResult(result.error, { error: result.error }, true);
+        return textResult(prompts.success(result.node.id), { node: result.node.id });
+      } catch (error) {
+        return failure(error);
+      }
+    },
+  });
+
+  pi.registerTool<typeof decompressParameters>({
+    name: "decompress",
+    label: "Decompress context",
+    description: prompts.decompress,
+    loadMode: "essential",
+    approval: "read",
+    parameters: decompressParameters,
+    async execute(toolCallId, params, _signal, _onUpdate, ctx) {
+      try {
+        const snapshot = await host.snapshot(toolCallId, ctx);
+        const produced: HistoryEvent[] = [];
+        const text = decompress(snapshot.state, snapshot.events, params.target, (event) => {
+          produced.push(event);
+        });
+        return textResult(text, undefined, false, imagesForEvents(produced, snapshot.entries));
+      } catch (error) {
+        return failure(error);
+      }
+    },
+  });
+
+  pi.registerTool<typeof searchParameters>({
+    name: "search_context",
+    label: "Search context",
+    description: prompts.search,
+    loadMode: "essential",
+    approval: "read",
+    parameters: searchParameters,
+    async execute(toolCallId, params, _signal, _onUpdate, ctx) {
+      try {
+        const snapshot = await host.snapshot(toolCallId, ctx);
+        return textResult(searchContext(snapshot.state, snapshot.events, params.keyword, params.page));
+      } catch (error) {
+        return failure(error);
+      }
+    },
+  });
+
+  pi.registerTool<typeof statusParameters>({
+    name: "context_status",
+    label: "Context status",
+    description: prompts.status,
+    loadMode: "essential",
+    approval: "read",
+    parameters: statusParameters,
+    async execute(toolCallId, _params, _signal, _onUpdate, ctx) {
+      try {
+        const snapshot = await host.snapshot(toolCallId, ctx);
+        return textResult(status(snapshot.state));
+      } catch (error) {
+        return failure(error);
+      }
+    },
+  });
+}

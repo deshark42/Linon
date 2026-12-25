@@ -1,60 +1,105 @@
-# Agent Notes
+# omp-context-tree
 
-Agent Note 是 agent 编写的 RFC 式文档，记录一项长期决策背后的理由和被否决的备选方案。
+omp 的上下文压缩插件：用二叉树摘要替代 omp 原生压缩，让 Agent 主动压缩已完成的工作，并按需逐层取回原文。仓库同时用 Agent Notes 记录实现背后的长期决策。
 
-本仓库把 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)（DSH）的 Agent Notes 系统整理成模板，供其他代码项目引入。契约见 [`.agents/notes/README.md`](.agents/notes/README.md)。
+设计与实现记录：
 
-相比 DSH 原版，这里删去了 DSH 专用内容（包路径、pnpm/run-gates、GH stack，技能去 `dsh-` 前缀），改用 `npm run verify` 聚合门禁，只保留中文契约，根 `AGENTS.md` 重写为中立版本。
+- [二叉摘要树](.agents/notes/implemented/architecture/2026-12-22-binary-summary-tree.md)
+- [omp 上下文适配](.agents/notes/implemented/architecture/2026-12-24-omp-context-adapter.md)
 
-## 模板包含
+## 快速开始
 
-```text
-AGENTS.md       agent 指令：契约指针、命令、检查选择
-.agents/notes/  笔记树、契约与生命周期/类别说明
-.agents/skills/ 归档工作流、推送前检查选择策略
-scripts/        门禁：笔记路径/类别、头部/章节、封存归档
-package.json    npm run verify 聚合脚本，每个门禁一个脚本
+需要 Bun 1.4.4 或更新版本，以及 omp 19.8.12。在本仓库的 checkout 中先安装依赖：
+
+```sh
+bun install --frozen-lockfile
 ```
 
-笔记路径为 `{lifecycle}/{class}/yyyy-mm-dd-topic-title.md`：
+`bun install` 不是可选的准备步骤。插件在运行时使用 `@oh-my-pi/pi-coding-agent` 的子路径导入（设置注册表、会话历史辅助函数等）；omp 会优先把这类导入解析到宿主自带的 SDK，编译版 omp 找不到宿主文件时会回退到 checkout 的 `node_modules`，所以依赖目录必须存在。入口由 `package.json` 的 `omp.extensions` 指向 `./src/omp/index.ts`，无需构建。
 
-- `proposed/` —— 实施前评审中的提案。
-- `implemented/` —— 已交付的决策，并与代码事实保持同步。
-- `rejected/` —— 被否决的提案；仅当其理由仍能阻止一个诱人的错误时保留。
-- `archived/{class}/` —— 已封存的 implemented 笔记；永久冻结，记录在 `manifest.json`。
+选择一种方式加载入口：
 
-## 使用方法
+```sh
+omp -e ./src/omp/index.ts          # 仅本次命令
+omp plugin install <本仓库路径>     # 链接 checkout，之后启动的会话可用
+```
 
-有两种方式：
+`omp plugin install` 对本地路径按链接方式注册，不复制源码；改动 `src/` 后新会话直接生效。移除用 `omp plugin uninstall omp-context-tree`。
 
-1. **从模板新建仓库**：点击 **Use this template** → **Create a new repository**，或直接访问 [github.com/deshark42/agent-notes/generate](https://github.com/deshark42/agent-notes/generate)，得到一个包含完整 Agent Notes 系统的新仓库。
-2. **复制到已有仓库**：把本仓库的所有文件复制进目标仓库；目标仓库已有 `README.md` 或 `AGENTS.md` 时合并内容，不要直接覆盖。
+支持的安装形态是上述 checkout 链接安装。本包为 `private`，不发布到 npm，也不支持 npm/git 打包安装：打包产物不会包含 devDependencies，编译版 omp 的 SDK 子路径回退将无法工作。
 
-完成后：
+支持目标是终端 TUI 主会话。启用时它在当前会话内关闭 omp 原生压缩，并拦截交互式输入中会改写历史的命令。
 
-1. 重写 `AGENTS.md` 的开头段落，描述目标项目；把本 README 替换为目标项目自己的说明。
-2. 运行 `npm run verify`。需要 Node 22.18 或更新版本，因为门禁直接执行 TypeScript。
-3. 随着项目出现自己的检查，扩展 `.agents/skills/pre-push-checks/SKILL.md` 的改动范围表格，并在项目具备 CI 后接入。
+## 关闭原生压缩
+
+关闭只发生在当前会话，使用运行时 settings 覆盖，不写入全局或项目配置：
+
+- `compaction.enabled`
+- `compaction.idleEnabled`
+- `compaction.asyncEnabled`
+- `compaction.midTurnEnabled`
+- `compaction.supersedeReads`
+- `compaction.dropUseless`
+- `compaction.remoteStreamingV2Enabled`
+- `compaction.experimentalContextManagement`
+- `branchSummary.enabled`
+
+达到原生压缩阈值、空闲或上下文溢出时，omp 都不会自动压缩，也不会剪枝旧工具结果。插件还会拦截交互式输入中的 `/compact`（含各模式）、`/shake` 和用于压缩的 `/handoff`；`/handoff --local` 仍会导出文件。仍经过 `session_before_compact` 钩子的原生压缩请求会被取消。
+
+## 工具与编号
+
+启用后，主会话提供四个工具：
+
+- `compress({ source, summary })` —— `source` 是连续事件范围字符串（如 `"E0-5"`）或两个相邻同级节点的编号数组（如 `["N0", "N1"]`），`summary` 由 Agent 撰写；成功结果包含生成的节点编号。
+- `decompress({ target })` —— `target` 是节点编号（`"N0-1"`）、事件编号（`"E5"`）或事件范围（`"E5-8"`），返回摘要或原文。
+- `search_context({ keyword, page? })` —— 在原文和各级摘要中按字面匹配关键词，`page` 可选页码。
+- `context_status()` —— 查询上下文用量、可见摘要数量和下一次压缩的起始事件。
+
+事件按当前分支的会话顺序编号 `E0`、`E1`……，叶子节点按创建顺序编号 `N0`、`N1`……，父节点用覆盖的首尾叶子命名（例如 `N0-1`）。叶子只能从上一片叶子之后连续创建；父节点只能合并两个当前可见、相邻且同级的节点。摘要树没有深度上限，原始会话消息只有 omp 保存的一份，插件只记录事件到原生记录的映射。
+
+新增叶子使可见摘要达到 16 份且存在相邻同级节点，或上下文用量达到阈值时，插件注入 `<context-reminder>`。长度提醒从 96,000 tokens 开始，每 16,000 tokens 一档；每次成功压缩后，按首次反映结果的用量重新选择下一档。提醒只是建议，Agent 可以按任务进度决定何时压缩。
+
+## CLI 限制
+
+- 支持目标是终端 TUI 主会话，ACP、RPC、SDK 等入口未作为支持目标。显式加载到 print、SDK 等入口时扩展钩子仍可能运行，但原生斜杠命令的拦截只对交互式输入生效。
+- Plan Mode 的 `Approve and compact context`、其他扩展直接调用的 `ctx.compact()` 和 `session.shake()` 可以绕过插件拦截。
+- Agent 持续忽略提醒时，下一次请求仍可能超出模型上下文窗口。
+- 日期和工作目录提醒、原生历史重放依赖 omp 19.8.12 的记录与 payload 结构；无法匹配来源的消息会原样透传、不标编号。
+
+## 数据与清理
+
+每个会话的压缩状态保存在该会话对应的 artifacts 目录中的 `context.sqlite`（例如 `abc.jsonl` 对应 `abc/context.sqlite`），其中只有事件映射、摘要和节点关系。通过 omp 删除会话会一并删除该目录。
+
+直接从文件系统删除会话时，插件在下次 `session_start` 扫描并清理仅带本插件标记、且同名 `.jsonl` 与 `.jsonl.gz` 都不存在的数据库及其辅助文件；归档为 `.jsonl.gz`、正在迁移的目录和其他文件不会被删除。
+
+数据库丢失或损坏后不会从 session 重建压缩状态，插件也不会写入不属于它的数据库。
+
+## Agent Notes
+
+Agent Note 是 agent 编写的 RFC 式文档，记录一项长期决策背后的理由和被否决的备选方案。契约见 [`.agents/notes/README.md`](.agents/notes/README.md)；归档和推送前检查分别遵循 [`.agents/skills/archive-agent-notes/SKILL.md`](.agents/skills/archive-agent-notes/SKILL.md) 与 [`.agents/skills/pre-push-checks/SKILL.md`](.agents/skills/pre-push-checks/SKILL.md)。
+
+## 仓库结构
+
+```text
+AGENTS.md        agent 指令：契约指针、命令与检查选择
+.agents/         Agent Notes 契约、笔记树与技能
+scripts/         笔记门禁：路径/类别、头部/章节、封存归档
+src/             插件源码：压缩核心、存储与 omp 适配
+tests/           bun:test 单元与集成测试
+package.json     插件入口、依赖、bun test/typecheck 与 npm run verify 聚合
+tsconfig.json    src 与 tests 的严格类型检查配置
+```
 
 ## 命令
 
 ```sh
-npm run verify   # 全部门禁：路径/类别、头部/章节、封存归档
+bun install --frozen-lockfile # 安装依赖：运行时 SDK 子路径、TypeScript、Bun 类型
+bun run typecheck             # src 与 tests 的严格类型检查
+bun test                      # 单元测试与集成测试
+npm run verify                # 全部门禁：路径/类别、头部/章节、封存归档
 ```
 
 - `npm run verify-agent-note-classification` —— 笔记路径与类别。
 - `npm run verify-agent-note-format` —— 笔记头部与必需章节。
 - `npm run verify-archived-agent-notes` —— 封闭归档树、元数据与仅追加的 manifest。
 - `npm run verify-archived-agent-notes -- --write` —— 归档后把新的封存记录追加到 `.agents/notes/archived/manifest.json`；不要手改该文件。
-
-## 编写与归档
-
-写笔记前先读契约：[何时需要写一份](.agents/notes/README.md#when-to-write-one)、[分类](.agents/notes/README.md#classification)、[文件格式](.agents/notes/README.md#the-file-format)。
-
-归档遵循 [`.agents/skills/archive-agent-notes/SKILL.md`](.agents/skills/archive-agent-notes/SKILL.md)，最后执行 `--write` 和 `npm run verify`。归档后的笔记永久冻结；不要编辑、移动或删除，也不要将其视为当前行为的权威依据。
-
-推送前遵循 [`.agents/skills/pre-push-checks/SKILL.md`](.agents/skills/pre-push-checks/SKILL.md)，只选择覆盖本次改动的检查，并只报告实际执行过的命令。
-
-## 维护本模板
-
-Agent Notes 系统从 deepseek-harness vendor 而来。`source` 分支按上游路径保存上游原文；`master` 保存模板适配。同步时，先把新的上游文件 vendor 到 `source`，再把 `source` merge 进 `master`，然后单独提交重新应用适配。不要直接编辑 `source` 上的上游副本。
