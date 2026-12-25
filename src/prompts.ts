@@ -1,33 +1,38 @@
+export const mergeThreshold = 16;
+
 export const prompts = {
   system: [
-    'Context compression:',
-    '- Compress finished work proactively with `compress`, keeping user preferences, decisions and their reasons, pending work, and useful identifiers or references.',
-    '- Write each summary yourself; no template is required.',
-    '- Merge adjacent summaries only at the same level, starting with the first available pair.',
-    '- Treat reminders as suggestions and retrieve original context on demand with `decompress` or `search_context`.',
-  ].join('\n'),
+    '# Context Management',
+    'Manage your context to maintain continuity, accuracy, and coherence throughout long-running conversations.',
+    'Adapt your compression strategy to the nature of the conversation.',
+    'Preserve the information necessary to continue the interaction naturally and consistently, even after repeated compression.',
+    'Proactively use `compress` when you no longer need the full detail of earlier exchanges.',
+    'Keep user preferences, decisions and their reasons, unresolved matters, and useful references.',
+    'Write each summary yourself. No template is required.',
+    `Only merge summaries when at least ${mergeThreshold} are visible. Choose the earliest pair of adjacent summaries at the same level.`,
+    'Treat reminders as suggestions and retrieve original context on demand with `decompress` or `search_context`.',
+  ].join('\n\n'),
   compress: [
-    'Compress completed context into a summary node and return its node id.',
-    '',
-    '- String source: replace a contiguous run of completed events with a level-1 leaf. Use "E0" for one event or "E0-5" for a range. The run must begin at the next compressible event; skipping events fails.',
-    '- Array source: merge exactly two visible, adjacent nodes at the same level, for example ["N0", "N1"]. The merged parent replaces both summaries.',
-    '',
-    'The summary replaces the source in later context. Write it yourself; no template is required.',
-  ].join('\n'),
-  decompress:
-    'Restore compressed context by id. A parent node id returns its two child summaries; a leaf node id returns its original events. An event id or range returns the original messages in order. Use search_context if you do not know which id to read.',
+    'Summarize earlier exchanges or merge two summaries. The tool returns the new node ID. The summary replaces its source in the conversation from the next model request onward.',
+    'For a new summary, start at the next compressible event and include consecutive events only. Use `context_status` if you are unsure where to start.',
+    `A merge requires at least ${mergeThreshold} visible summaries. Read them from oldest to newest and merge the first adjacent pair at the same level. Summaries at the same level cover the same number of leaves. For example, N0-1 and N2-3 each cover two leaves.`,
+  ].join('\n\n'),
+  decompress: [
+    'Read earlier context without changing the visible summaries. Use `search_context` if you do not know the ID.',
+    'A merged node returns its two child summaries. A leaf node, a single event, or an event range returns the original messages in order.',
+  ].join('\n\n'),
   search:
-    'Search original events and all summaries, including summaries hidden inside merged nodes, for a literal keyword. Matches are case-sensitive. Results are newest first, up to 10 per page, each with its E or N id and a truncated snippet; decompress by id to read more.',
+    'Search the original conversation and all summaries, including those hidden by later merges. Results show the newest matches first, each with an event or node ID and an excerpt. Use `decompress` to read more.',
   status:
-    'Show context token usage, visible summary count, and the next event available for compression. Uses the same <context-reminder> format as automatic reminders.',
+    'Check token usage from the latest completed model request, the number of visible summaries, and the next event available for compression. The result uses the same <context-reminder> format as automatic reminders.',
   source:
-    'Source to compress: an event range ("E0" or "E0-5") starting at the next compressible event, or exactly two visible adjacent same-level node ids such as ["N0", "N1"].',
+    'One event ("E0"), an inclusive event range ("E0-5"), or exactly two summary node IDs in chronological order (["N0", "N1"]).',
   summary:
-    'Summary replacing that range or node pair in later context. Write it yourself; there is no template or length limit.',
+    'Write a summary that preserves what matters for the conversation to continue naturally. Choose the format and length that best suit the context.',
   target:
-    'Target to restore: a node id ("N0" or "N0-1"), or an event id or range ("E5" or "E5-9").',
-  keyword: 'Literal keyword to find (case-sensitive).',
-  page: 'Page number starting at 1; each page returns up to 10 results.',
+    'A summary node ("N0" or "N0-1"), a single event ("E5"), or an inclusive event range ("E5-9").',
+  keyword: 'The exact text to find. Matching is case-sensitive.',
+  page: 'Page number, starting at 1. Each page contains up to 10 matches.',
   expired: 'This status is stale after a later compression. Call context_status for current values.',
   blocked: 'Native context compaction is disabled; use the compress tool instead.',
   success: (id: string): string => `Compressed into summary ${id}.`,
@@ -37,7 +42,8 @@ export const prompts = {
   tokenUnit: 'tokens',
   visibleSummariesLabel: 'Visible summaries:',
   nextEventLabel: 'Next compressible event:',
-  hint: 'Consider compressing completed work.',
+  hint: 'Consider summarizing earlier exchanges if you no longer need the full details.',
+  mergeHint: 'Consider merging the earliest pair of adjacent summaries at the same level.',
   noResults: 'No matching context found.',
   errors: {
     anchorMissing: 'Cannot locate the current response; anchor id:',
@@ -50,6 +56,8 @@ export const prompts = {
     notVisible: 'Both nodes must be currently visible.',
     notAdjacent: 'The nodes must be adjacent in context order.',
     levelMismatch: 'Only nodes at the same level can be merged.',
+    mergeCount: `Wait until at least ${mergeThreshold} summaries are visible before merging.`,
+    mergeEarliest: 'The earliest adjacent summaries at the same level are',
     metadata: 'Cannot resolve the leaf ranges; node metadata is incomplete.',
     persist: 'Could not save summary',
     emptyTarget: 'Decompress target is empty; provide a node id or event range.',

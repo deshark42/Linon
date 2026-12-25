@@ -1,4 +1,4 @@
-import { prompts } from './prompts.ts';
+import { mergeThreshold, prompts } from './prompts.ts';
 
 export type RecordInput = {
   id: string;
@@ -51,7 +51,6 @@ export type CompressResult = { node: SummaryNode } | { error: string };
 
 const LENGTH_BASE = 96_000;
 const LENGTH_STEP = 16_000;
-const SUMMARY_LIMIT = 16;
 const SEARCH_PAGE_SIZE = 10;
 const SEARCH_RESULT_LIMIT = 200;
 const SUMMARY_SEPARATOR = '\n\n';
@@ -317,6 +316,22 @@ function attemptMerge(
     });
     return;
   }
+  // The requested pair is visible, adjacent, and same-level, so only the count gate can leave no candidate.
+  const candidate = mergeCandidate(state.visible);
+  if (candidate === undefined) {
+    results.set(callId, {
+      error: prompts.error(prompts.errors.mergeCount),
+    });
+    return;
+  }
+  if (candidate[0].id !== left.id || candidate[1].id !== right.id) {
+    results.set(callId, {
+      error: prompts.error(
+        `${prompts.errors.mergeEarliest} ${candidate[0].id} and ${candidate[1].id}.`,
+      ),
+    });
+    return;
+  }
   const leftBounds = leafBounds(left.id);
   const rightBounds = leafBounds(right.id);
   if (leftBounds === undefined || rightBounds === undefined) {
@@ -438,12 +453,16 @@ export function searchContext(
 }
 
 export function status(state: State): string {
+  return renderStatus(state, mergeCandidate(state.visible) !== undefined);
+}
+
+function renderStatus(state: State, mergeEligible: boolean): string {
   return [
     '<context-reminder>',
     `${prompts.contextLabel} ${formatCount(state.tokens)} ${prompts.tokenUnit}`,
     `${prompts.visibleSummariesLabel} ${state.visible.length}`,
     `${prompts.nextEventLabel} E${state.nextEvent}`,
-    prompts.hint,
+    mergeEligible ? prompts.mergeHint : prompts.hint,
     '</context-reminder>',
   ].join('\n');
 }
@@ -502,12 +521,8 @@ function applyOp(state: State, op: Operation, after: number): void {
   state.compressionPending = true;
   state.pendingAfter = after + 1;
 
-  if (
-    node.children === undefined &&
-    state.visible.length >= SUMMARY_LIMIT &&
-    hasMergeCandidate(state.visible)
-  ) {
-    state.reminders.push({ after, text: status(state) });
+  if (node.children === undefined && mergeCandidate(state.visible) !== undefined) {
+    state.reminders.push({ after, text: renderStatus(state, true) });
   }
 }
 
@@ -517,11 +532,16 @@ function insertVisible(state: State, node: SummaryNode): void {
   state.visible.splice(index, 0, node);
 }
 
-function hasMergeCandidate(visible: readonly SummaryNode[]): boolean {
+function mergeCandidate(
+  visible: readonly SummaryNode[],
+): [SummaryNode, SummaryNode] | undefined {
+  if (visible.length < mergeThreshold) return undefined;
   for (let index = 0; index + 1 < visible.length; index += 1) {
-    if (visible[index].level === visible[index + 1].level) return true;
+    if (visible[index].level === visible[index + 1].level) {
+      return [visible[index], visible[index + 1]];
+    }
   }
-  return false;
+  return undefined;
 }
 
 function observeUsage(state: State, tokens: number, after: number, suppress: boolean): void {

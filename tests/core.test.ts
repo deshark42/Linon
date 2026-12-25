@@ -71,6 +71,50 @@ function run(
   return { results, added, next: restore(events, ops) };
 }
 
+const MERGE_THRESHOLD = 16;
+
+type Outcome = { node: SummaryNode } | { error: string };
+
+function seededLeaves(
+  count: number,
+  events: HistoryEvent[] = timeline(160),
+): { events: HistoryEvent[]; ops: Operation[]; state: State } {
+  const ops: Operation[] = [];
+  for (let index = 0; index < count; index++) {
+    const start = index * 5;
+    ops.push(leafOp(`N${index}`, start, start + 4, `n${index}`, rid(start + 5)));
+  }
+  return { events, ops, state: restore(events, ops) };
+}
+
+function mergeRequest(
+  ops: Operation[],
+  events: HistoryEvent[],
+  anchor: string,
+  left: string,
+  right: string,
+): Outcome {
+  const callId = `merge-${left}-${right}`;
+  const { results } = run(ops, restore(events, ops), events, anchor, [
+    { callId, source: [left, right], summary: `${left}+${right}` },
+  ]);
+  return results.get(callId)!;
+}
+
+function leafRequest(
+  ops: Operation[],
+  events: HistoryEvent[],
+  anchor: string,
+  start: number,
+  end = start + 4,
+): Outcome {
+  const callId = `leaf-${start}`;
+  const { results } = run(ops, restore(events, ops), events, anchor, [
+    { callId, source: `E${start}-${end}`, summary: `leaf ${start}` },
+  ]);
+  return results.get(callId)!;
+}
+
 function eventIdsIn(text: string): number[] {
   return [...text.matchAll(/\bE(\d+)\b/g)].map(match => Number(match[1]));
 }
@@ -189,19 +233,28 @@ describe("restore", () => {
     expect(() => decompress(state, events, "N9")).toThrow();
   });
 
-  test("exposes merged-away children only through nodes and not visible", () => {
-    const events = timeline(12);
+  test("replays early and arbitrary persisted merges that new requests reject", () => {
+    const events = timeline(40);
     const ops = [
       leafOp("N0", 0, 4, "zero", rid(5)),
       leafOp("N1", 5, 9, "one", rid(10)),
-      mergeOp("N0-1", "N0", "N1", 0, 9, 2, "both", rid(11)),
+      leafOp("N2", 10, 14, "two", rid(15)),
+      leafOp("N3", 15, 19, "three", rid(20)),
+      mergeOp("N2-3", "N2", "N3", 10, 19, 2, "right", rid(21)),
+      mergeOp("N0-1", "N0", "N1", 0, 9, 2, "left", rid(22)),
+      mergeOp("N0-3", "N0-1", "N2-3", 0, 19, 3, "all", rid(23)),
     ];
     const state = restore(events, ops);
-    expect(state.visible.map(item => item.id)).toEqual(["N0-1"]);
-    expect(state.nodes.size).toBe(3);
+    expect(state.visible.map(item => item.id)).toEqual(["N0-3"]);
+    expect(state.nodes.size).toBe(7);
+    expect(state.nodes.get("N2-3")?.summary).toBe("right");
+    expect(state.nodes.get("N0-1")?.summary).toBe("left");
     expect(state.nodes.get("N0")?.summary).toBe("zero");
-    expect(state.nextEvent).toBe(10);
-    expect(state.tokens).toBe(0);
+    expect(state.nextEvent).toBe(20);
+    const output = status(state);
+    expect(output).toContain(prompts.hint);
+    expect(output).not.toContain(prompts.mergeHint);
+    expect(output).not.toMatch(/\bN\d/);
   });
 
   test("uses the last completed request usage", () => {
@@ -399,14 +452,8 @@ describe("compressBatch leaves", () => {
 });
 
 describe("compressBatch merges", () => {
-  function twoLeaves(): { events: HistoryEvent[]; ops: Operation[]; state: State } {
-    const events = timeline(120);
-    const ops = [leafOp("N0", 0, 5, "zero", rid(6)), leafOp("N1", 6, 9, "one", rid(10))];
-    return { events, ops, state: restore(events, ops) };
-  }
-
-  test("merges two adjacent same-level nodes", () => {
-    const { events, ops, state } = twoLeaves();
+  test("merges the earliest same-level pair once sixteen summaries are visible", () => {
+    const { events, ops, state } = seededLeaves(MERGE_THRESHOLD);
     const { results, added, next } = run(ops, state, events, rid(100), [
       { callId: "m", source: ["N0", "N1"], summary: "both" },
     ]);
@@ -420,21 +467,88 @@ describe("compressBatch merges", () => {
       children: ["N0", "N1"],
     });
     expect(added).toHaveLength(1);
-    expect(next.visible.map(item => item.id)).toEqual(["N0-1"]);
-    expect(next.nodes.get("N0")?.summary).toBe("zero");
-    expect(next.nodes.get("N1")?.summary).toBe("one");
-    expect(next.nextEvent).toBe(10);
+    expect(next.visible).toHaveLength(15);
+    expect(next.visible.slice(0, 3).map(item => item.id)).toEqual(["N0-1", "N2", "N3"]);
+    expect(next.nodes.get("N0")?.summary).toBe("n0");
+    expect(next.nodes.get("N1")?.summary).toBe("n1");
+    expect(next.nextEvent).toBe(80);
+    expect(status(next)).toContain(prompts.hint);
+    expect(status(next)).not.toContain(prompts.mergeHint);
   });
 
-  test("keeps an independent merge when a sibling save fails, then retries", () => {
-    const events = timeline(40);
-    const leaves = [
-      leafOp("N0", 0, 4, "zero", rid(5)),
-      leafOp("N1", 5, 9, "one", rid(10)),
-      leafOp("N2", 10, 14, "two", rid(15)),
-      leafOp("N3", 15, 19, "three", rid(20)),
-    ];
-    const state = restore(events, leaves);
+  test("rejects a merge below sixteen summaries and accepts it at sixteen", () => {
+    const { events, ops, state } = seededLeaves(MERGE_THRESHOLD - 1);
+    const early = run(ops, state, events, rid(100), [
+      { callId: "early", source: ["N0", "N1"], summary: "too early" },
+    ]);
+    expect(failure(early.results.get("early"))).toContain("16");
+    expect(early.added).toHaveLength(0);
+    expect(state.visible).toHaveLength(15);
+    expect(status(state)).toContain(prompts.hint);
+    expect(status(state)).not.toContain(prompts.mergeHint);
+
+    expect(node(leafRequest(ops, events, rid(100), 75, 79)).id).toBe("N15");
+    const atThreshold = restore(events, ops);
+    expect(atThreshold.visible).toHaveLength(MERGE_THRESHOLD);
+    expect(atThreshold.visible).toHaveLength(16);
+    expect(status(atThreshold)).toContain(prompts.mergeHint);
+    expect(status(atThreshold)).not.toContain(prompts.hint);
+
+    expect(node(mergeRequest(ops, events, rid(100), "N0", "N1")).id).toBe("N0-1");
+    const after = restore(events, ops);
+    expect(after.visible).toHaveLength(15);
+    expect(after.visible[0]!.id).toBe("N0-1");
+    expect(status(after)).toContain(prompts.hint);
+    expect(status(after)).not.toContain(prompts.mergeHint);
+  });
+
+  test("rejects a later pair even alongside the eligible pair in one batch", () => {
+    const { events, ops, state } = seededLeaves(MERGE_THRESHOLD);
+    const batch = run(ops, state, events, rid(100), [
+      { callId: "later", source: ["N2", "N3"], summary: "later" },
+      { callId: "earliest", source: ["N0", "N1"], summary: "earliest" },
+    ]);
+    const skipped = failure(batch.results.get("later"));
+    expect(skipped).toContain("N0");
+    expect(skipped).toContain("N1");
+    expect(node(batch.results.get("earliest")).id).toBe("N0-1");
+    expect(batch.added.map(op => op.node.id)).toEqual(["N0-1"]);
+
+    const tooSoon = run(ops, restore(events, ops), events, rid(100), [
+      { callId: "again", source: ["N2", "N3"], summary: "too soon" },
+    ]);
+    expect(failure(tooSoon.results.get("again"))).toContain("16");
+    expect(tooSoon.added).toHaveLength(0);
+    expect(restore(events, ops).visible).toHaveLength(15);
+
+    const fresh = seededLeaves(MERGE_THRESHOLD);
+    const ordered = run(fresh.ops, fresh.state, fresh.events, rid(100), [
+      { callId: "first", source: ["N0", "N1"], summary: "first" },
+      { callId: "second", source: ["N2", "N3"], summary: "second" },
+    ]);
+    expect(node(ordered.results.get("first")).id).toBe("N0-1");
+    expect(failure(ordered.results.get("second"))).toContain("16");
+    expect(ordered.added.map(op => op.node.id)).toEqual(["N0-1"]);
+  });
+
+  test("merges N0-1, then N2-3, then N0-3 as new leaves restore the threshold", () => {
+    const { events, ops } = seededLeaves(MERGE_THRESHOLD);
+    const anchor = rid(150);
+    expect(node(mergeRequest(ops, events, anchor, "N0", "N1")).id).toBe("N0-1");
+    expect(failure(mergeRequest(ops, events, anchor, "N2", "N3"))).toContain("16");
+    expect(node(leafRequest(ops, events, anchor, 80)).id).toBe("N16");
+    expect(node(mergeRequest(ops, events, anchor, "N2", "N3")).id).toBe("N2-3");
+    expect(node(leafRequest(ops, events, anchor, 85)).id).toBe("N17");
+    expect(node(mergeRequest(ops, events, anchor, "N0-1", "N2-3")).id).toBe("N0-3");
+    const state = restore(events, ops);
+    expect(state.visible).toHaveLength(15);
+    expect(state.visible.slice(0, 2).map(item => item.id)).toEqual(["N0-3", "N4"]);
+    expect(state.nodes.get("N0-3")?.children).toEqual(["N0-1", "N2-3"]);
+    expect(state.reminders).toHaveLength(0);
+  });
+
+  test("a failed earliest merge does not let a newer pair bypass it", () => {
+    const { events, ops, state } = seededLeaves(MERGE_THRESHOLD);
     const added: Operation[] = [];
     let failOnce = true;
     const save = (op: Operation): void => {
@@ -447,87 +561,90 @@ describe("compressBatch merges", () => {
     const first = compressBatch(
       state,
       events,
-      rid(30),
+      rid(150),
       [
         { callId: "left", source: ["N0", "N1"], summary: "n01" },
-        { callId: "right", source: ["N2", "N3"], summary: "n23" },
+        { callId: "newer", source: ["N2", "N3"], summary: "n23" },
+        { callId: "leaf", source: "E80-84", summary: "more" },
       ],
       save,
     );
     expect(failure(first.get("left"))).toContain("database locked");
-    expect(node(first.get("right")).id).toBe("N2-3");
-    expect(added.map(op => op.node.id)).toEqual(["N2-3"]);
-    const afterFailure = restore(events, [...leaves, ...added]);
-    expect(afterFailure.visible.map(item => item.id)).toEqual(["N0", "N1", "N2-3"]);
+    expect(failure(first.get("newer"))).toContain("N0");
+    expect(failure(first.get("newer"))).toContain("N1");
+    expect(node(first.get("leaf")).id).toBe("N16");
+    expect(added.map(op => op.node.id)).toEqual(["N16"]);
+
+    const afterFailure = restore(events, [...ops, ...added]);
+    expect(afterFailure.visible).toHaveLength(17);
+    expect(afterFailure.visible[0]!.id).toBe("N0");
+    expect(afterFailure.reminders).toHaveLength(1);
+    expect(afterFailure.reminders[0]!.text).toContain(prompts.mergeHint);
+
     const retry = compressBatch(
       afterFailure,
       events,
-      rid(30),
-      [{ callId: "left-retry", source: ["N0", "N1"], summary: "n01" }],
+      rid(150),
+      [{ callId: "left-retry", source: ["N0", "N1"], summary: "n01-retry" }],
       save,
     );
     expect(node(retry.get("left-retry")).id).toBe("N0-1");
-    const next = restore(events, [...leaves, ...added]);
-    expect(next.visible.map(item => item.id)).toEqual(["N0-1", "N2-3"]);
-    expect(next.nextLeaf).toBe(4);
+    expect(added.map(op => op.node.id)).toEqual(["N16", "N0-1"]);
+    const next = restore(events, [...ops, ...added]);
+    expect(next.visible).toHaveLength(16);
+    expect(next.visible[0]!.id).toBe("N0-1");
+    expect(next.reminders).toHaveLength(0);
   });
 
   test("parent ids do not consume the next leaf number", () => {
-    const { events, ops, state } = twoLeaves();
+    const { events, ops, state } = seededLeaves(MERGE_THRESHOLD);
     const merged = run(ops, state, events, rid(100), [
       { callId: "m", source: ["N0", "N1"], summary: "both" },
     ]);
+    expect(node(merged.results.get("m")).id).toBe("N0-1");
     const { results } = run(ops, merged.next, events, rid(110), [
-      { callId: "l", source: "E10-14", summary: "two" },
+      { callId: "l", source: "E80-84", summary: "two" },
     ]);
-    expect(node(results.get("l")).id).toBe("N2");
+    expect(node(results.get("l")).id).toBe("N16");
   });
 
   test("supports recursive merges without a depth limit", () => {
-    const events = timeline(160);
-    const ops: Operation[] = [];
-    let state = restore(events, ops);
-    let anchor = rid(20);
-    for (const [start, end, callId] of [
-      [0, 4, "a"],
-      [5, 9, "b"],
-      [10, 14, "c"],
-      [15, 19, "d"],
-    ] as const) {
-      run(ops, state, events, anchor, [{ callId, source: `E${start}-${end}`, summary: callId }]);
-      state = restore(events, ops);
-      anchor = rid(Number(anchor.slice(1)) + 20);
-    }
-    run(ops, state, events, anchor, [{ callId: "ab", source: ["N0", "N1"], summary: "ab" }]);
-    run(ops, state, events, anchor, [{ callId: "cd", source: ["N2", "N3"], summary: "cd" }]);
-    state = restore(events, ops);
-    const { results, next } = run(ops, state, events, anchor, [
-      { callId: "all", source: ["N0-1", "N2-3"], summary: "all" },
-    ]);
-    const root = node(results.get("all"));
-    expect(root.id).toBe("N0-3");
-    expect(root.level).toBe(3);
-    expect(root.children).toEqual(["N0-1", "N2-3"]);
-    expect(next.visible.map(item => item.id)).toEqual(["N0-3"]);
-    expect(renderSummary(root).startsWith("[N0-3 | E0-19]")).toBe(true);
-    const children = decompress(next, events, "N0-3");
-    expect(children).toContain("[N0-1 | E0-9]");
-    expect(children).toContain("[N2-3 | E10-19]");
+    const { events, ops } = seededLeaves(MERGE_THRESHOLD);
+    const anchor = rid(150);
+    expect(node(mergeRequest(ops, events, anchor, "N0", "N1")).id).toBe("N0-1");
+    expect(node(leafRequest(ops, events, anchor, 80)).id).toBe("N16");
+    expect(node(mergeRequest(ops, events, anchor, "N2", "N3")).id).toBe("N2-3");
+    expect(node(leafRequest(ops, events, anchor, 85)).id).toBe("N17");
+    expect(node(mergeRequest(ops, events, anchor, "N0-1", "N2-3")).id).toBe("N0-3");
+    expect(node(leafRequest(ops, events, anchor, 90)).id).toBe("N18");
+    expect(node(mergeRequest(ops, events, anchor, "N4", "N5")).id).toBe("N4-5");
+    expect(node(leafRequest(ops, events, anchor, 95)).id).toBe("N19");
+    expect(node(mergeRequest(ops, events, anchor, "N6", "N7")).id).toBe("N6-7");
+    expect(node(leafRequest(ops, events, anchor, 100)).id).toBe("N20");
+    expect(node(mergeRequest(ops, events, anchor, "N4-5", "N6-7")).id).toBe("N4-7");
+    expect(node(leafRequest(ops, events, anchor, 105)).id).toBe("N21");
+    const root = node(mergeRequest(ops, events, anchor, "N0-3", "N4-7"));
+    expect(root.id).toBe("N0-7");
+    expect(root.level).toBe(4);
+    expect(root.children).toEqual(["N0-3", "N4-7"]);
+    const next = restore(events, ops);
+    expect(next.visible).toHaveLength(15);
+    expect(next.visible[0]!.id).toBe("N0-7");
+    expect(next.visible[1]!.id).toBe("N8");
+    expect(renderSummary(root).startsWith("[N0-7 | E0-39]")).toBe(true);
+    const children = decompress(next, events, "N0-7");
+    expect(children).toContain("[N0-3 | E0-19]");
+    expect(children).toContain("[N4-7 | E20-39]");
   });
 
   test("keeps a summary longer than both children without truncation", () => {
-    const events = timeline(40);
+    const { events, ops, state } = seededLeaves(MERGE_THRESHOLD);
     const longParent = "p".repeat(1200);
-    const ops = [
-      leafOp("N0", 0, 5, "a".repeat(500), rid(6)),
-      leafOp("N1", 6, 9, "b".repeat(500), rid(10)),
-    ];
-    const state = restore(events, ops);
-    const { results, next } = run(ops, state, events, rid(20), [
+    const { results, next } = run(ops, state, events, rid(150), [
       { callId: "m", source: ["N0", "N1"], summary: longParent },
     ]);
     expect(node(results.get("m")).summary).toHaveLength(1200);
-    expect(next.visible).toHaveLength(1);
+    expect(next.visible).toHaveLength(15);
     expect(next.visible[0]!.summary).toHaveLength(1200);
   });
 
@@ -542,63 +659,52 @@ describe("compressBatch merges", () => {
   });
 
   test("rejects every non-mergeable source shape", () => {
-    const events = timeline(60);
-    const ops = [
-      leafOp("N0", 0, 5, "n0", rid(6)),
-      leafOp("N1", 6, 9, "n1", rid(10)),
-      mergeOp("N0-1", "N0", "N1", 0, 9, 2, "n01", rid(11)),
-      leafOp("N2", 10, 14, "n2", rid(15)),
-      leafOp("N3", 15, 19, "n3", rid(20)),
-      leafOp("N4", 20, 24, "n4", rid(25)),
-    ];
-    const state = restore(events, ops);
-    expect(state.visible.map(item => item.id)).toEqual(["N0-1", "N2", "N3", "N4"]);
+    const { events, ops, state } = seededLeaves(MERGE_THRESHOLD);
     const sources: unknown[] = [
       "N0-1",
-      ["N0", "N1"],
-      ["N0-1", "N2"],
-      ["N2", "N4"],
-      ["N3", "N2"],
-      ["N2", "N3", "N4"],
-      ["N0-1"],
-      ["N2"],
+      ["N0"],
+      ["N0", "N1", "N2"],
+      ["N0", 1],
+      ["N0", "N99"],
+      ["N1", "N0"],
+      ["N2", "N3"],
     ];
     const calls: Call[] = sources.map((source, index) => ({ callId: `c${index}`, source, summary: "x" }));
-    const { results, added, next } = run(ops, state, events, rid(30), calls);
+    const { results, added, next } = run(ops, state, events, rid(150), calls);
     for (const call of calls) expect(failure(results.get(call.callId)).length).toBeGreaterThan(0);
+    expect(failure(results.get("c6"))).toContain("N0");
+    expect(failure(results.get("c6"))).toContain("N1");
     expect(added).toHaveLength(0);
-    expect(next.visible.map(item => item.id)).toEqual(["N0-1", "N2", "N3", "N4"]);
+    expect(next.visible).toHaveLength(MERGE_THRESHOLD);
+    expect(next.visible[0]!.id).toBe("N0");
   });
 
   test("requires both children to share a level", () => {
-    const events = timeline(40);
-    const ops = [
-      leafOp("N0", 0, 4, "n0", rid(5)),
-      leafOp("N1", 5, 9, "n1", rid(10)),
-      mergeOp("N0-1", "N0", "N1", 0, 9, 2, "n01", rid(11)),
-      leafOp("N2", 10, 14, "n2", rid(15)),
-    ];
+    const { events, ops } = seededLeaves(MERGE_THRESHOLD);
+    const anchor = rid(150);
+    expect(node(mergeRequest(ops, events, anchor, "N0", "N1")).id).toBe("N0-1");
+    expect(node(leafRequest(ops, events, anchor, 80)).id).toBe("N16");
     const state = restore(events, ops);
-    const { results } = run(ops, state, events, rid(20), [
+    expect(state.visible).toHaveLength(MERGE_THRESHOLD);
+    const { results, added } = run(ops, state, events, anchor, [
       { callId: "m", source: ["N0-1", "N2"], summary: "mixed" },
     ]);
     expect(failure(results.get("m")).length).toBeGreaterThan(0);
+    expect(added).toHaveLength(0);
   });
 
   test("does not merge nodes that are no longer visible", () => {
-    const events = timeline(40);
-    const ops = [
-      leafOp("N0", 0, 4, "n0", rid(5)),
-      leafOp("N1", 5, 9, "n1", rid(10)),
-      mergeOp("N0-1", "N0", "N1", 0, 9, 2, "n01", rid(11)),
-      leafOp("N2", 10, 14, "n2", rid(15)),
-      leafOp("N3", 15, 19, "n3", rid(20)),
-    ];
+    const { events, ops } = seededLeaves(MERGE_THRESHOLD);
+    const anchor = rid(150);
+    expect(node(mergeRequest(ops, events, anchor, "N0", "N1")).id).toBe("N0-1");
+    expect(node(leafRequest(ops, events, anchor, 80)).id).toBe("N16");
     const state = restore(events, ops);
-    const { results } = run(ops, state, events, rid(25), [
+    expect(state.visible).toHaveLength(MERGE_THRESHOLD);
+    const { results, added } = run(ops, state, events, anchor, [
       { callId: "m", source: ["N0", "N2"], summary: "hidden child" },
     ]);
     expect(failure(results.get("m")).length).toBeGreaterThan(0);
+    expect(added).toHaveLength(0);
   });
 });
 
@@ -840,9 +946,31 @@ describe("renderSummary and status", () => {
     expect(output).toContain(prompts.visibleSummariesLabel);
     expect(output).toContain(prompts.nextEventLabel);
     expect(output).toContain(prompts.hint);
+    expect(output).not.toContain(prompts.mergeHint);
     expect(output).not.toContain("N0");
     expect(output).not.toContain("N1");
     expect(state.visible).toHaveLength(1);
+  });
+
+  test("suggests summarizing only when ineligible and merging only when eligible", () => {
+    const fifteen = seededLeaves(MERGE_THRESHOLD - 1);
+    const low = status(fifteen.state);
+    expect(fifteen.state.visible).toHaveLength(15);
+    expect(low).toContain(prompts.hint);
+    expect(low).not.toContain(prompts.mergeHint);
+    expect(low).not.toMatch(/\bN\d/);
+
+    const { events, ops } = seededLeaves(MERGE_THRESHOLD);
+    const ready = status(restore(events, ops));
+    expect(ready).toContain(prompts.mergeHint);
+    expect(ready).not.toContain(prompts.hint);
+    expect(ready).not.toMatch(/\bN\d/);
+
+    expect(node(mergeRequest(ops, events, rid(150), "N0", "N1")).id).toBe("N0-1");
+    const back = status(restore(events, ops));
+    expect(back).toContain(prompts.hint);
+    expect(back).not.toContain(prompts.mergeHint);
+    expect(back).not.toMatch(/\bN\d/);
   });
 
   test("starts at E0 with no compressed events", () => {
@@ -912,13 +1040,19 @@ describe("reminders", () => {
       ops.push(leafOp(`N${index}`, index * 5, index * 5 + 4, `n${index}`, rid(5 + index * 5)));
     }
     const withFifteen = restore(events, ops);
+    expect(withFifteen.visible).toHaveLength(15);
     expect(withFifteen.reminders).toHaveLength(1);
     expect(withFifteen.reminders[0]!.text).toBe(status(withFifteen));
+    expect(withFifteen.reminders[0]!.text).toContain(prompts.hint);
+    expect(withFifteen.reminders[0]!.text).not.toContain(prompts.mergeHint);
     ops.push(leafOp("N15", 75, 79, "n15", rid(100)));
     const withSixteen = restore(events, ops);
     expect(withSixteen.visible).toHaveLength(16);
     expect(withSixteen.reminders).toHaveLength(1);
     expect(withSixteen.reminders[0]!.text).toBe(status(withSixteen));
+    expect(withSixteen.reminders[0]!.text).toContain(prompts.mergeHint);
+    expect(withSixteen.reminders[0]!.text).not.toContain(prompts.hint);
+    expect(withSixteen.reminders[0]!.text).not.toMatch(/\bN\d/);
   });
 
   test("re-arms the length threshold after a merge clears a count reminder", () => {
@@ -1000,6 +1134,9 @@ describe("reminders", () => {
     const base = restore(events, ops);
     expect(base.visible).toHaveLength(16);
     expect(base.reminders).toHaveLength(0);
+    expect(status(base)).toContain(prompts.hint);
+    expect(status(base)).not.toContain(prompts.mergeHint);
+    expect(status(base)).not.toMatch(/\bN\d/);
     let state = base;
     const addLeaf = (start: number, anchor: string) => {
       const { results } = run(ops, state, events, anchor, [
@@ -1014,6 +1151,9 @@ describe("reminders", () => {
     addLeaf(50, rid(52));
     expect(state.visible).toHaveLength(18);
     expect(state.reminders).toHaveLength(1);
+    expect(state.reminders[0]!.text).toContain(prompts.mergeHint);
+    expect(state.reminders[0]!.text).not.toContain(prompts.hint);
+    expect(state.reminders[0]!.text).not.toMatch(/\bN\d/);
     const beforeMerge = state.visible.map(item => item.id);
     const mergeResult = run(ops, state, events, rid(54), [
       { callId: "new-merge", source: [beforeMerge[16]!, beforeMerge[17]!], summary: "new merged" },
@@ -1024,30 +1164,52 @@ describe("reminders", () => {
     expect(state.reminders).toHaveLength(0);
     addLeaf(52, rid(56));
     expect(state.reminders).toHaveLength(1);
+    expect(state.reminders[0]!.text).toContain(prompts.mergeHint);
+    expect(state.reminders[0]!.text).not.toMatch(/\bN\d/);
+  });
+
+  test("does not re-prompt right after a merge even above the threshold", () => {
+    const { events, ops } = seededLeaves(20);
+    const atTwenty = restore(events, ops);
+    expect(atTwenty.visible).toHaveLength(20);
+    expect(atTwenty.reminders).toHaveLength(1);
+    expect(atTwenty.reminders[0]!.text).toContain(prompts.mergeHint);
+    expect(atTwenty.reminders[0]!.text).not.toMatch(/\bN\d/);
+    expect(node(mergeRequest(ops, events, rid(140), "N0", "N1")).id).toBe("N0-1");
+    const afterMerge = restore(events, ops);
+    expect(afterMerge.visible).toHaveLength(19);
+    expect(afterMerge.reminders).toHaveLength(0);
+    expect(status(afterMerge)).toContain(prompts.mergeHint);
+    expect(node(leafRequest(ops, events, rid(150), 100)).id).toBe("N20");
+    const afterLeaf = restore(events, ops);
+    expect(afterLeaf.visible).toHaveLength(20);
+    expect(afterLeaf.reminders).toHaveLength(1);
+    expect(afterLeaf.reminders[0]!.text).toContain(prompts.mergeHint);
+    expect(afterLeaf.reminders[0]!.text).not.toMatch(/\bN\d/);
   });
 
   test("keeps reminders after a failed merge and clears only persisted successes", () => {
-    const tokens = new Map<number, number>([
-      [20, 90000],
-      [21, 120000],
-    ]);
-    const events = timeline(40, i => tokens.get(i));
-    const ops = [
-      leafOp("N0", 0, 4, "n0", rid(5)),
-      leafOp("N1", 5, 9, "n1", rid(10)),
-    ];
-    const state = restore(events, ops);
-    expect(state.reminders).toHaveLength(1);
-    const { results, added } = run(ops, state, events, rid(25), [
+    const events = timeline(160, i =>
+      i === 85 ? 90000 : i === 100 ? 96000 : i === 101 ? 112000 : undefined,
+    );
+    const { ops, state } = seededLeaves(MERGE_THRESHOLD, events);
+    expect(state.visible).toHaveLength(16);
+    expect(state.reminders).toHaveLength(3);
+    expect(state.reminders[0]!.text).toContain(prompts.mergeHint);
+    expect(state.reminders[2]!.text).toContain(prompts.mergeHint);
+    expect(state.reminders[2]!.text).not.toMatch(/\bN\d/);
+    const { results, added } = run(ops, state, events, rid(110), [
       { callId: "bad", source: ["N0", "N9"], summary: "bad merge" },
     ]);
     expect(failure(results.get("bad")).length).toBeGreaterThan(0);
     expect(added).toHaveLength(0);
-    expect(state.reminders).toHaveLength(1);
+    expect(state.reminders).toHaveLength(3);
     const afterFailure = restore(events, ops);
-    expect(afterFailure.reminders).toHaveLength(1);
-    run(ops, state, events, rid(25), [{ callId: "good", source: ["N0", "N1"], summary: "merged" }]);
-    expect(restore(events, ops).reminders).toHaveLength(0);
+    expect(afterFailure.reminders).toHaveLength(3);
+    expect(node(mergeRequest(ops, events, rid(110), "N0", "N1")).id).toBe("N0-1");
+    const afterSuccess = restore(events, ops);
+    expect(afterSuccess.visible).toHaveLength(15);
+    expect(afterSuccess.reminders).toHaveLength(0);
   });
 });
 
@@ -1086,19 +1248,15 @@ describe("same-response visibility", () => {
 
 describe("interruptions", () => {
   test("a persisted merge survives while other response work is missing", () => {
-    const events = timeline(120);
-    const ops = [
-      leafOp("N0", 0, 4, "n0", rid(5)),
-      leafOp("N1", 5, 9, "n1", rid(10)),
-    ];
-    const state = restore(events, ops);
-    const { results, added } = run(ops, state, events, rid(100), [
+    const { events, ops } = seededLeaves(MERGE_THRESHOLD);
+    const { results, added } = run(ops, restore(events, ops), events, rid(150), [
       { callId: "merge", source: ["N0", "N1"], summary: "merged" },
     ]);
     expect(node(results.get("merge")).id).toBe("N0-1");
     expect(added).toHaveLength(1);
     const recovered = restore(events, ops);
-    expect(recovered.visible.map(item => item.id)).toEqual(["N0-1"]);
+    expect(recovered.visible).toHaveLength(15);
+    expect(recovered.visible[0]!.id).toBe("N0-1");
     expect(decompress(recovered, events, "N0")).toContain(body(0));
     expect(decompress(recovered, events, "N1")).toContain(body(5));
   });
