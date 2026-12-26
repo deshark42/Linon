@@ -206,6 +206,9 @@ export function project(
     return -1;
   };
 
+  // A notice for a display with no completed Step leads every original message.
+  flushReminders(-1);
+
   for (const message of messages) {
     const match = findExpected(message);
     if (match < 0) {

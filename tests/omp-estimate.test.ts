@@ -70,10 +70,15 @@ function stubSession(options: StubOptions): AgentSession {
   } as unknown as AgentSession;
 }
 
-function expectedTokens(session: AgentSession, messages: readonly AgentMessage[]): number {
+function expectedTokens(
+  session: AgentSession,
+  messages: readonly AgentMessage[],
+  threshold: number,
+): number {
   const tokenizer = session.agent.tokenizer;
+  const guidance = prompts.system(threshold);
   const promptParts = [...(session.systemPrompt ?? [])];
-  const plugin = promptParts.includes(prompts.system) ? 0 : tokenizer.countTokens(prompts.system);
+  const plugin = promptParts.includes(guidance) ? 0 : tokenizer.countTokens(guidance);
   const tools = session.agent.state?.tools ?? [];
   return (
     tokenizer.countTokens(promptParts) +
@@ -110,6 +115,7 @@ describe("estimateContext", () => {
     const events = snapshot.events;
     const model = scriptedModel("http://127.0.0.1:1");
     const tokenizer = new RealTokenizer(model);
+    const threshold = 96_000;
     const session = stubSession({
       tokenizer,
       model,
@@ -126,19 +132,19 @@ describe("estimateContext", () => {
       entries,
       snapshot,
     );
-    const full = estimateContext(session, entries, snapshot, restore(events, []));
+    const full = estimateContext(session, entries, snapshot, restore(events, []), threshold);
 
     const oldOnlyOps = [leaf(oldAssistant.id, "call_old", "n0", 0, "old summary")];
     const oldOnlyState = selectedState(oldOnlyOps, events);
     const oldOnlyProjection = project(session.messages, events, oldOnlyState, entries, snapshot);
-    const oldOnly = estimateContext(session, entries, snapshot, oldOnlyState);
+    const oldOnly = estimateContext(session, entries, snapshot, oldOnlyState, threshold);
 
     const bothOps = [oldOnlyOps[0]!, leaf(newAssistant.id, "call_new", "n1", 1, "new summary")];
     const bothState = selectedState(bothOps, events);
-    const both = estimateContext(session, entries, snapshot, bothState);
+    const both = estimateContext(session, entries, snapshot, bothState, threshold);
 
-    expect(full).toBe(expectedTokens(session, fullProjection));
-    expect(oldOnly).toBe(expectedTokens(session, oldOnlyProjection));
+    expect(full).toBe(expectedTokens(session, fullProjection, threshold));
+    expect(oldOnly).toBe(expectedTokens(session, oldOnlyProjection, threshold));
     expect(full - oldOnly).toBeGreaterThan(tokenizer.countTokens(oldText) / 2);
     expect(oldOnly - both).toBeGreaterThan(tokenizer.countTokens(newText) / 2);
   });
@@ -147,6 +153,7 @@ describe("estimateContext", () => {
     const model = scriptedModel("http://127.0.0.1:1");
     const tokenizer = new RealTokenizer(model);
     const basePrompt = "You are a concise coding assistant.";
+    const threshold = 96_000;
     const description = "Return the requested file exactly as it appears on disk. ".repeat(120);
     const tool: ContextTool = {
       name: "inspect",
@@ -163,22 +170,53 @@ describe("estimateContext", () => {
     const embeddedPlugin = stubSession({
       tokenizer,
       model,
-      systemPrompt: [basePrompt, prompts.system],
+      systemPrompt: [basePrompt, prompts.system(threshold)],
       tools: [tool],
     });
 
     const empty = collectHistory([]);
-    const promptOnly = estimateContext(withoutTools, [], empty, restore([], []));
+    const promptOnly = estimateContext(withoutTools, [], empty, restore([], []), threshold);
     expect(promptOnly).toBe(
-      tokenizer.countTokens([basePrompt]) + tokenizer.countTokens(prompts.system),
+      tokenizer.countTokens([basePrompt]) + tokenizer.countTokens(prompts.system(threshold)),
     );
 
     const withSchema = estimateContextToolSchemaTokens([tool], tokenizer, model);
     expect(withSchema).toBeGreaterThan(tokenizer.countTokens(description) / 2);
-    expect(estimateContext(withTool, [], empty, restore([], []))).toBe(promptOnly + withSchema);
-    expect(estimateContext(embeddedPlugin, [], empty, restore([], []))).toBe(
+    expect(estimateContext(withTool, [], empty, restore([], []), threshold)).toBe(
       promptOnly + withSchema,
     );
+    expect(estimateContext(embeddedPlugin, [], empty, restore([], []), threshold)).toBe(
+      promptOnly + withSchema,
+    );
+  });
+
+  test("counts the active guidance exactly once when present, absent, or stale", () => {
+    const model = scriptedModel("http://127.0.0.1:1");
+    const tokenizer = new RealTokenizer(model);
+    const basePrompt = "You are a concise coding assistant.";
+    const threshold = 96_000;
+    const previous = prompts.system(128_000);
+    const empty = collectHistory([]);
+    const estimate = (systemPrompt: string[], previousGuidance?: string): number =>
+      estimateContext(
+        stubSession({ tokenizer, model, systemPrompt }),
+        [],
+        empty,
+        restore([], []),
+        threshold,
+        previousGuidance,
+      );
+
+    const current = prompts.system(threshold);
+    const absent = estimate([basePrompt]);
+    const present = estimate([basePrompt, current]);
+    const stale = estimate([basePrompt, previous], previous);
+    const reset = estimate([basePrompt], previous);
+
+    expect(absent).toBe(tokenizer.countTokens([basePrompt]) + tokenizer.countTokens(current));
+    expect(present).toBe(absent);
+    expect(stale).toBe(present);
+    expect(reset).toBe(absent);
   });
 
   test("uses the session tokenizer rather than stale provider usage", () => {
@@ -199,6 +237,7 @@ describe("estimateContext", () => {
     state.tokens = 1_800_000;
     const model = scriptedModel("http://127.0.0.1:1");
     const tokenizer = new RealTokenizer(model);
+    const threshold = 96_000;
     const session = stubSession({
       tokenizer,
       model,
@@ -210,9 +249,9 @@ describe("estimateContext", () => {
     });
 
     const projected = project(session.messages, events, state, entries, snapshot);
-    const estimated = estimateContext(session, entries, snapshot, state);
+    const estimated = estimateContext(session, entries, snapshot, state, threshold);
 
-    expect(estimated).toBe(expectedTokens(session, projected));
+    expect(estimated).toBe(expectedTokens(session, projected, threshold));
     expect(estimated).toBeLessThan(10_000);
   });
 });

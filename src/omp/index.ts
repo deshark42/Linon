@@ -15,7 +15,7 @@ import {
 import type { RetentionMeter } from "../retention.ts";
 import { prompts } from "../prompts.ts";
 import { cleanupSessions, Store } from "../store.ts";
-import { applyView, prepareView, type ViewCheckpoint, type ViewConfig } from "../view.ts";
+import { adjustmentThreshold, applyView, prepareView, type ViewCheckpoint, type ViewConfig } from "../view.ts";
 import { estimateContext } from "./estimate.ts";
 import { collectHistory, history, project, type HistorySnapshot } from "./history.ts";
 import { ManualMeter } from "./meter.ts";
@@ -45,8 +45,8 @@ function contextToolsAvailable(pi: ExtensionAPI): boolean {
   }
 }
 
-function hasSystemGuidance(parts: readonly string[]): boolean {
-  return parts.some((part) => part.includes(prompts.system));
+function hasSystemGuidance(parts: readonly string[], guidance: string): boolean {
+  return parts.includes(guidance);
 }
 
 interface CompressArguments {
@@ -247,12 +247,13 @@ class ContextRuntime implements ToolHost {
   readonly #native: NativeCompactionPolicy;
   readonly #meter = new ManualMeter();
   /**
-   * Retention costs use one SDK tokenizer per model, built with the tokenizer's
-   * own defaults rather than the live session's replay state. Automatic and
-   * manual rebuilds of the same view then measure identically, and a repeated
-   * rebuild reuses the counts its predecessor already memoized.
+   * Token measurement (retention costs and summary limits) uses one SDK
+   * tokenizer per model, built with the tokenizer's own defaults rather than
+   * the live session's replay state. Automatic and manual rebuilds of the same
+   * view then measure identically, and a repeated rebuild reuses the counts
+   * its predecessor already memoized.
    */
-  #retention: { key: string; tokenizer: Tokenizer } | undefined;
+  #tokenizerCache: { key: string; tokenizer: Tokenizer } | undefined;
   #store: Store | undefined;
   #storeFile: string | undefined;
   #hasStore = false;
@@ -276,6 +277,11 @@ class ContextRuntime implements ToolHost {
   #activeRun = false;
   /** Whether this session's host admitted `ctx_note`; checked per session. */
   #managed = false;
+  /**
+   * The guidance block this session's latest prompt turn registered. Turn-end
+   * leaves the override on the agent, so an idle `/compact` still measures it.
+   */
+  #guidance = new Map<string, string>();
 
   constructor(pi: ExtensionAPI) {
     this.#pi = pi;
@@ -453,13 +459,21 @@ class ContextRuntime implements ToolHost {
     return this.#refreshNative(ctx);
   }
 
-  needsProjectedGuidance(ctx: ExtensionContext, sideRequest: boolean): boolean {
+  noteGuidance(ctx: ExtensionContext, guidance: string): void {
+    this.#guidance.set(ctx.sessionManager.getSessionId(), guidance);
+  }
+
+  lastGuidance(ctx: ExtensionContext): string | undefined {
+    return this.#guidance.get(ctx.sessionManager.getSessionId());
+  }
+
+  needsProjectedGuidance(ctx: ExtensionContext, sideRequest: boolean, guidance: string): boolean {
     return (
       !sideRequest &&
       this.#managed &&
       this.#activeRun &&
       ctx.agent.kind === "sub" &&
-      !hasSystemGuidance(ctx.getSystemPrompt())
+      !hasSystemGuidance(ctx.getSystemPrompt(), guidance)
     );
   }
 
@@ -496,6 +510,7 @@ class ContextRuntime implements ToolHost {
     this.#current = undefined;
     this.#byCall.clear();
     this.#byParent.clear();
+    this.#guidance.clear();
     this.#batchChain = Promise.resolve();
     this.#native.release();
     this.#closeStore();
@@ -526,7 +541,7 @@ class ContextRuntime implements ToolHost {
       meter ??= createRetentionMeter(
         snapshot,
         ctx.model,
-        this.#retentionTokenizer(ctx),
+        this.#tokenizer(ctx),
       );
       return meter;
     };
@@ -536,14 +551,14 @@ class ContextRuntime implements ToolHost {
     };
   }
 
-  #retentionTokenizer(ctx: ExtensionContext): Tokenizer {
+  #tokenizer(ctx: ExtensionContext): Tokenizer {
     const key = modelIdentity(ctx);
-    const cached = this.#retention;
+    const cached = this.#tokenizerCache;
     if (cached !== undefined && cached.key === key && cached.tokenizer.countsAlike(ctx.model)) {
       return cached.tokenizer;
     }
     const tokenizer = new Tokenizer(ctx.model);
-    this.#retention = { key, tokenizer };
+    this.#tokenizerCache = { key, tokenizer };
     return tokenizer;
   }
 
@@ -553,6 +568,7 @@ class ContextRuntime implements ToolHost {
     ops: Operation[];
     state: State;
     snapshot: HistorySnapshot;
+    threshold: number | undefined;
   } {
     const entries = readableBranch(ctx);
     const snapshot = collectHistory(entries);
@@ -560,6 +576,7 @@ class ContextRuntime implements ToolHost {
     const ops = this.#load(ctx, events);
     const state = restore(events, ops);
     let view = this.#viewFor();
+    let threshold: number | undefined;
     const sideRequest = messages?.some((message) => isSideRequestStart(message)) === true;
     // `context` runs before the turn_start hook for its request; gate on this
     // session's own active run and exclude marked side requests.
@@ -582,6 +599,7 @@ class ContextRuntime implements ToolHost {
           meter,
         );
         this.#saveView(view, events);
+        threshold = view.threshold;
       } catch (error) {
         this.#pi.logger.error(`memory: context view preparation failed: ${String(error)}`);
         applyView(state, view);
@@ -589,7 +607,7 @@ class ContextRuntime implements ToolHost {
     } else {
       applyView(state, view);
     }
-    return { entries, events, ops, state, snapshot };
+    return { entries, events, ops, state, snapshot, threshold };
   }
 
   /**
@@ -634,7 +652,14 @@ class ContextRuntime implements ToolHost {
         config,
         meter,
       );
-      const estimated = estimateContext(session, entries, snapshot, state);
+      const estimated = estimateContext(
+        session,
+        entries,
+        snapshot,
+        state,
+        view.threshold,
+        this.lastGuidance(ctx),
+      );
       this.#saveView(view, events);
       this.#meter.show(session, estimated, prompts.rebuilt(estimated, window));
     } catch (error) {
@@ -780,9 +805,16 @@ class ContextRuntime implements ToolHost {
       const anchor = this.#anchor(response);
       const ops = this.#load(response.ctx, anchor.events);
       const state = restore(anchor.events, ops);
-      return compressBatch(state, anchor.events, anchor.id, calls, (operation) => {
-        this.#store!.commit(operation);
-      });
+      return compressBatch(
+        state,
+        anchor.events,
+        anchor.id,
+        calls,
+        (operation) => {
+          this.#store!.commit(operation);
+        },
+        this.#tokenizer(response.ctx),
+      );
     });
     this.#batchChain = run.then(
       () => undefined,
@@ -942,23 +974,29 @@ export default function memoryContextExtension(pi: ExtensionAPI): void {
 
   pi.on("before_agent_start", (event, ctx) => {
     if (!runtime.prepare(ctx) || event.reason !== "prompt") return undefined;
-    if (hasSystemGuidance(event.systemPrompt)) return undefined;
-    return { systemPrompt: [...event.systemPrompt, prompts.system] };
+    const config = readViewConfig();
+    const guidance = prompts.system(adjustmentThreshold(inputBudget(ctx, config), config));
+    if (hasSystemGuidance(event.systemPrompt, guidance)) return undefined;
+    runtime.noteGuidance(ctx, guidance);
+    return { systemPrompt: [...event.systemPrompt, guidance] };
   });
 
   pi.on("context", (event, ctx) => {
     const sideRequest = event.messages.some((message) => isSideRequestStart(message));
     if (sideRequest || !runtime.prepare(ctx)) return undefined;
     try {
-      const { entries, events, state, snapshot } = runtime.projection(ctx, event.messages);
+      const { entries, events, state, snapshot, threshold } = runtime.projection(ctx, event.messages);
       const messages = project(event.messages, events, state, entries, snapshot);
-      if (runtime.needsProjectedGuidance(ctx, false)) {
-        messages.unshift({
-          role: "developer",
-          content: prompts.system,
-          attribution: "agent",
-          timestamp: 0,
-        });
+      if (threshold !== undefined) {
+        const guidance = prompts.system(threshold);
+        if (runtime.needsProjectedGuidance(ctx, false, guidance)) {
+          messages.unshift({
+            role: "developer",
+            content: guidance,
+            attribution: "agent",
+            timestamp: 0,
+          });
+        }
       }
       return { messages };
     } catch (error) {

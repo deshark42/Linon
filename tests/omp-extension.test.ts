@@ -17,7 +17,8 @@ import type { ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { lookup as lookupSetting } from "@oh-my-pi/pi-coding-agent/config/registry";
 import { findScopedSettings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
-import { prompts } from "../src/prompts.ts";
+import { Tokenizer } from "@oh-my-pi/pi-agent-core";
+import { prompts, summaryTokenLimit } from "../src/prompts.ts";
 import {
   ScriptedResponsesServer,
   scriptedCodexModel,
@@ -38,6 +39,7 @@ afterEach(async () => {
 type HarnessModel = "base" | "codex";
 type HarnessOptions = {
   model?: HarnessModel;
+  contextWindow?: number;
   dir?: string;
   sessionFile?: string;
   mode?: ExtensionMode;
@@ -57,8 +59,9 @@ type Harness = {
   dispose: () => Promise<void>;
 };
 
-function modelFor(kind: HarnessModel, url: string) {
-  return kind === "codex" ? scriptedCodexModel(url) : scriptedModel(url);
+function modelFor(kind: HarnessModel, url: string, contextWindow?: number) {
+  const model = kind === "codex" ? scriptedCodexModel(url) : scriptedModel(url);
+  return contextWindow === undefined ? model : { ...model, contextWindow };
 }
 
 async function startHarness(
@@ -108,7 +111,7 @@ async function startHarness(
       sessionManager: manager,
       authStorage,
       bindProcessState: false,
-      model: modelFor(options.model ?? "base", server.url),
+      model: modelFor(options.model ?? "base", server.url, options.contextWindow),
       getApiKey: async () => "test-key",
       customSystemPrompt: "You are a test harness.",
       skills: [],
@@ -310,11 +313,29 @@ function systemPayload(server: ScriptedResponsesServer, index: number): string {
   return [typeof instructions === "string" ? instructions : "", ...input].join("\n\n");
 }
 
+function thresholdValues(payload: string): string[] {
+  return [...payload.matchAll(/reaches ([\d,]+) tokens?\b/g)].map((match) => match[1]!);
+}
+
 function reminderTexts(server: ScriptedResponsesServer, index: number): string[] {
   return inputItems(server, index)
     .filter((item) => item.role !== "developer" && item.role !== "system")
     .flatMap(itemTexts)
     .filter((text) => text.includes("<context-reminder>"));
+}
+
+function rebuiltNotices(
+  server: ScriptedResponsesServer,
+  index: number,
+): { position: number; text: string }[] {
+  const found: { position: number; text: string }[] = [];
+  inputItems(server, index).forEach((item, position) => {
+    if (item.role === "developer" || item.role === "system") return;
+    for (const text of itemTexts(item)) {
+      if (text.includes("<context-rebuilt>")) found.push({ position, text });
+    }
+  });
+  return found;
 }
 
 function childFile(parent: Harness, name: string): string {
@@ -384,6 +405,11 @@ describe("omp extension", () => {
       expect(markerIds(server, 0)).toEqual([]);
       expect(markerIds(server, 1)).toEqual([0]);
       expect(markerIds(server, 2)).toEqual([0, 1]);
+      expect(rebuiltNotices(server, 0)).toEqual([]);
+
+      const guidance = systemPayload(server, 0);
+      expect(thresholdValues(guidance)).toEqual(["128,000"]);
+      expect(guidance).not.toContain("75%");
 
       expectAppendOnly(server, 0, 1);
       expectAppendOnly(server, 1, 2);
@@ -402,6 +428,49 @@ describe("omp extension", () => {
       expect(serialized).not.toContain("Summarized");
       expect(serialized).toContain("reply zero");
       expect(serialized).toContain("reply one");
+    },
+    30_000,
+  );
+
+  test(
+    "renders the effective rebuild threshold as the cap, ratio and model window change",
+    async () => {
+      await withEnv(
+        {
+          OMP_CONTEXT_THRESHOLD_TOKENS: "10000",
+          OMP_CONTEXT_THRESHOLD_RATIO: undefined,
+        },
+        async () => {
+          const { session, server } = await startHarness(
+            [reply("reply zero"), reply("reply one"), reply("reply two")],
+            { contextWindow: 200_000 },
+          );
+
+          await session.prompt("alpha");
+          const capped = systemPayload(server, 0);
+          expect(thresholdValues(capped)).toEqual(["10,000"]);
+          expect(capped).not.toContain("128,000");
+          expect(capped).not.toContain("75%");
+
+          process.env.OMP_CONTEXT_THRESHOLD_TOKENS = "1000000";
+          process.env.OMP_CONTEXT_THRESHOLD_RATIO = "0.12345";
+          await session.prompt("bravo");
+          const ratio = systemPayload(server, 1);
+          expect(thresholdValues(ratio)).toEqual(["24,683"]);
+          expect(ratio).not.toContain("10,000");
+          expect(ratio).not.toContain("75%");
+
+          await session.setModel({
+            ...scriptedVariantModel(server.url),
+            contextWindow: 300_000,
+          });
+          await session.prompt("charlie");
+          const switched = systemPayload(server, 2);
+          expect(thresholdValues(switched)).toEqual(["37,028"]);
+          expect(switched).not.toContain("24,683");
+          expect(switched).not.toContain("75%");
+        },
+      );
     },
     30_000,
   );
@@ -689,6 +758,33 @@ describe("omp extension", () => {
         expect(markerIds(server, 4)).toEqual([1, 2, 3]);
         expect(markerIds(server, 4)).not.toContain(0);
         expect(rebuilt).toContain("[n0 | s0]");
+        const firstNotice = rebuiltNotices(server, 0);
+        expect(firstNotice).toHaveLength(1);
+        expect(firstNotice[0]?.text).toBe(prompts.rebuildNotice);
+        expect(firstNotice[0]?.position).toBe(0);
+        const secondNotice = rebuiltNotices(server, 1);
+        expect(secondNotice).toHaveLength(1);
+        expect(secondNotice[0]?.text).toBe(prompts.rebuildNotice);
+        const firstMarker = stepMarkers(server, 1).find((marker) => marker.id === 0);
+        expect(firstMarker).toBeDefined();
+        expect(secondNotice[0]?.position).toBe(firstMarker!.position + 1);
+        for (const index of [2, 3]) {
+          const reused = rebuiltNotices(server, index);
+          expect(reused).toHaveLength(1);
+          expect(reused[0]?.text).toBe(prompts.rebuildNotice);
+          expect(reused[0]?.position).toBe(secondNotice[0]!.position);
+        }
+        const automaticNotice = rebuiltNotices(server, 4);
+        expect(automaticNotice).toHaveLength(1);
+        expect(automaticNotice[0]?.text).toBe(prompts.rebuildNotice);
+        expect(count(rebuilt, "<context-rebuilt>")).toBe(1);
+        expect(automaticNotice[0]?.position).toBeGreaterThan(0);
+        const lastMarker = stepMarkers(server, 4).at(-1);
+        expect(lastMarker).toBeDefined();
+        expect(automaticNotice[0]?.position).toBe(lastMarker!.position + 1);
+        expect(
+          reminderTexts(server, 4).filter((text) => text.includes("<context-rebuilt>")),
+        ).toEqual([]);
       } finally {
         if (previousOriginals === undefined) {
           delete process.env.OMP_CONTEXT_EXTRA_ORIGINAL_TOKENS;
@@ -870,6 +966,17 @@ describe("omp extension manual compaction", () => {
         expect(count(next, "[n0 | s0-1]")).toBe(1);
         expect(markerIds(server, requests).filter((id) => id <= 1)).toEqual([]);
 
+        const rebuiltNotice = rebuiltNotices(server, requests);
+        expect(rebuiltNotice).toHaveLength(1);
+        expect(rebuiltNotice[0]?.text).toBe(prompts.rebuildNotice);
+        expect(count(next, "<context-rebuilt>")).toBe(1);
+        expect(
+          reminderTexts(server, requests).filter((text) => text.includes("<context-rebuilt>")),
+        ).toEqual([]);
+        const lastMarker = stepMarkers(server, requests).at(-1);
+        expect(lastMarker).toBeDefined();
+        expect(rebuiltNotice[0]?.position).toBe(lastMarker!.position + 1);
+
         // Real usage replaces the rebuild estimate without selecting again.
         const restoredUsage = session.getContextUsage();
         if (restoredUsage === undefined) throw new Error("usage missing");
@@ -878,16 +985,38 @@ describe("omp extension manual compaction", () => {
         expect(restoredUsage.tokens).toBe(120_000);
         expect(restoredBreakdown.usedTokens).toBe(120_000);
 
+        // A normal request reuses the notice without adding another copy.
+        await session.prompt("reuse");
+        expect(server.requestCount).toBe(requests + 2);
+        const reusedNotice = rebuiltNotices(server, requests + 1);
+        expect(reusedNotice).toHaveLength(1);
+        expect(reusedNotice[0]?.text).toBe(prompts.rebuildNotice);
+        expect(reusedNotice[0]?.position).toBe(rebuiltNotice[0]!.position);
+        expect(count(serializedBody(server, requests + 1), "<context-rebuilt>")).toBe(1);
+        expectAppendOnly(server, requests, requests + 1);
+
         process.env.OMP_CONTEXT_EXTRA_ORIGINAL_TOKENS = "0";
         const reissue = await runner.emitInput("/compact", undefined, "interactive");
         expect(reissue.handled).toBe(true);
-        expect(server.requestCount).toBe(requests + 1);
+        expect(server.requestCount).toBe(requests + 2);
         const reissuedUsage = session.getContextUsage();
         if (reissuedUsage === undefined) throw new Error("usage missing");
         const reissuedBreakdown = await session.getContextBreakdown();
         if (reissuedBreakdown === undefined) throw new Error("breakdown missing");
         expect(reissuedUsage.tokens).toBeLessThan(restoredUsage.tokens);
         expect(reissuedBreakdown.usedTokens).toBe(reissuedUsage.tokens);
+
+        // A second rebuild replaces the previous notice at its new anchor.
+        await session.prompt("echo");
+        expect(server.requestCount).toBe(requests + 3);
+        const replacedNotice = rebuiltNotices(server, requests + 2);
+        expect(replacedNotice).toHaveLength(1);
+        expect(replacedNotice[0]?.text).toBe(prompts.rebuildNotice);
+        expect(replacedNotice[0]?.position).toBeGreaterThan(rebuiltNotice[0]!.position);
+        expect(count(serializedBody(server, requests + 2), "<context-rebuilt>")).toBe(1);
+        const finalMarker = stepMarkers(server, requests + 2).at(-1);
+        expect(finalMarker).toBeDefined();
+        expect(replacedNotice[0]?.position).toBe(finalMarker!.position + 1);
       } finally {
         if (previousOriginals === undefined) {
           delete process.env.OMP_CONTEXT_EXTRA_ORIGINAL_TOKENS;
@@ -897,6 +1026,32 @@ describe("omp extension manual compaction", () => {
       }
     },
     60_000,
+  );
+
+  test(
+    "a manual rebuild before any completed step places the notice first",
+    async () => {
+      const { session, server } = await startHarness([reply("first done")], {
+        mode: "tui",
+        ui: recordingUi([]),
+      });
+      const runner = session.extensionRunner;
+      if (runner === undefined) throw new Error("extension runner missing");
+
+      const transition = await runner.emitInput("/compact", undefined, "interactive");
+      expect(transition.handled).toBe(true);
+      expect(server.requestCount).toBe(0);
+
+      await session.prompt("first");
+      expect(server.requestCount).toBe(1);
+      expect(markerIds(server, 0)).toEqual([]);
+      const notices = rebuiltNotices(server, 0);
+      expect(notices).toHaveLength(1);
+      expect(notices[0]?.text).toBe(prompts.rebuildNotice);
+      expect(notices[0]?.position).toBe(0);
+      expect(reminderTexts(server, 0)).toEqual([]);
+    },
+    30_000,
   );
 
   test(
@@ -1079,6 +1234,17 @@ describe("omp extension manual compaction", () => {
         expect(count(body, "[n0 | s0-1]")).toBe(1);
         expect(markerIds(resumed.server, 0).filter((id) => id <= 1)).toEqual([]);
 
+        const reopenedNotice = rebuiltNotices(resumed.server, 0);
+        expect(reopenedNotice).toHaveLength(1);
+        expect(reopenedNotice[0]?.text).toBe(prompts.rebuildNotice);
+        expect(count(body, "<context-rebuilt>")).toBe(1);
+        const reopenedMarker = stepMarkers(resumed.server, 0).at(-1);
+        expect(reopenedMarker).toBeDefined();
+        expect(reopenedNotice[0]?.position).toBe(reopenedMarker!.position + 1);
+        expect(
+          reminderTexts(resumed.server, 0).filter((text) => text.includes("<context-rebuilt>")),
+        ).toEqual([]);
+
         // A model switch forces a rebuild from the saved summaries, but the
         // already collapsed leaf is not restored by the larger budget.
         await resumed.session.setModel(scriptedVariantModel(resumed.server.url));
@@ -1090,6 +1256,13 @@ describe("omp extension manual compaction", () => {
         expect(rebuilt).not.toContain("alpha done");
         expect(count(rebuilt, "[n0 | s0-1]")).toBe(1);
         expect(markerIds(resumed.server, 1).filter((id) => id <= 1)).toEqual([]);
+        const switchedNotice = rebuiltNotices(resumed.server, 1);
+        expect(switchedNotice).toHaveLength(1);
+        expect(switchedNotice[0]?.text).toBe(prompts.rebuildNotice);
+        expect(count(rebuilt, "<context-rebuilt>")).toBe(1);
+        expect(switchedNotice[0]?.position).toBeGreaterThan(reopenedNotice[0]!.position);
+        const switchedMarkers = stepMarkers(resumed.server, 1);
+        expect(switchedNotice[0]?.position).toBe(switchedMarkers.at(-1)!.position + 1);
         await resumed.session.dispose();
       } finally {
         if (previousOriginals === undefined) {
@@ -1118,13 +1291,73 @@ describe("omp extension subagents", () => {
 
       expect(parent.server.requestCount).toBe(1);
       expect(child.server.requestCount).toBe(2);
-      expect(count(systemPayload(parent.server, 0), prompts.system)).toBe(1);
-      expect(count(systemPayload(child.server, 0), prompts.system)).toBe(1);
-      expect(count(systemPayload(child.server, 1), prompts.system)).toBe(1);
+      expect(thresholdValues(systemPayload(parent.server, 0))).toEqual(["128,000"]);
+      expect(thresholdValues(systemPayload(child.server, 0))).toEqual(["128,000"]);
+      expect(thresholdValues(systemPayload(child.server, 1))).toEqual(["128,000"]);
       expect(serializedBody(child.server, 0)).not.toContain("parent alpha");
       expect(serializedBody(child.server, 1)).not.toContain("PARENT_REPLY");
       expect(serializedBody(parent.server, 0)).not.toContain("child alpha");
       expect(serializedBody(parent.server, 0)).not.toContain("CHILD_REPLY");
+    },
+    30_000,
+  );
+
+  test(
+    "renders each subagent's own threshold and injects it once on a cold wake",
+    async () => {
+      const parent = await startHarness([reply("PARENT_REPLY")]);
+      await parent.session.prompt("parent alpha");
+      expect(thresholdValues(systemPayload(parent.server, 0))).toEqual(["128,000"]);
+
+      await withEnv(
+        {
+          OMP_CONTEXT_THRESHOLD_TOKENS: "1000000",
+          OMP_CONTEXT_THRESHOLD_RATIO: "0.1",
+        },
+        async () => {
+          const child = await startHarness(
+            [reply("CHILD_REPLY"), reply("CHILD_WAKE")],
+            childOptions(parent, "Scout", { contextWindow: 200_000 }),
+          );
+          await child.session.prompt("child alpha");
+          const childGuidance = systemPayload(child.server, 0);
+          expect(thresholdValues(childGuidance)).toEqual(["19,994"]);
+          expect(childGuidance).not.toContain("128,000");
+          expect(childGuidance).not.toContain("75%");
+
+          await child.session.setModel({
+            ...scriptedVariantModel(child.server.url),
+            contextWindow: 100_000,
+          });
+          await child.session.agent.prompt("child wake");
+          expect(child.server.requestCount).toBe(2);
+          const wakeRequest = serializedBody(child.server, 1);
+          expect(thresholdValues(wakeRequest)).toEqual(["9,994"]);
+          expect(wakeRequest).not.toContain("19,994");
+
+          // A cold wake has no before_agent_start pass: the context hook alone
+          // must add this child's current threshold exactly once.
+          const wake = await startHarness(
+            [],
+            childOptions(parent, "Wake", { contextWindow: 200_000 }),
+          );
+          const runner = wake.session.extensionRunner;
+          if (runner === undefined) throw new Error("extension runner missing");
+          await runner.emit({ type: "agent_start" });
+          const injected = (
+            await runner.emitContext([{ role: "user", content: "wake", timestamp: 0 }])
+          ).filter((message) => message.role === "developer");
+          expect(injected).toHaveLength(1);
+          expect(thresholdValues(messageText(injected[0]!))).toEqual(["19,994"]);
+
+          const again = await runner.emitContext([
+            { role: "user", content: "wake again", timestamp: 0 },
+          ]);
+          const againGuidance = again.filter((message) => message.role === "developer");
+          expect(againGuidance).toHaveLength(1);
+          expect(thresholdValues(messageText(againGuidance[0]!))).toEqual(["19,994"]);
+        },
+      );
     },
     30_000,
   );
@@ -1189,7 +1422,13 @@ describe("omp extension subagents", () => {
               },
               calls({ name: "ctx_note", arguments: { source: "s0-1", summary: "child steps summary" } }),
               reply("CHILD_COMPRESSED", { input: 100, output: 1 }),
-              calls({ name: "ctx_zoom", arguments: { target: "s0" } }),
+              calls(
+                { name: "ctx_zoom", arguments: { target: "s0" } },
+                {
+                  name: "ctx_search",
+                  arguments: { keyword: "<context-rebuilt>\nThe harness has rebuilt your context." },
+                },
+              ),
               reply("CHILD_RECOVERED", { input: 100, output: 1 }),
             ],
             childOptions(parent, "Scout"),
@@ -1209,14 +1448,56 @@ describe("omp extension subagents", () => {
           expect(markerIds(child.server, 3)).not.toContain(1);
           expect(serializedBody(parent.server, 0)).not.toContain("child steps summary");
 
+          const initialNotice = rebuiltNotices(child.server, 0);
+          expect(initialNotice).toHaveLength(1);
+          expect(initialNotice[0]?.text).toBe(prompts.rebuildNotice);
+          expect(initialNotice[0]?.position).toBe(0);
+          const secondNotice = rebuiltNotices(child.server, 1);
+          expect(secondNotice).toHaveLength(1);
+          expect(secondNotice[0]?.text).toBe(prompts.rebuildNotice);
+          const firstMarker = stepMarkers(child.server, 1).find((marker) => marker.id === 0);
+          expect(firstMarker).toBeDefined();
+          expect(secondNotice[0]?.position).toBe(firstMarker!.position + 1);
+          const thirdNotice = rebuiltNotices(child.server, 2);
+          expect(thirdNotice).toHaveLength(1);
+          expect(thirdNotice[0]?.position).toBe(secondNotice[0]!.position);
+          const compressedNotice = rebuiltNotices(child.server, 3);
+          expect(compressedNotice).toHaveLength(1);
+          expect(compressedNotice[0]?.text).toBe(prompts.rebuildNotice);
+          expect(count(compressed, "<context-rebuilt>")).toBe(1);
+          const compressedMarker = stepMarkers(child.server, 3).at(-1);
+          expect(compressedMarker).toBeDefined();
+          expect(compressedNotice[0]?.position).toBe(compressedMarker!.position + 1);
+          expect(
+            reminderTexts(child.server, 3).filter((text) => text.includes("<context-rebuilt>")),
+          ).toEqual([]);
+
           const notes = toolResults(child.session).filter((result) => result.toolName === "ctx_note");
           expect(notes.map((result) => details(result).node)).toEqual(["n0"]);
           expect(serializedBody(child.server, 4)).not.toContain("CHILD_ORIGINAL_MARK");
+          const reusedNotice = rebuiltNotices(child.server, 4);
+          expect(reusedNotice).toHaveLength(1);
+          expect(reusedNotice[0]?.text).toBe(prompts.rebuildNotice);
+          expect(reusedNotice[0]?.position).toBe(compressedNotice[0]!.position);
+          expectAppendOnly(child.server, 3, 4);
 
           const zoom = findResult(child.session, "ctx_zoom");
           expect(zoom.isError).not.toBe(true);
           expect(messageText(zoom)).toContain("CHILD_ORIGINAL_MARK");
+          expect(messageText(zoom)).not.toContain("The harness has rebuilt your context.");
           expect(serializedBody(child.server, 5)).toContain("CHILD_ORIGINAL_MARK");
+          const finalNotice = rebuiltNotices(child.server, 5);
+          expect(finalNotice).toHaveLength(1);
+          expect(finalNotice[0]?.position).toBe(compressedNotice[0]!.position);
+
+          const rebuiltSearch = findResult(child.session, "ctx_search");
+          expect(rebuiltSearch.isError).not.toBe(true);
+          expect(messageText(rebuiltSearch)).toBe(prompts.noResults);
+          for (const result of toolResults(child.session)) {
+            expect(messageText(result)).not.toContain("The harness has rebuilt your context.");
+          }
+          const rawMessages = child.session.messages.map(messageText).join("\n");
+          expect(rawMessages).not.toContain("The harness has rebuilt your context.");
         },
       );
     },
@@ -1263,7 +1544,7 @@ describe("omp extension subagents", () => {
           expect(count(body, "[n0 | s0]")).toBe(1);
           expect(body).not.toContain(original);
           expect(body).toContain(noted);
-          expect(count(systemPayload(harness.server, 3), prompts.system)).toBe(1);
+          expect(thresholdValues(systemPayload(harness.server, 3))).toEqual(["1"]);
           return body;
         };
 
@@ -1327,7 +1608,7 @@ describe("omp extension subagents", () => {
         expect(reopenedBody).not.toContain("explore leaf");
         expect(reopenedBody).not.toContain("detail leaf");
         expect(count(reopenedBody, "[n0 | s0]")).toBe(1);
-        expect(count(systemPayload(reopened.server, 0), prompts.system)).toBe(1);
+        expect(thresholdValues(systemPayload(reopened.server, 0))).toEqual(["1"]);
         expect(tokens(reopened)).toBe(135_000);
 
         await parent.session.prompt("parent later");
@@ -1947,5 +2228,58 @@ describe("omp extension codex transport", () => {
       await resumed.dispose();
     },
     60_000,
+  );
+});
+
+describe("omp extension summary token limits", () => {
+  test(
+    "rejects overlong notes and revisions while keeping the saved summary",
+    async () => {
+      const longSummary = "overflow ".repeat(400).trim();
+      const retrySummary = " detail".repeat(summaryTokenLimit);
+      const { session, server } = await startHarness([
+        reply("alpha reply"),
+        calls({ name: "ctx_note", arguments: { source: "s0", summary: longSummary } }),
+        calls({ name: "ctx_note", arguments: { source: "s0", summary: retrySummary } }),
+        calls({ name: "ctx_revise", arguments: { node: "n0", summary: longSummary } }),
+        calls({ name: "ctx_search", arguments: { keyword: "detail" } }),
+        reply("done"),
+      ]);
+
+      await session.prompt("alpha");
+      await session.prompt("bravo");
+      expect(server.requestCount).toBe(6);
+
+      const tokenizer = new Tokenizer(scriptedModel(server.url));
+      expect(tokenizer.countTokens(retrySummary, "strict")).toBe(summaryTokenLimit);
+      const tokens = tokenizer.countTokens(longSummary, "strict");
+      expect(tokens).toBeGreaterThan(summaryTokenLimit);
+      const excess = tokens - summaryTokenLimit;
+      const expected = `Context error: Summary has ${tokens} tokens, ${excess} tokens over the ${summaryTokenLimit}-token limit. Shorten it and retry.`;
+
+      const failedNote = findResult(session, "ctx_note", (result) => result.isError === true);
+      expect(details(failedNote).error).toBe(expected);
+      expect(messageText(failedNote)).toContain(expected);
+      expect(serializedBody(server, 2)).toContain(expected);
+
+      const saved = findResult(session, "ctx_note", (result) => result.isError !== true);
+      expect(details(saved).node).toBe("n0");
+      expect(messageText(saved)).toContain(prompts.success("n0"));
+
+      const failedRevision = findResult(session, "ctx_revise");
+      expect(failedRevision.isError).toBe(true);
+      expect(details(failedRevision).error).toBe(expected);
+      expect(messageText(failedRevision)).toContain(expected);
+
+      const searched = findResult(session, "ctx_search");
+      expect(searched.isError).not.toBe(true);
+      const summaryLine = messageText(searched)
+        .split("\n")
+        .find((line) => line.startsWith("n0: "));
+      if (summaryLine === undefined) throw new Error("missing n0 search line");
+      expect(summaryLine).toContain("detail");
+      expect(summaryLine).not.toContain("overflow");
+    },
+    30_000,
   );
 });

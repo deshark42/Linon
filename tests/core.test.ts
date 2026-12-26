@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { Tokenizer } from "@oh-my-pi/pi-agent-core";
 import {
   compressBatch,
   decompress,
@@ -22,6 +23,17 @@ type Results = Map<string, Outcome>;
 
 const body = (i: number): string => `content ${String(i).padStart(3, "0")}`;
 const rid = (i: number): string => `a${i}`;
+const tokenizer = new Tokenizer();
+
+/**
+ * A summary with exactly `tokens` o200k tokens. The pre-tokenizer splits each
+ * " a" into its own word piece, so the repetition count is the token count.
+ */
+function summaryWithTokens(tokens: number): string {
+  const text = " a".repeat(tokens);
+  expect(tokenizer.checkTokenBudget(text, tokens)).toEqual({ fits: true, tokens, exact: true });
+  return text;
+}
 
 function assistantRecord(
   id: string,
@@ -148,7 +160,7 @@ function run(
     ((op: Operation): void => {
       added.push(op);
     });
-  const results = compressBatch(restore(events, ops), events, anchor, calls, persist);
+  const results = compressBatch(restore(events, ops), events, anchor, calls, persist, tokenizer);
   return { results, added, next: restore(events, [...ops, ...added]) };
 }
 
@@ -1242,6 +1254,7 @@ describe("independent failures and snapshots", () => {
         { callId: "retry", source: ["n0", "n1"], summary: "left" },
       ],
       save,
+      tokenizer,
     );
     expect(errorOf(results.get("left"))).toContain("disk full");
     expect(nodeOf(results.get("right")).id).toBe("n2-3");
@@ -1286,6 +1299,7 @@ describe("independent failures and snapshots", () => {
         { callId: "revise", source: "n0", summary: "corrected", revision: true },
       ],
       op => added.push(op),
+      tokenizer,
     );
     expect(snapshot.nodes.size).toBe(1);
     expect(snapshot.nodes.get("n0")?.summary).toBe("zero");
@@ -1309,9 +1323,125 @@ describe("independent failures and snapshots", () => {
       () => {
         throw new Error("read-only database");
       },
+      tokenizer,
     );
     expect(errorOf(results.get("c0"))).toContain("read-only database");
     expect(stored).toHaveLength(0);
     expect(restore(events, stored).nodes.size).toBe(0);
+  });
+});
+
+describe("compressBatch summary budget", () => {
+  test("stores a summary at exactly the 256-token limit unchanged", () => {
+    const events = timeline(10);
+    const ops: Operation[] = [];
+    const summary = summaryWithTokens(256);
+    const { results, added, next } = run(ops, events, rid(5), [
+      { callId: "exact", source: "s0-4", summary },
+    ]);
+    expect(nodeOf(results.get("exact")).summary).toBe(summary);
+    expect(added).toHaveLength(1);
+    expect(next.nodes.get("n0")?.summary).toBe(summary);
+    expect(next.nextLeaf).toBe(1);
+    expect(next.nextStep).toBe(5);
+  });
+
+  test("rejects 257-token and far-over-limit summaries with their actual count and excess", () => {
+    const events = timeline(10);
+    const ops: Operation[] = [];
+    const oneOver = summaryWithTokens(257);
+    const farOver = summaryWithTokens(1000);
+    const { results, added, next } = run(ops, events, rid(5), [
+      { callId: "one-over", source: "s0-4", summary: oneOver },
+      { callId: "far-over", source: "s0-4", summary: farOver },
+    ]);
+    expect(errorOf(results.get("one-over"))).toMatch(/257 tokens.*1 token over.*256/);
+    expect(errorOf(results.get("far-over"))).toMatch(/1000 tokens.*744 tokens over.*256/);
+    expect(added).toHaveLength(0);
+    expect(next.nextLeaf).toBe(0);
+    expect(next.nextStep).toBe(0);
+  });
+
+  test("does not advance IDs or persist for a rejected summary and still runs valid calls", () => {
+    const events = timeline(10);
+    const ops: Operation[] = [];
+    const summary = "要約：日本語の内容";
+    const { results, added, next } = run(ops, events, rid(5), [
+      { callId: "too-long", source: "s0-4", summary: summaryWithTokens(300) },
+      { callId: "valid", source: "s0-4", summary },
+    ]);
+    expect(errorOf(results.get("too-long"))).toMatch(/300 tokens.*44 tokens over.*256/);
+    expect(nodeOf(results.get("valid")).id).toBe("n0");
+    expect(added.map(op => op.node.id)).toEqual(["n0"]);
+    expect(next.nodes.get("n0")?.summary).toBe(summary);
+    expect(next.nextLeaf).toBe(1);
+    expect(next.nextStep).toBe(5);
+  });
+
+  test("keeps a merge pending when its summary is too long", () => {
+    const { events, ops } = seededLeaves(2);
+    const { results, added, next } = run(ops, events, rid(15), [
+      { callId: "merge", source: ["n0", "n1"], summary: summaryWithTokens(257) },
+    ]);
+    expect(errorOf(results.get("merge"))).toMatch(/257 tokens.*1 token over.*256/);
+    expect(added).toHaveLength(0);
+    expect(next.nodes.size).toBe(2);
+    expect(pendingMerges(next)).toEqual([["n0", "n1", "n0-1"]]);
+  });
+
+  test("does not replace the previous text when a revision summary is too long", () => {
+    const events = timeline(20);
+    const ops: Operation[] = [];
+    leaf(ops, "n0", 0, 4, rid(5), "zero");
+    const { results, added, next } = run(ops, events, rid(10), [
+      { callId: "revise", source: "n0", summary: summaryWithTokens(257), revision: true },
+    ]);
+    expect(errorOf(results.get("revise"))).toMatch(/257 tokens.*1 token over.*256/);
+    expect(added).toHaveLength(0);
+    expect(next.nodes.get("n0")?.summary).toBe("zero");
+    expect(next.nextLeaf).toBe(1);
+  });
+
+  test("restores and reads historical summaries that exceed the limit", () => {
+    const events = timeline(20);
+    const oversized = summaryWithTokens(1000);
+    const ops: Operation[] = [];
+    leaf(ops, "n0", 0, 4, rid(5), oversized);
+    leaf(ops, "n1", 5, 9, rid(10), "one");
+    merge(ops, "n0-1", "n0", "n1", 0, 9, 2, rid(15), "root");
+    const state = restore(events, ops);
+    expect(state.nodes.get("n0")?.summary).toBe(oversized);
+    expect(decompress(state, events, "n0-1")).toContain(oversized);
+    const added: Operation[] = [];
+    const results = compressBatch(
+      state,
+      events,
+      rid(15),
+      [{ callId: "revise", source: "n1", summary: "updated", revision: true }],
+      op => added.push(op),
+      tokenizer,
+    );
+    expect(nodeOf(results.get("revise")).summary).toBe("updated");
+    expect(added.map(op => op.node.id)).toEqual(["n1"]);
+  });
+
+  test("reports a conservative upper bound when the tokenizer cannot count exactly", () => {
+    const events = timeline(10);
+    const added: Operation[] = [];
+    const checker = {
+      checkTokenBudget: () => ({ fits: false, tokens: 999, exact: false }),
+    };
+    const results = compressBatch(
+      restore(events, []),
+      events,
+      rid(5),
+      [{ callId: "conservative", source: "s0-4", summary: "short" }],
+      op => added.push(op),
+      checker,
+    );
+    expect(errorOf(results.get("conservative"))).toMatch(
+      /conservative upper bound.*999 tokens.*743 tokens over.*256/,
+    );
+    expect(added).toHaveLength(0);
   });
 });

@@ -11,6 +11,7 @@ import {
   type SummaryNode,
 } from "../src/core.ts";
 import { history, project } from "../src/omp/history.ts";
+import { prompts } from "../src/prompts.ts";
 import {
   assistantEntry,
   chain,
@@ -436,6 +437,63 @@ describe("projection", () => {
     expect(projected.indexOf(reminder!)).toBeLessThan(
       projected.indexOf(projected.find((message) => message.role === "custom")!),
     );
+  });
+
+  test("puts a rebuild notice before every message when no step has completed", () => {
+    const user = userEntry("go");
+    const assistant = assistantEntry([toolCall("call_a", "read", { path: "a.txt" })]);
+    const entries = chain([user, assistant]);
+    const events = history(entries);
+    const state = restore(events, []);
+    state.reminders = [{ after: -1, text: prompts.rebuildNotice }];
+
+    const projected = project(
+      entries.filter((entry) => entry.type === "message").map((entry) => entry.message as AgentMessage),
+      events,
+      state,
+      entries,
+    );
+
+    expect(projected.map((message) => message.role)).toEqual(["developer", "user", "assistant"]);
+    expect(projected[0]).toMatchObject({
+      role: "developer",
+      content: prompts.rebuildNotice,
+      synthetic: true,
+    });
+    expect(projectedText(projected).split(prompts.rebuildNotice).length - 1).toBe(1);
+    expect(projectedText(projected)).not.toContain("<step-end");
+  });
+
+  test("a rebuild notice follows the summary covering the last completed step", () => {
+    const user = userEntry("go");
+    const reply = assistantEntry([textBlock("reply")]);
+    const entries = chain([user, reply]);
+    const events = history(entries);
+    const ops = [leaf(reply.id, "call_0", "n0", 0, 0, "covered reply")];
+    const state = restore(events, ops);
+    state.visible = [{ id: "n0", start: 0, end: 0, level: 1, summary: "covered reply" }];
+    state.reminders = [{ after: 0, text: prompts.rebuildNotice }];
+
+    const projected = project(
+      entries.filter((entry) => entry.type === "message").map((entry) => entry.message as AgentMessage),
+      events,
+      state,
+      entries,
+    );
+    const summary = projected.find(
+      (message) =>
+        message.role === "assistant" && summaryText(message) === renderSummary(state.visible[0]!),
+    );
+    const notice = projected.find(
+      (message) => message.role === "developer" && summaryText(message) === prompts.rebuildNotice,
+    );
+
+    expect(summary).toBeDefined();
+    expect(notice).toBeDefined();
+    expect(projected.indexOf(notice!)).toBe(projected.indexOf(summary!) + 1);
+    expect(projectedText(projected)).not.toContain("<step-end");
+    expect(decompress(state, events, "n0")).toContain("reply");
+    expect(decompress(state, events, "n0")).not.toContain(prompts.rebuildNotice);
   });
 
   test("a correction leaves the displayed snapshot while decompression shows the new text", () => {

@@ -25,12 +25,27 @@ export function estimateContext(
   entries: readonly SessionEntry[],
   snapshot: HistorySnapshot,
   state: State,
+  threshold: number,
+  /**
+   * The guidance block the previous prompt turn registered. An idle rebuild
+   * still sees that block as the retained system prompt; it is replaced by the
+   * active one rather than counted beside it.
+   */
+  previousGuidance?: string,
 ): number {
   const tokenizer = session.agent.tokenizer;
-  const nonMessage = computeNonMessageTokens(session, tokenizer, session.settings.revision);
-  const pluginPrompt = session.systemPrompt.includes(prompts.system)
-    ? 0
-    : tokenizer.countTokens(prompts.system);
+  const guidance = prompts.system(threshold);
+  const active = session.systemPrompt.includes(guidance);
+  const stale =
+    previousGuidance !== undefined &&
+    previousGuidance !== guidance &&
+    session.systemPrompt.includes(previousGuidance)
+      ? previousGuidance
+      : undefined;
+  const nonMessage =
+    computeNonMessageTokens(session, tokenizer, session.settings.revision) -
+    (stale === undefined ? 0 : tokenizer.countTokens([stale]));
+  const pluginPrompt = active ? 0 : tokenizer.countTokens(guidance);
 
   // The SDK drops descriptions recorded for an older model before the context
   // hook runs, so the saved view never contains them either.

@@ -1,4 +1,4 @@
-import { prompts } from './prompts.ts';
+import { prompts, summaryTokenLimit } from './prompts.ts';
 
 export type RecordInput = {
   id: string;
@@ -57,6 +57,14 @@ export type CompressCall = {
   source: unknown;
   summary: unknown;
   revision?: true;
+};
+
+/** Hard-cap probe for a summary body; the runtime supplies its model tokenizer. */
+export type SummaryBudget = {
+  checkTokenBudget(
+    text: string,
+    budget: number,
+  ): { fits: boolean; tokens: number; exact: boolean };
 };
 
 const SEARCH_PAGE_SIZE = 10;
@@ -181,6 +189,7 @@ export function compressBatch(
   anchor: string,
   calls: readonly CompressCall[],
   save: (op: Operation) => void,
+  budget: SummaryBudget,
 ): Map<string, CompressResult> {
   const anchorIndex = findAnchorIndex(events, anchor);
   const results = new Map<string, CompressResult>();
@@ -427,6 +436,11 @@ export function compressBatch(
       continue;
     }
     const summary = call.summary;
+    const measured = budget.checkTokenBudget(summary, summaryTokenLimit);
+    if (!measured.fits) {
+      fail(callId, prompts.errors.summaryTooLong(measured.tokens, measured.exact));
+      continue;
+    }
 
     if (call.revision === true) {
       reviseRequest(callId, call.source, summary, true);

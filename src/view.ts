@@ -1,5 +1,6 @@
 import { pendingMerges, status } from './core.ts';
 import type { HistoryEvent, Operation, Reminder, State, SummaryNode } from './core.ts';
+import { prompts } from './prompts.ts';
 import { selectOriginals, type RetentionMeter } from './retention.ts';
 
 /** How much raw history and how many summary nodes to display. */
@@ -456,6 +457,14 @@ export function prepareView(
     state.visible = [...visible];
 
     const reminders: Reminder[] = [];
+    if (reason !== 'initial') {
+      reminders.push(
+        freezeReminder({
+          after: completedSteps - 1,
+          text: prompts.rebuildNotice,
+        }),
+      );
+    }
     if (completedSteps - reminderAnchor >= reminderEvery) {
       reminders.push(
         freezeReminder({

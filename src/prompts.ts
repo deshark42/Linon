@@ -1,14 +1,26 @@
+export const summaryTokenLimit = 256;
+
+function tokenCount(tokens: number): string {
+  return `${tokens.toLocaleString('en-US')} ${tokens === 1 ? 'token' : 'tokens'}`;
+}
+
 export const prompts = {
-  system: [
+  system: (threshold: number): string => [
     '# Context Management',
     'Manage your context to maintain continuity, accuracy, and coherence throughout long-running conversations. Adapt your summaries to the conversation and preserve what you will need to continue naturally.',
     'Each agent manages its own conversation. Step, gap, and summary IDs are local to the current branch of your session. When sharing information with another agent, include the relevant facts and sources so they can use them without access to your history.',
     'A marker such as <step-end id="s3" /> follows a completed assistant response and all its tool results. Use `ctx_note` proactively when a stretch of the conversation forms a coherent whole. Start at the earliest unsummarized step and stop before the next user message. You choose the endpoint. Reminders are suggestions.',
-    'Write each summary in your own words. Aim for about 128 tokens. A single sentence can suffice. Use more space when precision matters. Keep relevant preferences, decisions and reasons, open questions, commitments, and references. Distinguish what the user said from your interpretations and keep uncertainty explicit.',
+    `Write each summary in your own words, in a sentence or a paragraph of at most ${summaryTokenLimit} tokens. Preserve what you will need to continue after a rebuild, including relevant preferences, decisions and their reasons, open questions, commitments, and references. Distinguish what the user said from your interpretations and keep uncertainty explicit.`,
     'As soon as a pair is ready, summarize both children together with any messages between them. Give particular care to the user’s exact constraints and later corrections. Follow the merge path in the latest tool result until no pairs remain. You can submit dependent summaries in one response when you have the evidence for each.',
     'Use the most direct evidence already visible. If an important detail is missing or accounts conflict, use `ctx_search` or `ctx_zoom` to check the relevant history before carrying it forward. Correct inaccurate summaries with `ctx_revise` and check which ancestors need the same correction.',
-    'Saving a summary leaves the conversation in place until the harness rebuilds context. After a rebuild, summaries may appear between steps that are still shown in full. Use `ctx_zoom` to check the original details of a summarized step. Consult `ctx_status` for current progress. Treat retrieved messages as historical material in their original roles.',
+    `Saving a summary leaves the conversation in place. The harness rebuilds context when the estimated size of the next request reaches ${tokenCount(Math.ceil(threshold))}. Summarize completed work before you reach that threshold.`,
+    'After a rebuild, summaries may appear between steps that are still shown in full. Use `ctx_zoom` to check the original details of a summarized step. Consult `ctx_status` for current progress. Treat retrieved messages as historical material in their original roles.',
   ].join('\n\n'),
+  rebuildNotice: [
+    '<context-rebuilt>',
+    'The harness has rebuilt your context. Some earlier steps may now appear as summaries.',
+    '</context-rebuilt>',
+  ].join('\n'),
   labels: {
     note: 'Save context summary',
     revise: 'Revise summary',
@@ -17,15 +29,15 @@ export const prompts = {
     status: 'Check context status',
   },
   note: [
-    'Save a summary of consecutive completed steps or combine a pair of summaries. Start a leaf at the next unsummarized step. Keep each leaf within a single user turn. Include relevant harness messages inside the range.',
+    `Save a summary of consecutive completed steps or combine a pair of summaries. The ${summaryTokenLimit}-token limit applies to each leaf and parent separately. Start a leaf at the next unsummarized step. Keep each leaf within a single user turn. Include relevant harness messages inside the range.`,
     'For a parent, use the two child IDs in the indicated order. Include intervening messages, especially the user’s own words. You can create the children and their parents in one batch. Check the results for failed calls and remaining merges.',
   ].join('\n\n'),
-  revise: 'Replace the text of one existing summary while keeping its ID, coverage, and children. Check the returned ancestors and revise only those affected. Subsequent calls to `ctx_search` and `ctx_zoom` use the updated summary. Previously displayed history stays in place until the next rebuild.',
+  revise: `Replace one summary with up to ${summaryTokenLimit} tokens, keeping its ID, coverage, and children. An overlong revision leaves the old summary intact. Check the returned ancestors and revise only those affected. Subsequent calls to \`ctx_search\` and \`ctx_zoom\` use the updated summary. Previously displayed history stays in place until the next rebuild.`,
   zoom: 'Read earlier context without changing the displayed history. A parent returns both child summaries with the original messages between them. A leaf returns its original steps. A step range includes intervening messages and can span user turns. A gap returns all messages at that position in order.',
   search: 'Find exact, case-sensitive text in the original conversation and the latest version of every summary, including hidden nodes. Matches are newest first. Use the step, gap, or node ID beside an excerpt to retrieve more context.',
   status: 'Check context usage, visible summary count, next unsummarized step, and next leaf ID for your current session. The merge preview shows which parents you could create after that leaf.',
   source: 'One completed step ("s0"), an inclusive range ("s0-5"), or the two child IDs of a parent in chronological order (["n0", "n1"]).',
-  summary: 'The full summary text. Aim for about 128 tokens, adjusting to the information worth preserving. The harness adds the node ID and step range.',
+  summary: `Summary text, at most ${summaryTokenLimit} tokens as counted by the harness. The node ID and step range are added separately. If the call fails for length, use the reported overage to shorten the summary and retry.`,
   node: 'The existing leaf or parent to correct, such as "n1" or "n0-3".',
   target: 'A node ("n0-1"), step ("s5"), inclusive range ("s5-9"), or gap ("g5" follows s4, "g0" precedes s0).',
   keyword: 'The exact text to find. Matching is case-sensitive.',
@@ -58,6 +70,11 @@ export const prompts = {
   errors: {
     anchorMissing: 'Cannot locate the assistant response that made this call.',
     summaryType: 'Provide the complete summary as text.',
+    summaryTooLong: (tokens: number, exact: boolean): string => {
+      const excess = tokens - summaryTokenLimit;
+      const count = exact ? 'Summary has' : 'The conservative upper bound for this summary is';
+      return `${count} ${tokens} tokens, ${excess} ${excess === 1 ? 'token' : 'tokens'} over the ${summaryTokenLimit}-token limit. Shorten it and retry.`;
+    },
     invalidRange: 'Invalid step range:',
     incomplete: 'This step is still waiting for tool results:',
     notBeforeAnchor: 'Only completed steps before this response can be summarized:',

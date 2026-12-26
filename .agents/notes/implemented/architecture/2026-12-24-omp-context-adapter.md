@@ -50,7 +50,7 @@ omp 19.8.12 的扩展接口能读取用量，不能直接设置状态栏和 `/co
 
 `display: false` 只控制界面显示。`excludeFromContext: true` 的记录、重试恢复中被隐藏的助手回复、空正文的失败响应及 `errorRequiresCompaction` 响应不参与编号。系统提示词、工具定义和管理元数据不属于会话消息。Persistent Thinking 的临时指令不随历史持久化。Plan Mode 和 Vibe Mode 退出时会移除临时提示，适配层排除 `prewalk-plan`、`vibe-mode-context` 和 `plan-mode-context`。
 
-日期与工作目录提醒通过 `date-cwd-reminder` 记录定位。`prefix` 随宿主消息读回，`control` 作为独立提醒处理。正文恰好引用 `<system-reminder>` 不改变消息边界。插件自动发出的 `<context-reminder>` 不参与检索，`ctx_status` 返回的文本仍是工具结果。
+日期与工作目录提醒通过 `date-cwd-reminder` 记录定位。`prefix` 随宿主消息读回，`control` 作为独立提醒处理。正文恰好引用 `<system-reminder>` 不改变消息边界。插件自动发出的 `<context-reminder>` 和 `<context-rebuilt>` 只随展示状态保存，不进入原始会话，也不参与检索或解压。`ctx_status` 返回的文本仍是工具结果。
 
 ### 生成请求并读取原文
 
