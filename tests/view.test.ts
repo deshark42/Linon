@@ -1,0 +1,708 @@
+import { describe, expect, test } from 'bun:test';
+import {
+  adjustmentThreshold,
+  applyView,
+  defaultConfig,
+  prepareView,
+  selectVisible,
+  type ViewCheckpoint,
+  type ViewConfig,
+} from '../src/view.ts';
+import type { HistoryEvent, Operation, State, SummaryNode } from '../src/core.ts';
+
+const HOUR = 3_600_000;
+const TIGHT = { recentSteps: 0 };
+
+function firstLeafIndex(id: string): number {
+  return Number(id.slice(1).split('-')[0]);
+}
+
+function lastLeafIndex(id: string): number {
+  const parts = id.slice(1).split('-');
+  return Number(parts[1] ?? parts[0]);
+}
+
+function leaf(index: number, start: number, end: number): SummaryNode {
+  return { id: `n${index}`, start, end, level: 1, summary: `leaf ${index}` };
+}
+
+function parent(left: SummaryNode, right: SummaryNode, level: number): SummaryNode {
+  const start = firstLeafIndex(left.id);
+  const end = lastLeafIndex(right.id);
+  return {
+    id: `n${start}-${end}`,
+    start: left.start,
+    end: right.end,
+    level,
+    summary: `parent n${start}-${end}`,
+    children: [left.id, right.id],
+  };
+}
+
+function buildLeaves(widths: readonly number[]): SummaryNode[] {
+  const leaves: SummaryNode[] = [];
+  let step = 0;
+  widths.forEach((width, index) => {
+    leaves.push(leaf(index, step, step + width - 1));
+    step += width;
+  });
+  return leaves;
+}
+
+function complete(nodes: SummaryNode[]): SummaryNode[] {
+  let level = nodes.filter((node) => node.level === 1);
+  let height = 1;
+  while (level.length > 1) {
+    const next: SummaryNode[] = [];
+    for (let index = 0; index + 1 < level.length; index += 2) {
+      next.push(parent(level[index]!, level[index + 1]!, height + 1));
+    }
+    nodes.push(...next);
+    level = next;
+    height += 1;
+  }
+  return nodes;
+}
+
+function stateOf(nodes: readonly SummaryNode[], completedSteps: number): State {
+  return {
+    nodes: new Map(nodes.map((node) => [node.id, node])),
+    visible: [],
+    reminders: [],
+    tokens: 0,
+    nextStep: completedSteps,
+    nextLeaf: nodes.filter((node) => node.level === 1).length,
+  } as State;
+}
+
+const ids = (nodes: readonly SummaryNode[]): string[] => nodes.map((node) => node.id);
+
+const config = (overrides: Partial<ViewConfig> = {}): ViewConfig => ({ ...defaultConfig, ...overrides });
+
+const totalSteps = (widths: readonly number[]): number => widths.reduce((sum, width) => sum + width, 0);
+
+type Request = { model: string; now: number; inputBudget: number; estimatedTokens: number };
+
+const request = (overrides: Partial<Request> = {}): Request => ({
+  model: 'provider/model',
+  now: 0,
+  inputBudget: 128_000,
+  estimatedTokens: 1_000,
+  ...overrides,
+});
+
+function timeline(count: number, tokensAt: Readonly<Record<number, number>> = {}): HistoryEvent[] {
+  return Array.from({ length: count }, (_, step) => {
+    const tokens = tokensAt[step];
+    return {
+      ids: [`r${step}`],
+      kind: 'step',
+      step,
+      complete: true,
+      ...(tokens === undefined ? {} : { tokens }),
+      read: () => `step ${step}`,
+    };
+  });
+}
+
+function leafOp(id: string, start: number, end: number, anchor = 'r0', summary = `summary ${id}`): Operation {
+  return { anchor, callId: `call-${id}`, node: { id, start, end, level: 1, summary } };
+}
+
+function mergeOp(
+  id: string,
+  left: SummaryNode,
+  right: SummaryNode,
+  anchor = 'r0',
+  summary = `summary ${id}`,
+): Operation {
+  return {
+    anchor,
+    callId: `call-${id}`,
+    node: {
+      id,
+      start: left.start,
+      end: right.end,
+      level: Math.max(left.level, right.level) + 1,
+      summary,
+      children: [left.id, right.id],
+    },
+  };
+}
+
+function mergeWith(
+  stored: Map<string, SummaryNode>,
+  leftId: string,
+  rightId: string,
+  anchor = 'r0',
+): Operation {
+  const op = mergeOp(
+    `n${firstLeafIndex(leftId)}-${lastLeafIndex(rightId)}`,
+    stored.get(leftId)!,
+    stored.get(rightId)!,
+    anchor,
+  );
+  stored.set(op.node.id, op.node);
+  return op;
+}
+
+function revisionOp(node: SummaryNode, anchor: string, summary: string): Operation {
+  return { anchor, callId: `revise-${node.id}`, node: { ...node, summary }, revision: true };
+}
+
+function stateFrom(ops: readonly Operation[], events: readonly HistoryEvent[]): State {
+  const nodes = new Map<string, SummaryNode>();
+  for (const op of ops) nodes.set(op.node.id, op.node);
+  return {
+    nodes,
+    visible: [],
+    reminders: [],
+    tokens: 0,
+    nextStep: events.length,
+    nextLeaf: [...nodes.values()].filter((node) => node.level === 1).length,
+  } as State;
+}
+
+function rename(state: State, id: string, summary: string): void {
+  const node = state.nodes.get(id);
+  if (node === undefined) throw new Error(`missing node ${id}`);
+  state.nodes.set(id, { ...node, summary });
+}
+
+function run(
+  ops: readonly Operation[],
+  events: readonly HistoryEvent[],
+  previous: ViewCheckpoint | undefined,
+  overrides: Partial<Request> = {},
+  viewConfig: ViewConfig = config(TIGHT),
+): { state: State; view: ViewCheckpoint } {
+  const state = stateFrom(ops, events);
+  const view = prepareView(state, events, ops, previous, request(overrides), viewConfig);
+  return { state, view };
+}
+
+const reminderSteps = (view: ViewCheckpoint): number[] => view.reminders.map((reminder) => reminder.after);
+
+describe('adjustmentThreshold', () => {
+  test('uses the smaller of the ratio budget and the absolute cap', () => {
+    expect(adjustmentThreshold(128_000, defaultConfig)).toBe(96_000);
+    expect(adjustmentThreshold(256_000, defaultConfig)).toBe(128_000);
+    expect(adjustmentThreshold(64_000, defaultConfig)).toBe(48_000);
+    expect(adjustmentThreshold(512_000, defaultConfig)).toBe(128_000);
+  });
+
+  test('honors a custom ratio and cap', () => {
+    const custom = config({ thresholdRatio: 0.5, thresholdTokens: 10_000 });
+    expect(adjustmentThreshold(6_000, custom)).toBe(3_000);
+    expect(adjustmentThreshold(100_000, custom)).toBe(10_000);
+  });
+});
+
+describe('selectVisible', () => {
+  test('returns no summaries when every step is unsummarized', () => {
+    expect(selectVisible(stateOf([], 120), 120, defaultConfig)).toEqual([]);
+  });
+
+  test('shows earlier leaf summaries while unsummarized steps stay over budget', () => {
+    const nodes = complete(buildLeaves([10, 10, 10, 10, 10]));
+    const state = stateOf(nodes, 110);
+    expect(ids(selectVisible(state, 110, defaultConfig))).toEqual(['n0', 'n1', 'n2', 'n3', 'n4']);
+  });
+
+  test('measures retention in Step numbers, not leaf ordinals', () => {
+    const nodes = buildLeaves([7, 11, 13]);
+    const state = stateOf(nodes, 40);
+    expect(ids(selectVisible(state, 40, config({ recentSteps: 22 })))).toEqual(['n0', 'n1']);
+  });
+
+  test('counts unsummarized steps against the recent-step budget', () => {
+    const widths = [10, 10, 10, 10, 10, 5];
+    const nodes = buildLeaves(widths);
+    const state = stateOf(nodes.slice(0, 5), totalSteps(widths));
+    expect(ids(selectVisible(state, totalSteps(widths), defaultConfig))).toEqual(['n0']);
+  });
+
+  test('keeps the most recent whole leaves that fit the remaining budget', () => {
+    const widths = [10, 10, 10, 10, 10, 5];
+    const state = stateOf(buildLeaves(widths).slice(0, 5), totalSteps(widths));
+    expect(
+      ids(selectVisible(state, totalSteps(widths), config({ recentSteps: 30 }))),
+    ).toEqual(['n0', 'n1', 'n2']);
+  });
+
+  test('does not split a leaf that no longer fits', () => {
+    const state = stateOf(buildLeaves([40]), 65);
+    expect(ids(selectVisible(state, 65, defaultConfig))).toEqual(['n0']);
+  });
+
+  test('retains exactly the recent-step budget when a leaf ends on the boundary', () => {
+    const widths = [10, 10, 10, 30];
+    const state = stateOf(buildLeaves(widths).slice(0, 3), totalSteps(widths));
+    expect(ids(selectVisible(state, totalSteps(widths), defaultConfig))).toEqual(['n0']);
+  });
+
+  test('covers only leaves before the raw retention boundary', () => {
+    const widths = [10, 10, 10, 10, 10, 10, 10, 15];
+    const summaryNodes = complete(buildLeaves(widths));
+    const state = stateOf(summaryNodes, 110);
+    expect(ids(selectVisible(state, 110, defaultConfig))).toEqual([
+      'n0',
+      'n1',
+      'n2',
+      'n3',
+      'n4',
+      'n5',
+    ]);
+  });
+
+  test('shows every leaf when the leaf count fits the summary budget', () => {
+    const nodes = complete(buildLeaves([1, 1, 1, 1]));
+    const state = stateOf(nodes, 4);
+    expect(ids(selectVisible(state, 4, config({ recentSteps: 0 })))).toEqual([
+      'n0',
+      'n1',
+      'n2',
+      'n3',
+    ]);
+  });
+
+  test('picks whole subtrees for an even cover budget', () => {
+    const nodes = complete(buildLeaves(Array(16).fill(1)));
+    const state = stateOf(nodes, 16);
+    expect(ids(selectVisible(state, 16, config({ recentSteps: 0, visibleSummaries: 8 })))).toEqual([
+      'n0-3',
+      'n4-7',
+      'n8-9',
+      'n10-11',
+      'n12',
+      'n13',
+      'n14',
+      'n15',
+    ]);
+  });
+
+  test('spends spare summary slots on the most recent parents', () => {
+    const nodes = complete(buildLeaves(Array(32).fill(1)));
+    const state = stateOf(nodes, 32);
+    expect(
+      ids(selectVisible(state, 32, config({ recentSteps: 0, visibleSummaries: 4 }))),
+    ).toEqual(['n0-15', 'n16-23', 'n24-27', 'n28-31']);
+  });
+
+  test('covers the earlier leaves while the newest leaves stay as originals', () => {
+    const widths = [1, 2, 3, 4, 1, 2, 3, 4, 1, 2, 3, 4, 1, 2, 3, 4, 8, 10, ...Array(32).fill(1)];
+    const nodes = complete(buildLeaves(widths).slice(0, 18));
+    const steps = totalSteps(widths);
+    const state = stateOf(nodes, steps);
+    expect(
+      ids(selectVisible(state, steps, config({ recentSteps: 50, visibleSummaries: 8 }))),
+    ).toEqual(['n0-3', 'n4-7', 'n8-9', 'n10-11', 'n12', 'n13', 'n14', 'n15']);
+  });
+
+  test('expands a missing selected parent after choosing the cover', () => {
+    const nodes = complete(buildLeaves(Array(8).fill(1)));
+    const state = stateOf(
+      nodes.filter(
+        (node) => node.id !== 'n6-7' && node.id !== 'n4-7' && node.id !== 'n0-7',
+      ),
+      8,
+    );
+    const selected = selectVisible(state, 8, config({ recentSteps: 0, visibleSummaries: 3 }));
+    expect(ids(selected)).toEqual(['n0-3', 'n4-5', 'n6', 'n7']);
+  });
+
+  test('spends logical slots before materializing missing parents', () => {
+    const nodes = complete(buildLeaves(Array(8).fill(1)));
+    const state = stateOf(
+      nodes.filter((node) => node.id !== 'n0-3' && node.id !== 'n0-7'),
+      8,
+    );
+    const selected = selectVisible(state, 8, config({ recentSteps: 0, visibleSummaries: 3 }));
+    expect(ids(selected)).toEqual(['n0-1', 'n2-3', 'n4-5', 'n6-7']);
+  });
+
+  test('descends through missing parents instead of dropping history', () => {
+    const leaves = buildLeaves([1, 1, 1, 1]);
+    const partial = [...leaves];
+    partial.push({
+      id: 'n2-3',
+      start: 2,
+      end: 3,
+      level: 2,
+      summary: 'parent n2-3',
+      children: ['n2', 'n3'],
+    });
+    const state = stateOf(partial, 4);
+    const selected = selectVisible(state, 4, config({ recentSteps: 0, visibleSummaries: 1 }));
+    expect(ids(selected)).toEqual(['n0', 'n1', 'n2-3']);
+  });
+
+  test('keeps chronological order when parents are available', () => {
+    const nodes = complete(buildLeaves(Array(8).fill(1)));
+    const state = stateOf(nodes, 8);
+    expect(
+      ids(selectVisible(state, 8, config({ recentSteps: 0, visibleSummaries: 3 }))),
+    ).toEqual(['n0-3', 'n4-5', 'n6-7']);
+  });
+});
+
+describe('prepareView', () => {
+  test('rebuilds on the first view and displays summaries', () => {
+    const events = timeline(6);
+    const ops = [leafOp('n0', 0, 2), leafOp('n1', 3, 5)];
+    const { state, view } = run(ops, events, undefined);
+    expect(view.rebuiltBy).toBe('initial');
+    expect(ids(state.visible)).toEqual(['n0', 'n1']);
+    expect(state.reminders).toEqual([]);
+  });
+
+  test('reuses the displayed history on a plain next request', () => {
+    const events = timeline(6);
+    const ops = [leafOp('n0', 0, 2)];
+    const first = run(ops, events, undefined);
+    const second = run(ops, events, first.view, { now: 10 * 60_000 });
+    expect(second.view.rebuiltBy).toBe('initial');
+    expect(ids(second.state.visible)).toEqual(['n0']);
+    expect(second.state.visible[0]!.summary).toBe('summary n0');
+  });
+
+  test('keeps a previous display loadable through JSON', () => {
+    const events = timeline(4);
+    const ops = [leafOp('n0', 0, 3)];
+    const { view } = run(ops, events, undefined);
+    const loaded = JSON.parse(JSON.stringify(view)) as ViewCheckpoint;
+    const state = stateFrom(ops, events);
+    applyView(state, loaded);
+    expect(ids(state.visible)).toEqual(['n0']);
+    expect(state.reminders).toEqual([...view.reminders]);
+  });
+
+  test('clears a prepared display when applied without a checkpoint', () => {
+    const node = leaf(0, 0, 3);
+    const state = stateOf([node], 4);
+    state.visible = [node];
+    state.reminders = [{ after: 0, text: 'reminder' }];
+    applyView(state, undefined);
+    expect(state.visible).toEqual([]);
+    expect(state.reminders).toEqual([]);
+  });
+
+  test('applyView only restores display and never triggers a rebuild', () => {
+    const events = timeline(4);
+    const ops = [leafOp('n0', 0, 3)];
+    const { view } = run(ops, events, undefined);
+    const state = stateFrom(ops, events);
+    rename(state, 'n0', 'revised text');
+    applyView(state, view);
+    expect(state.visible[0]!.summary).toBe('summary n0');
+    expect(state.reminders).toEqual([...view.reminders]);
+  });
+
+  test('reuses the display after exactly 72 hours', () => {
+    const events = timeline(10);
+    const base = [leafOp('n0', 0, 2), leafOp('n1', 3, 9)];
+    const { view: first } = run(base, events, undefined, { now: 0 });
+    const ops = [...base, revisionOp(base[1]!.node, 'r9', 'revised text')];
+    const boundary = run(ops, events, first, { now: 72 * HOUR });
+    expect(boundary.view.rebuiltBy).toBe('initial');
+    expect(boundary.state.visible[1]!.summary).toBe('summary n1');
+    const past = run(ops, events, first, { now: 72 * HOUR + 1 });
+    expect(past.view.rebuiltBy).toBe('resume');
+    expect(past.state.visible[1]!.summary).toBe('revised text');
+  });
+
+  test('rebuilds when the model changes even far below the threshold', () => {
+    const events = timeline(4);
+    const base = leafOp('n0', 0, 3);
+    const { view: first } = run([base], events, undefined, { model: 'provider/a' });
+    const ops = [base, revisionOp(base.node, 'r3', 'revised text')];
+    const switched = run(ops, events, first, {
+      model: 'provider/b',
+      now: 60_000,
+      estimatedTokens: 1_000,
+    });
+    expect(switched.view.rebuiltBy).toBe('model');
+    expect(switched.state.visible[0]!.summary).toBe('revised text');
+  });
+
+  test('rebuilds at the adjustment threshold but not one token below', () => {
+    const base = leafOp('n0', 0, 3);
+    const { view: initial } = run([base], timeline(10), undefined);
+    const events = timeline(11, { 10: 50_000 });
+    const seen = run([base], events, initial);
+    expect(seen.view.awaitingUsage).toBe(false);
+    const ops = [base, revisionOp(base.node, 'r10', 'revised text')];
+    const below = run(ops, events, seen.view, { now: 1_000, estimatedTokens: 95_999 });
+    expect(below.view.rebuiltBy).toBe('initial');
+    expect(below.state.visible[0]!.summary).toBe('summary n0');
+    const at = run(ops, events, seen.view, { now: 1_000, estimatedTokens: 96_000 });
+    expect(at.view.rebuiltBy).toBe('threshold');
+    expect(at.state.visible[0]!.summary).toBe('revised text');
+  });
+
+  test('treats usage exactly at the threshold as not under pressure', () => {
+    const first = run([], timeline(10), undefined);
+    const events = timeline(11, { 10: 96_000 });
+    const second = run([], events, first.view);
+    expect(second.view.pressure).toBe(false);
+    expect(second.view.waiting).toBe(false);
+    expect(second.view.reminders).toEqual([]);
+  });
+
+  test('keeps reminders across reuse and clears them on a rebuild', () => {
+    const first = run([], timeline(0), undefined);
+    const warned = run([], timeline(25), first.view);
+    expect(reminderSteps(warned.view)).toEqual([24]);
+    const reused = run([], timeline(25), warned.view, { now: 1_000 });
+    expect(reminderSteps(reused.view)).toEqual([24]);
+    const switched = run([], timeline(25), reused.view, {
+      model: 'other/model',
+      now: 2_000,
+    });
+    expect(reminderSteps(switched.view)).toEqual([]);
+  });
+
+  test('does not backfill a periodic reminder onto an existing session', () => {
+    const events = timeline(30);
+    const { view, state } = run([], events, undefined);
+    expect(view.reminderAnchor).toBe(30);
+    expect(state.reminders).toEqual([]);
+  });
+
+  test('reminds every configured number of completed steps', () => {
+    const first = run([], timeline(0), undefined);
+    const at25 = run([], timeline(25), first.view);
+    expect(reminderSteps(at25.view)).toEqual([24]);
+    const at50 = run([], timeline(50), at25.view);
+    expect(reminderSteps(at50.view)).toEqual([24, 49]);
+  });
+
+  test('restarts the reminder count after a leaf summary', () => {
+    const first = run([], timeline(0), undefined);
+    const leaf = leafOp('n0', 0, 18, 'r19');
+    const created = run([leaf], timeline(20), first.view);
+    expect(created.view.reminders).toEqual([]);
+    const quiet = run([leaf], timeline(40), created.view);
+    expect(quiet.view.reminders).toEqual([]);
+    const at44 = run([leaf], timeline(44), quiet.view);
+    expect(at44.view.reminders).toEqual([]);
+    const later = run([leaf], timeline(45), at44.view);
+    expect(reminderSteps(later.view)).toEqual([44]);
+  });
+
+  test('does not restart the reminder count after a parent merge', () => {
+    const first = run([], timeline(0), undefined);
+    const n0 = leafOp('n0', 0, 9, 'r19').node;
+    const n1 = leafOp('n1', 10, 18, 'r19').node;
+    const leaves = [leafOp('n0', 0, 9, 'r19'), leafOp('n1', 10, 18, 'r19')];
+    const created = run(leaves, timeline(20), first.view);
+    const mergedOps = [...leaves, mergeOp('n0-1', n0, n1, 'r30')];
+    const merged = run(mergedOps, timeline(31), created.view);
+    const later = run(mergedOps, timeline(45), merged.view);
+    expect(reminderSteps(later.view)).toEqual([44]);
+  });
+
+  test('ignores usage that predates the displayed rebuild', () => {
+    const events = timeline(10, { 9: 132_000 });
+    const { view, state } = run([], events, undefined, { estimatedTokens: 1_000 });
+    expect(view.awaitingUsage).toBe(true);
+    expect(state.reminders).toEqual([]);
+  });
+
+  test('does not rebuild from a stale high estimate while awaiting new usage', () => {
+    const events = timeline(10, { 9: 132_000 });
+    const first = run([], events, undefined, { estimatedTokens: 1_000 });
+    const second = run([], events, first.view, { now: 1_000, estimatedTokens: 132_000 });
+    expect(second.view.rebuiltBy).toBe('initial');
+    expect(second.view.waiting).toBe(false);
+    expect(second.state.reminders).toEqual([]);
+  });
+
+  test('turns the first new usage above the threshold into one pressure reminder', () => {
+    const base = leafOp('n0', 0, 9);
+    const first = run([base], timeline(10), undefined);
+    const events = timeline(11, { 10: 132_000 });
+    const second = run([base], events, first.view, { now: 1_000, estimatedTokens: 132_000 });
+    expect(second.view.rebuiltBy).toBe('initial');
+    expect(second.view.pressure).toBe(true);
+    expect(second.view.waiting).toBe(true);
+    expect(reminderSteps(second.view)).toEqual([10]);
+    expect(second.state.visible[0]!.summary).toBe('summary n0');
+    rename(second.state, 'n0', 'newer text');
+    const third = run([base], events, second.view, { now: 2_000, estimatedTokens: 132_000 });
+    expect(third.view.rebuiltBy).toBe('initial');
+    expect(third.state.visible[0]!.summary).toBe('summary n0');
+    expect(reminderSteps(third.view)).toEqual([10]);
+  });
+
+  test('does not rebuild for a revision while waiting for compression', () => {
+    const base = leafOp('n0', 0, 9);
+    const first = run([base], timeline(10), undefined);
+    const events = timeline(11, { 10: 132_000 });
+    const pressured = run([base], events, first.view, { now: 1_000, estimatedTokens: 132_000 });
+    const ops = [base, revisionOp(base.node, 'r10', 'revised text')];
+    const revised = run(ops, events, pressured.view, { now: 2_000, estimatedTokens: 132_000 });
+    expect(revised.view.rebuiltBy).toBe('initial');
+    expect(revised.state.visible[0]!.summary).toBe('summary n0');
+    expect(reminderSteps(revised.view)).toEqual([10]);
+    const unchanged = run(ops, events, revised.view, { now: 3_000, estimatedTokens: 132_000 });
+    expect(unchanged.state.visible[0]!.summary).toBe('summary n0');
+    expect(reminderSteps(unchanged.view)).toEqual([10]);
+  });
+
+  test('waits for the remaining merge path before rebuilding', () => {
+    const first = run([], timeline(24), undefined);
+    const events = timeline(25, { 24: 132_000 });
+    const pressured = run([], events, first.view, { now: 1_000, estimatedTokens: 132_000 });
+    expect(reminderSteps(pressured.view)).toEqual([24]);
+    const n0 = leafOp('n0', 0, 9, 'r24').node;
+    const n1 = leafOp('n1', 10, 18, 'r24').node;
+    const leaves = [leafOp('n0', 0, 9, 'r24'), leafOp('n1', 10, 18, 'r24')];
+    const partial = run(leaves, events, pressured.view, { now: 2_000, estimatedTokens: 132_000 });
+    expect(partial.view.rebuiltBy).toBe('initial');
+    expect(partial.state.visible).toEqual([]);
+    expect(reminderSteps(partial.view)).toEqual([24]);
+    const ops = [...leaves, mergeOp('n0-1', n0, n1, 'r24')];
+    const rebuilt = run(ops, events, partial.view, { now: 3_000, estimatedTokens: 132_000 });
+    expect(rebuilt.view.rebuiltBy).toBe('compression');
+    expect(rebuilt.state.reminders).toEqual([]);
+    expect(ids(rebuilt.state.visible)).toEqual(['n0', 'n1']);
+  });
+
+  test('rebuilds once a durable create leaves no pending merges', () => {
+    const first = run([], timeline(24), undefined);
+    const events = timeline(25, { 24: 132_000 });
+    const pressured = run([], events, first.view, { now: 1_000, estimatedTokens: 132_000 });
+    const ops = [leafOp('n0', 0, 23, 'r24')];
+    const rebuilt = run(ops, events, pressured.view, { now: 2_000, estimatedTokens: 132_000 });
+    expect(rebuilt.view.rebuiltBy).toBe('compression');
+    expect(reminderSteps(rebuilt.view)).toEqual([]);
+    expect(ids(rebuilt.state.visible)).toEqual(['n0']);
+    const unchanged = run(ops, events, rebuilt.view, { now: 3_000, estimatedTokens: 132_000 });
+    expect(unchanged.view.rebuiltBy).toBe('compression');
+    expect(ids(unchanged.state.visible)).toEqual(['n0']);
+    expect(unchanged.state.reminders).toEqual([]);
+  });
+
+  test('merges a due periodic reminder with the pressure reminder', () => {
+    const first = run([], timeline(24), undefined);
+    const events = timeline(49, { 48: 132_000 });
+    const warned = run([], events, first.view, { now: 1_000, estimatedTokens: 132_000 });
+    expect(warned.view.waiting).toBe(true);
+    expect(reminderSteps(warned.view)).toEqual([48]);
+    const repeat = run([], events, warned.view, { now: 2_000, estimatedTokens: 132_000 });
+    expect(reminderSteps(repeat.view)).toEqual([48]);
+  });
+
+  test('evaluates usage from new steps after a rebuild, not the old request', () => {
+    const first = run([], timeline(24), undefined);
+    const events = timeline(25, { 24: 132_000 });
+    const pressured = run([], events, first.view, { now: 1_000, estimatedTokens: 132_000 });
+    const ops = [leafOp('n0', 0, 23, 'r24')];
+    const rebuilt = run(ops, events, pressured.view, { now: 2_000, estimatedTokens: 132_000 });
+    const quiet = run(ops, events, rebuilt.view, { now: 3_000, estimatedTokens: 132_000 });
+    expect(quiet.view.waiting).toBe(false);
+    expect(quiet.state.reminders).toEqual([]);
+    const next = timeline(26, { 24: 132_000, 25: 132_000 });
+    const observed = run(ops, next, quiet.view, { now: 4_000, estimatedTokens: 132_000 });
+    expect(reminderSteps(observed.view)).toEqual([25]);
+    expect(observed.view.waiting).toBe(true);
+  });
+
+  test('judges new usage after a threshold rebuild against the new threshold', () => {
+    const first = run([], timeline(10), undefined, { inputBudget: 256_000 });
+    const seen = run([], timeline(11, { 10: 50_000 }), first.view, { inputBudget: 256_000 });
+    const rebuilt = run([], timeline(11), seen.view, {
+      inputBudget: 256_000,
+      estimatedTokens: 128_000,
+    });
+    expect(rebuilt.view.rebuiltBy).toBe('threshold');
+    expect(rebuilt.view.pressure).toBe(true);
+    expect(rebuilt.view.waiting).toBe(false);
+    const high = run([], timeline(12, { 11: 132_000 }), rebuilt.view, { inputBudget: 256_000 });
+    expect(high.view.pressure).toBe(true);
+    expect(high.view.waiting).toBe(true);
+    expect(reminderSteps(high.view)).toEqual([11]);
+    const low = run([], timeline(12, { 11: 60_000 }), rebuilt.view, { inputBudget: 256_000 });
+    expect(low.view.pressure).toBe(false);
+    expect(low.view.waiting).toBe(false);
+    expect(low.view.reminders).toEqual([]);
+  });
+
+  test('waits for the staged root merge after the last leaf is created', () => {
+    const first = run([], timeline(24), undefined);
+    const events = timeline(25, { 24: 132_000 });
+    const pressured = run([], events, first.view, { now: 1_000, estimatedTokens: 132_000 });
+    expect(pressured.view.waiting).toBe(true);
+    const leaves = Array.from({ length: 8 }, (_, index) => leafOp(`n${index}`, index, index, 'r24'));
+    const stored = new Map(leaves.map((op) => [op.node.id, op.node]));
+    const ops = [
+      ...leaves,
+      mergeWith(stored, 'n0', 'n1', 'r24'),
+      mergeWith(stored, 'n2', 'n3', 'r24'),
+      mergeWith(stored, 'n4', 'n5', 'r24'),
+      mergeWith(stored, 'n6', 'n7', 'r24'),
+      mergeWith(stored, 'n0-1', 'n2-3', 'r24'),
+      mergeWith(stored, 'n4-5', 'n6-7', 'r24'),
+    ];
+    const staged = run(ops, events, pressured.view, { now: 2_000, estimatedTokens: 132_000 });
+    expect(staged.view.rebuiltBy).toBe('initial');
+    expect(staged.state.visible).toEqual([]);
+    expect(reminderSteps(staged.view)).toEqual([24]);
+    const root = mergeWith(stored, 'n0-3', 'n4-7', 'r24');
+    const rebuilt = run([...ops, root], events, staged.view, {
+      now: 3_000,
+      estimatedTokens: 132_000,
+    });
+    expect(rebuilt.view.rebuiltBy).toBe('compression');
+    expect(rebuilt.state.reminders).toEqual([]);
+    expect(ids(rebuilt.state.visible)).toEqual(['n0', 'n1', 'n2', 'n3', 'n4', 'n5', 'n6', 'n7']);
+  });
+
+  test('rebuilds once when one response creates the whole summary tree', () => {
+    const first = run([], timeline(24), undefined);
+    const events = timeline(25, { 24: 132_000 });
+    const pressured = run([], events, first.view, { now: 1_000, estimatedTokens: 132_000 });
+    const leaves = Array.from({ length: 4 }, (_, index) => leafOp(`n${index}`, index, index, 'r24'));
+    const stored = new Map(leaves.map((op) => [op.node.id, op.node]));
+    const ops = [
+      ...leaves,
+      mergeWith(stored, 'n0', 'n1', 'r24'),
+      mergeWith(stored, 'n2', 'n3', 'r24'),
+      mergeWith(stored, 'n0-1', 'n2-3', 'r24'),
+    ];
+    const rebuilt = run(ops, events, pressured.view, { now: 2_000, estimatedTokens: 132_000 });
+    expect(rebuilt.view.rebuiltBy).toBe('compression');
+    expect(ids(rebuilt.state.visible)).toEqual(['n0', 'n1', 'n2', 'n3']);
+    const repeat = run(ops, events, rebuilt.view, { now: 3_000, estimatedTokens: 132_000 });
+    expect(repeat.view.rebuiltBy).toBe('compression');
+    expect(ids(repeat.state.visible)).toEqual(['n0', 'n1', 'n2', 'n3']);
+  });
+
+  test('applies the new model threshold when judging post-switch usage', () => {
+    const events = timeline(10);
+    const base = leafOp('n0', 0, 9);
+    const first = run([base], events, undefined, {
+      model: 'provider/a',
+      inputBudget: 256_000,
+    });
+    const ops = [base, revisionOp(base.node, 'r9', 'revised text')];
+    const switched = run(ops, events, first.view, {
+      model: 'provider/b',
+      inputBudget: 128_000,
+      now: 1_000,
+      estimatedTokens: 1_000,
+    });
+    expect(switched.view.rebuiltBy).toBe('model');
+    expect(switched.state.visible[0]!.summary).toBe('revised text');
+    const next = timeline(12, { 10: 100_000, 11: 100_000 });
+    const observed = run(ops, next, switched.view, {
+      model: 'provider/b',
+      inputBudget: 128_000,
+      now: 2_000,
+      estimatedTokens: 100_000,
+    });
+    expect(reminderSteps(observed.view)).toEqual([10]);
+    expect(observed.view.waiting).toBe(true);
+  });
+});

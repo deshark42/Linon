@@ -13,27 +13,14 @@ import {
   groupEvents,
   renderSummary,
   type HistoryEvent,
-  type Operation,
   type RecordInput,
   type State,
   type SummaryNode,
 } from '../core.ts';
-import { prompts } from '../prompts.ts';
-import {
-  contentText,
-  expireToolResult,
-  isRecord,
-  markMessage,
-  marker,
-  messageTimestamp,
-  prefixRead,
-  rewriteNativeReferences,
-  serializeMessage,
-} from './serialize.ts';
+import { isRecord, messageTimestamp, prefixRead, serializeMessage } from './serialize.ts';
 
 const DATE_CWD_REMINDER_CUSTOM_TYPE = 'date-cwd-reminder';
 const TRANSIENT_CUSTOM_TYPES = new Set(['prewalk-plan', 'vibe-mode-context', 'plan-mode-context']);
-const CONTEXT_STATUS_TOOL = 'context_status';
 
 interface DatePlacement {
   conversation: string;
@@ -51,14 +38,15 @@ interface OwnedPlacement extends DatePlacement {
 interface Collected {
   events: HistoryEvent[];
   rawByEntry: Map<string, AgentMessage[]>;
+  controlIds: Set<string>;
   skipped: AgentMessage[];
-  controls: { id: string; reminder: string }[];
-  prefixes: { id: string; reminder: string }[];
 }
 
 interface Expected {
   eventIndex: number;
   message: AgentMessage;
+  /** A stored date/cwd control: matched by body, never by turn key. */
+  control?: true;
 }
 
 interface TurnInfo {
@@ -66,117 +54,124 @@ interface TurnInfo {
   byDigest: Map<string, HistoryEvent>;
 }
 
-export interface ProjectionScope {
-  pendingUserMarkers?: { body: string; index: number }[];
-}
-
-interface PayloadUser {
-  body: string;
-  hasMarker: (index: number) => boolean;
-  hasAnyMarker: () => boolean;
-  mark: (index: number) => void;
-}
-
-const DATE_REMINDER = /^(<system-reminder>[\s\S]*?<\/system-reminder>\s*)/;
-
-function splitDateReminder(text: string): { prefix: string; body: string } {
-  const match = DATE_REMINDER.exec(text);
-  if (match === null || !/(Today|current working directory)/.test(match[1]!)) {
-    return { prefix: '', body: text };
-  }
-  return { prefix: match[1]!, body: text.slice(match[1]!.length) };
-}
-
-function userBodyText(text: string): string {
-  return splitDateReminder(text).body.replace(/^\[E\d+\]\s*/, '').trim();
-}
-
-function rememberUser(scope: ProjectionScope | undefined, message: AgentMessage, index: number): void {
-  if (scope === undefined || message.role !== 'user') return;
-  const body = userBodyText(contentText(message.content));
-  if (body.length === 0) return;
-  scope.pendingUserMarkers ??= [];
-  scope.pendingUserMarkers.push({ body, index });
-}
-
-function markUserText(text: string, index: number): string {
-  if (/\[E\d+\]/.test(text)) return text;
-  const { prefix, body } = splitDateReminder(text);
-  const value = marker(index);
-  const trimmed = body.replace(/^\s+/, '');
-  return `${prefix}${value}${trimmed.length === 0 ? '' : `\n${trimmed}`}`;
-}
-
-function isDateReminderBlock(text: string): boolean {
-  const { prefix, body } = splitDateReminder(text);
-  return prefix.length > 0 && body.trim().length === 0;
-}
-
 export function history(entries: readonly SessionEntry[]): HistoryEvent[] {
   return collect(entries).events;
 }
 
+/**
+ * Rewrite the provider-bound message list to the displayed history.
+ *
+ * `state.visible` holds the summary nodes to display (with any frozen text from
+ * `prepareView`) and `state.reminders` the independent reminders to append.
+ * Original messages are only ever dropped whole or passed through unchanged;
+ * summaries, step-end markers and reminders are appended as new messages.
+ */
 export function project(
   messages: AgentMessage[],
   events: readonly HistoryEvent[],
   state: State,
-  ops: readonly Operation[],
   entries: readonly SessionEntry[],
-  scope?: ProjectionScope,
 ): AgentMessage[] {
-  if (scope !== undefined) scope.pendingUserMarkers = [];
   const collected = collect(entries);
-  const indexById = eventIndices(events);
-  const expected = expectedMessages(collected, events, indexById);
+  const expected = expectedMessages(collected, events);
   const skipped = collected.skipped;
-  const opsByEvent = operationsByEvent(events, ops, indexById);
-  const latestCompression = latestAnchor(events, ops, indexById);
-  const nodes = [...state.visible].sort((a, b) => a.start - b.start || a.end - b.end);
-  const summaryDone = new Set<string>();
-  const reminders = [...state.reminders].sort((a, b) => a.after - b.after);
-  let reminderAt = 0;
-  const output: AgentMessage[] = [];
-  const seenEvent = new Set<number>();
-  const timestampByEvent = new Map<number, number>();
-  for (const item of expected) {
-    if (!timestampByEvent.has(item.eventIndex)) timestampByEvent.set(item.eventIndex, messageTimestamp(item.message));
+  const nodes = [...state.visible].sort(
+    (left, right) =>
+      left.start - right.start ||
+      left.end - right.end ||
+      (left.id < right.id ? -1 : left.id > right.id ? 1 : 0),
+  );
+  const reminders = [...state.reminders].sort((left, right) => left.after - right.after);
+  const coveredBy = eventCoverage(events, nodes);
+  const stepStartedAt = new Map<number, number>();
+  const remaining = new Map<number, number>();
+  const toolCallAt = new Map<string, number>();
+  for (const [position, item] of expected.entries()) {
+    const event = events[item.eventIndex];
+    remaining.set(item.eventIndex, (remaining.get(item.eventIndex) ?? 0) + 1);
+    if (item.message.role === 'toolResult' && !toolCallAt.has(item.message.toolCallId)) {
+      toolCallAt.set(item.message.toolCallId, position);
+    }
+    if (event?.kind !== 'step' || stepStartedAt.has(event.step)) continue;
+    stepStartedAt.set(event.step, messageTimestamp(item.message));
   }
+  const matched = new Uint8Array(expected.length);
 
-  const pushReminders = (through: number): void => {
+  const now = Date.now();
+  const output: AgentMessage[] = [];
+  const emitted = new Set<string>();
+  const marked = new Set<number>();
+  let nodeAt = 0;
+  let reminderAt = 0;
+  let expectedAt = 0;
+
+  const flushReminders = (through: number): void => {
     while (reminderAt < reminders.length && (reminders[reminderAt]?.after ?? Infinity) <= through) {
       const reminder = reminders[reminderAt++];
+      if (reminder === undefined) break;
       output.push({
         role: 'developer',
         content: reminder.text,
         synthetic: true,
-        timestamp: Date.now(),
+        timestamp: now,
       });
     }
   };
-  const pushSummariesBefore = (eventIndex: number): void => {
-    for (const node of nodes) {
-      if (node.start > eventIndex || summaryDone.has(node.id)) continue;
-      summaryDone.add(node.id);
-      output.push(summaryMessage(node, timestampByEvent.get(node.start)));
+  const emitNode = (node: SummaryNode): void => {
+    if (emitted.has(node.id)) return;
+    emitted.add(node.id);
+    output.push(summaryMessage(node, stepStartedAt.get(node.start) ?? now));
+    flushReminders(node.end);
+  };
+  const emitBefore = (step: number): void => {
+    while (nodeAt < nodes.length) {
+      const node = nodes[nodeAt];
+      if (node === undefined || node.end >= step) break;
+      nodeAt += 1;
+      emitNode(node);
     }
   };
-  const nodeAt = (eventIndex: number): SummaryNode | undefined =>
-    nodes.find((node) => node.start <= eventIndex && eventIndex <= node.end);
+  const flushStep = (step: number): void => {
+    output.push({
+      role: 'developer',
+      content: `<step-end id="s${step}" />`,
+      attribution: 'agent',
+      synthetic: true,
+      timestamp: now,
+    });
+    flushReminders(step);
+  };
 
-  const lastExpected = new Map<number, number>();
-  expected.forEach((item, position) => lastExpected.set(item.eventIndex, position));
-
-  let expectedAt = 0;
   const findExpected = (message: AgentMessage): number => {
+    if (message.role === 'toolResult') {
+      const owner = toolCallAt.get(message.toolCallId);
+      if (owner !== undefined && matched[owner] !== 1) {
+        const candidate = expected[owner];
+        if (candidate !== undefined && sameTurn(candidate.message, message)) return owner;
+      }
+    }
+    while (expectedAt < expected.length && matched[expectedAt] === 1) expectedAt += 1;
     for (let index = expectedAt; index < expected.length; index++) {
+      if (matched[index] === 1) continue;
       const candidate = expected[index];
-      if (candidate !== undefined && sameTurn(candidate.message, message)) return index;
+      if (candidate === undefined || candidate.control === true) continue;
+      if (sameTurn(candidate.message, message)) return index;
+    }
+    if (message.role === 'developer') {
+      const text = serializeMessage(message);
+      for (const [index, candidate] of expected.entries()) {
+        if (candidate.control !== true || matched[index] === 1) continue;
+        if (serializeMessage(candidate.message) === text) return index;
+      }
     }
     if (message.role !== 'user') return -1;
     const text = serializeMessage(message);
     for (let index = expectedAt; index < expected.length; index++) {
+      if (matched[index] === 1) continue;
       const candidate = expected[index];
-      if (candidate === undefined || candidate.message.role !== 'user') continue;
+      if (candidate === undefined || candidate.control === true) continue;
+      if (candidate.message.role !== 'user') continue;
+      if (isUserMessage(candidate.message) !== isUserMessage(message)) continue;
       const expectedText = serializeMessage(candidate.message);
       if (
         text === expectedText ||
@@ -190,321 +185,62 @@ export function project(
     }
     return -1;
   };
-  const usedControls = new Set<string>();
-  const lastUserPosition = findLastIndex(messages, (message) => message.role === 'user');
-  for (const [position, message] of messages.entries()) {
-    pushReminders((expected[expectedAt]?.eventIndex ?? Infinity) - 1);
+
+  for (const message of messages) {
     const match = findExpected(message);
     if (match < 0) {
       if (skipped.some((entryMessage) => sameMessage(entryMessage, message))) continue;
-      if (message.role === 'developer') {
-        const text = contentText(message.content);
-        const control = collected.controls.find(
-          (candidate) => !usedControls.has(candidate.id) && candidate.reminder === text,
-        );
-        const controlIndex = control === undefined ? undefined : indexById.get(control.id);
-        if (control !== undefined && controlIndex !== undefined) {
-          usedControls.add(control.id);
-          output.push(markMessage(message, controlIndex));
-          continue;
-        }
-      }
-      if (
-        message.role === 'user' &&
-        position === lastUserPosition &&
-        expectedAt >= expected.length &&
-        contentText(message.content).length > 0
-      ) {
-        rememberUser(scope, message, events.length);
-        output.push(markMessage(message, events.length));
-        continue;
-      }
       output.push(message);
       continue;
     }
-    const item = expected[match]!;
-    expectedAt = match + 1;
-    const eventIndex = item.eventIndex;
-    pushSummariesBefore(eventIndex);
-    const node = nodeAt(eventIndex);
-    if (node !== undefined) {
-      if (!summaryDone.has(node.id)) {
-        summaryDone.add(node.id);
-        output.push(summaryMessage(node, timestampByEvent.get(node.start)));
-      }
-      pushReminders(node.end);
+    const item = expected[match];
+    if (item === undefined) {
+      output.push(message);
       continue;
     }
-    if (message.role === 'user') rememberUser(scope, message, eventIndex);
-    let transformed = message;
-    if (
-      transformed.role === 'toolResult' &&
-      transformed.toolName === CONTEXT_STATUS_TOOL &&
-      latestCompression !== undefined &&
-      eventIndex < latestCompression
-    ) {
-      transformed = expireToolResult(transformed, prompts.expired);
+    matched[match] = 1;
+    const event = events[item.eventIndex];
+    if (event === undefined) {
+      output.push(message);
+      continue;
     }
-    if (!seenEvent.has(eventIndex)) {
-      seenEvent.add(eventIndex);
-      transformed = markMessage(transformed, eventIndex);
+    const left = (remaining.get(item.eventIndex) ?? 1) - 1;
+    remaining.set(item.eventIndex, left);
+    const node = coveredBy[item.eventIndex];
+    if (node !== undefined) {
+      emitBefore(node.start);
+      if (!emitted.has(node.id)) emitNode(node);
+      continue;
     }
-    const eventOps = opsByEvent.get(eventIndex);
-    if (eventOps !== undefined && transformed.role === 'assistant') {
-      const references = new Map(eventOps.map((op) => [op.callId, prompts.reference(op.node.id)]));
-      transformed = rewriteNativeReferences(transformed, references);
-    }
-    output.push(transformed);
-    if (lastExpected.get(eventIndex) === match) pushReminders(eventIndex);
+    emitBefore(event.step);
+    output.push(message);
+    if (event.kind !== 'step' || left > 0 || event.complete === false) continue;
+    if (marked.has(item.eventIndex)) continue;
+    marked.add(item.eventIndex);
+    flushStep(event.step);
   }
 
-  for (const node of nodes) {
-    if (summaryDone.has(node.id)) continue;
-    summaryDone.add(node.id);
-    output.push(summaryMessage(node, timestampByEvent.get(node.start)));
-  }
-  pushReminders(Infinity);
+  emitBefore(Infinity);
+  flushReminders(Infinity);
   return output;
 }
 
-export function projectPayload(
-  payload: unknown,
+function eventCoverage(
   events: readonly HistoryEvent[],
-  state: State,
-  entries: readonly SessionEntry[],
-  scope?: ProjectionScope,
-): unknown {
-  const collected = collect(entries);
-  const indexById = eventIndices(events);
-  const nodes = state.visible;
-  const users = payloadUsers(payload);
-  if (!applyPendingUserMarkers(users, scope)) applyEventUserMarkers(users, events, collected, nodes);
-  const controlParts = payloadParts(payload);
-  const used = new Set<PayloadPart>();
-
-  for (const control of collected.controls) {
-    const index = indexById.get(control.id);
-    if (index === undefined || insideNode(index, nodes)) continue;
-    if (controlParts.some((candidate) => hasEventMarker(candidate.groupText(), index))) continue;
-    const part = controlParts.find(
-      (candidate) =>
-        !used.has(candidate) &&
-        !hasAnyEventMarker(candidate.groupText()) &&
-        (candidate.role === 'developer' || candidate.role === 'user') &&
-        candidate.text === control.reminder,
-    );
-    if (part === undefined) continue;
-    used.add(part);
-    if (part.text === control.reminder) part.setText(`${marker(index)} ${part.text}`);
-  }
-
-  for (const prefix of collected.prefixes) {
-    const index = indexById.get(prefix.id);
-    if (index === undefined || insideNode(index, nodes)) continue;
-    if (controlParts.some((candidate) => hasEventMarker(candidate.groupText(), index))) continue;
-    const prefixText = `${prefix.reminder}\n\n`;
-    const part = controlParts.find((candidate) => {
-      if (used.has(candidate) || candidate.role !== 'user' || hasAnyEventMarker(candidate.groupText())) return false;
-      if (candidate.text === prefix.reminder) return true;
-      return candidate.text.startsWith(prefixText);
-    });
-    if (part === undefined) continue;
-    used.add(part);
-    if (part.text === prefix.reminder) {
-      part.setText(`${part.text}\n\n${marker(index)}`);
-    } else {
-      part.setText(`${prefixText}${marker(index)} ${part.text.slice(prefixText.length)}`);
-    }
-  }
-
-  return payload;
-}
-
-function hasAnyEventMarker(text: string): boolean {
-  return /\[E\d+\]/.test(text);
-}
-
-function hasEventMarker(text: string, index: number): boolean {
-  const escaped = marker(index).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  return new RegExp(`(^|\\s)${escaped}(?=\\s|$)`).test(text);
-}
-
-function insideNode(index: number, nodes: readonly SummaryNode[]): boolean {
-  return nodes.some((node) => node.start <= index && index <= node.end);
-}
-
-interface PayloadPart {
-  text: string;
-  role: string | undefined;
-  setText: (text: string) => void;
-  groupText: () => string;
-}
-
-function payloadParts(payload: unknown): PayloadPart[] {
-  const parts: PayloadPart[] = [];
-  const visited = new Set<unknown>();
-  const visitItems = (items: unknown): void => {
-    if (!Array.isArray(items) || visited.has(items)) return;
-    visited.add(items);
-    for (const item of items) {
-      if (!isRecord(item)) continue;
-      const role = typeof item.role === 'string' ? item.role : undefined;
-      const content = item.content;
-      if (typeof content === 'string') {
-        parts.push({
-          text: content,
-          role,
-          setText: (text) => {
-            item.content = text;
-          },
-          groupText: () => (typeof item.content === 'string' ? item.content : ''),
-        });
-        continue;
-      }
-      if (!Array.isArray(content)) continue;
-      const groupText = (): string =>
-        Array.isArray(item.content)
-          ? item.content
-              .map((block) => (isRecord(block) && typeof block.text === 'string' ? block.text : ''))
-              .join('\n')
-          : '';
-      for (const block of content) {
-        if (!isRecord(block) || typeof block.text !== 'string') continue;
-        parts.push({
-          text: block.text,
-          role,
-          setText: (text) => {
-            block.text = text;
-          },
-          groupText,
-        });
-      }
-    }
-  };
-  const visitPayload = (value: unknown, depth: number): void => {
-    if (depth > 4) return;
-    if (Array.isArray(value)) {
-      visitItems(value);
-      return;
-    }
-    if (!isRecord(value)) return;
-    visitItems(value.input);
-    visitItems(value.messages);
-    visitPayload(value.body, depth + 1);
-    visitPayload(value.request, depth + 1);
-    visitPayload(value.params, depth + 1);
-  };
-  visitPayload(payload, 0);
-  return parts;
-}
-
-function applyPendingUserMarkers(users: readonly PayloadUser[], scope: ProjectionScope | undefined): boolean {
-  const pending = scope?.pendingUserMarkers;
-  if (pending === undefined || pending.length === 0) return false;
-  const consumed = new Set<number>();
-  for (const request of pending) {
-    const already = users.findIndex((user, index) => !consumed.has(index) && user.hasMarker(request.index));
-    if (already >= 0) {
-      consumed.add(already);
-      continue;
-    }
-    const target = users.findIndex(
-      (user, index) => !consumed.has(index) && !user.hasAnyMarker() && user.body === request.body,
-    );
-    if (target < 0) continue;
-    users[target]!.mark(request.index);
-    consumed.add(target);
-  }
-  return true;
-}
-
-function applyEventUserMarkers(
-  users: readonly PayloadUser[],
-  events: readonly HistoryEvent[],
-  collected: Collected,
   nodes: readonly SummaryNode[],
-): void {
-  const candidates: { index: number; body: string }[] = [];
+): (SummaryNode | undefined)[] {
+  const coverage: (SummaryNode | undefined)[] = new Array(events.length);
+  if (nodes.length === 0) return coverage;
+  let at = 0;
   for (const [index, event] of events.entries()) {
-    if (insideNode(index, nodes)) continue;
-    const message = collected.rawByEntry.get(event.ids[0] ?? '')?.[0];
-    if (message === undefined || message.role !== 'user') continue;
-    const body = userBodyText(contentText(message.content));
-    if (body.length > 0) candidates.push({ index, body });
+    const step = event.step;
+    while (at < nodes.length && (nodes[at]?.end ?? Infinity) < step) at += 1;
+    const node = nodes[at];
+    if (node === undefined) continue;
+    const inside = event.kind === 'step' ? node.start <= step : node.start < step;
+    if (inside) coverage[index] = node;
   }
-  const used = new Set<number>();
-  for (const user of users) {
-    for (const candidate of candidates) {
-      if (!used.has(candidate.index) && candidate.body === user.body && user.hasMarker(candidate.index)) {
-        used.add(candidate.index);
-      }
-    }
-  }
-  for (const user of users) {
-    if (user.hasAnyMarker()) continue;
-    const candidate = candidates.find((entry) => !used.has(entry.index) && entry.body === user.body);
-    if (candidate === undefined) continue;
-    user.mark(candidate.index);
-    used.add(candidate.index);
-  }
-}
-
-function payloadUsers(payload: unknown): PayloadUser[] {
-  const users: PayloadUser[] = [];
-  const visited = new Set<unknown>();
-  const visitItems = (items: unknown): void => {
-    if (!Array.isArray(items) || visited.has(items)) return;
-    visited.add(items);
-    for (const item of items) {
-      if (!isRecord(item) || item.role !== 'user' || item.synthetic === true || item.preview === true) continue;
-      if (typeof item.content !== 'string' && !Array.isArray(item.content)) continue;
-      const groupText = (): string => {
-        const content = item.content;
-        if (typeof content === 'string') return content;
-        if (!Array.isArray(content)) return '';
-        return content
-          .map((block) => (isRecord(block) && typeof block.text === 'string' ? block.text : ''))
-          .join('\n');
-      };
-      const user: PayloadUser = {
-        body: userBodyText(groupText()),
-        hasMarker: (index) => hasEventMarker(groupText(), index),
-        hasAnyMarker: () => hasAnyEventMarker(groupText()),
-        mark: (index) => {
-          if (hasAnyEventMarker(groupText())) return;
-          if (typeof item.content === 'string') {
-            item.content = markUserText(item.content, index);
-            return;
-          }
-          if (!Array.isArray(item.content)) return;
-          const blocks = item.content;
-          let target = blocks.find(
-            (block) => isRecord(block) && typeof block.text === 'string' && !isDateReminderBlock(block.text),
-          );
-          if (!isRecord(target) || typeof target.text !== 'string') {
-            target = [...blocks].reverse().find((block) => isRecord(block) && typeof block.text === 'string');
-          }
-          if (isRecord(target) && typeof target.text === 'string') target.text = markUserText(target.text, index);
-        },
-      };
-      if (user.body.length > 0) users.push(user);
-    }
-  };
-  const visitPayload = (value: unknown, depth: number): void => {
-    if (depth > 4) return;
-    if (Array.isArray(value)) {
-      visitItems(value);
-      return;
-    }
-    if (!isRecord(value)) return;
-    visitItems(value.input);
-    visitItems(value.messages);
-    visitPayload(value.body, depth + 1);
-    visitPayload(value.request, depth + 1);
-    visitPayload(value.params, depth + 1);
-  };
-  visitPayload(payload, 0);
-  return users;
+  return coverage;
 }
 
 function collect(entries: readonly SessionEntry[]): Collected {
@@ -517,17 +253,25 @@ function collect(entries: readonly SessionEntry[]): Collected {
   const records: RecordInput[] = [];
 
   const addRecord = (entry: SessionEntry, message: AgentMessage): void => {
-    const read = () => serializeMessage(message);
     rawByEntry.set(entry.id, [message]);
+    const tokens = message.role === 'assistant' ? tokenCount(message) : undefined;
     records.push({
       id: entry.id,
-      kind: message.role === 'assistant' ? 'assistant' : message.role === 'toolResult' ? 'toolResult' : 'other',
-      ...(message.role === 'assistant' ? { calls: toolCallIds(message) } : {}),
-      ...(message.role === 'toolResult' ? { callId: message.toolCallId } : {}),
-      ...(message.role === 'assistant' && tokenCount(message) !== undefined
-        ? { tokens: tokenCount(message) }
+      kind:
+        message.role === 'assistant'
+          ? 'assistant'
+          : message.role === 'toolResult'
+            ? 'toolResult'
+            : isUserMessage(message)
+              ? 'user'
+              : 'other',
+      role: message.role,
+      ...(message.role === 'assistant'
+        ? { calls: message.content.flatMap((block) => (block.type === 'toolCall' ? [block.id] : [])) }
         : {}),
-      read,
+      ...(message.role === 'toolResult' ? { callId: message.toolCallId } : {}),
+      ...(tokens === undefined ? {} : { tokens }),
+      read: () => serializeMessage(message),
     });
   };
 
@@ -537,17 +281,23 @@ function collect(entries: readonly SessionEntry[]): Collected {
     records.push({
       id: compaction.id,
       kind: 'other',
+      role: 'compactionSummary',
       read: () => serializeMessage(message),
     });
   }
 
-  const retainedStart = compaction === undefined ? start : compactionRetainedStart(entries, compaction, compactionIndex);
+  const retainedStart =
+    compaction === undefined ? start : compactionRetainedStart(entries, compaction, compactionIndex);
   const tailStart = Math.max(retainedStart, start);
   const rewindSummaryIds = new Set<string>();
   for (let index = 1; index < entries.length; index++) {
     const entry = entries[index];
     const previous = entries[index - 1];
-    if (entry?.type === 'custom_message' && entry.customType === 'rewind-report' && previous?.type === 'branch_summary') {
+    if (
+      entry?.type === 'custom_message' &&
+      entry.customType === 'rewind-report' &&
+      previous?.type === 'branch_summary'
+    ) {
       rewindSummaryIds.add(previous.id);
     }
   }
@@ -574,7 +324,7 @@ function collect(entries: readonly SessionEntry[]): Collected {
 
   const events = groupEvents(records);
   const skipped: AgentMessage[] = [];
-  for (const entry of entries) {
+  for (const entry of selected) {
     if (rawByEntry.has(entry.id)) continue;
     const message = entrySource(entry);
     if (message !== undefined) skipped.push(message);
@@ -585,34 +335,39 @@ function collect(entries: readonly SessionEntry[]): Collected {
   const eventForPlacement = (placement: OwnedPlacement): HistoryEvent | undefined => {
     const direct = turnInfo.byKey.get(placement.turn);
     if (direct !== undefined) return direct;
-    if (placement.turn !== placement.conversation || placement.firstTurn === undefined) return undefined;
+    if (placement.turn !== placement.conversation || placement.firstTurn === undefined) {
+      return undefined;
+    }
     return turnInfo.byDigest.get(placement.firstTurn);
   };
-  const prefixByEvent = new Map<HistoryEvent, { reminder: string; conversation: string }>();
+
+  const prefixByEvent = new Map<HistoryEvent, string>();
   for (const placement of placements) {
     if (placement.placement !== 'prefix') continue;
     const event = eventForPlacement(placement);
-    if (event !== undefined) {
-      prefixByEvent.set(event, { reminder: placement.reminder, conversation: placement.conversation });
-    }
+    if (event !== undefined) prefixByEvent.set(event, placement.reminder);
   }
-  for (const event of events) {
-    const read = event.read;
-    const prefix = prefixByEvent.get(event);
+  for (const [event, reminder] of prefixByEvent) {
     const message = rawByEntry.get(event.ids[0] ?? '')?.[0];
-    if (prefix !== undefined && message !== undefined) {
-      event.read = () => prefixRead(message, prefix.reminder, read);
-    }
+    if (message === undefined) continue;
+    const read = event.read;
+    event.read = () => prefixRead(message, reminder, read);
   }
 
   const controls: { id: string; reminder: string; anchor: HistoryEvent }[] = [];
-  const controlState: { id: string; reminder: string; conversation: string; anchor?: HistoryEvent }[] = [];
+  const controlState: {
+    id: string;
+    reminder: string;
+    conversation: string;
+    anchor?: HistoryEvent;
+  }[] = [];
   const controlOwners = new Map<string, Set<string>>();
   for (const placement of placements) {
     if (placement.placement !== 'control') continue;
     const anchor = eventForPlacement(placement);
     if (placement.movedFrom !== undefined) {
-      const oldAnchor = turnInfo.byKey.get(placement.movedFrom) ??
+      const oldAnchor =
+        turnInfo.byKey.get(placement.movedFrom) ??
         (placement.movedFrom === placement.conversation && placement.firstTurn !== undefined
           ? turnInfo.byDigest.get(placement.firstTurn)
           : undefined);
@@ -654,26 +409,31 @@ function collect(entries: readonly SessionEntry[]): Collected {
     byAnchor.set(control.anchor, list);
   }
   const merged: HistoryEvent[] = [];
+  const controlIds = new Set<string>();
   for (const event of events) {
     merged.push(event);
     const list = byAnchor.get(event);
     if (list === undefined) continue;
     for (const control of list) {
-      merged.push({ ids: [control.id], read: () => control.reminder });
+      merged.push({
+        ids: [control.id],
+        kind: 'other',
+        role: 'developer',
+        step: event.kind === 'step' ? event.step + 1 : event.step,
+        read: () => control.reminder,
+      });
+      const message: AgentMessage = {
+        role: 'developer',
+        content: control.reminder,
+        synthetic: true,
+        timestamp: 0,
+      };
+      rawByEntry.set(control.id, [message]);
+      controlIds.add(control.id);
     }
   }
 
-  const prefixes = [...prefixByEvent.entries()].map(([event, prefix]) => ({
-    id: event.ids[0] ?? '',
-    reminder: prefix.reminder,
-  }));
-  return {
-    events: merged,
-    rawByEntry,
-    skipped,
-    controls: controls.map((control) => ({ id: control.id, reminder: control.reminder })),
-    prefixes,
-  };
+  return { events: merged, rawByEntry, controlIds, skipped };
 }
 
 function compactionRetainedStart(
@@ -700,34 +460,38 @@ function compactionRetainedStart(
   return compactionIndex;
 }
 
+/**
+ * A real user turn comes from its provenance, never from its text: a provider
+ * adapter may turn a Harness marker into `role: "user"`, while a user who typed
+ * a literal `<step-end ... />` still owns a leaf boundary.
+ */
+function isUserMessage(message: AgentMessage): boolean {
+  return (
+    message.role === 'user' &&
+    message.synthetic !== true &&
+    (message.attribution === undefined || message.attribution === 'user')
+  );
+}
+
 function entryMessage(entry: SessionEntry): AgentMessage | undefined {
-  switch (entry.type) {
-    case 'message': {
-      const message = entry.message;
-      if (message.role === 'assistant' && hiddenAssistant(message)) return undefined;
-      if (message.role === 'custom') {
-        if (message.excludeFromContext === true) return undefined;
-        if (TRANSIENT_CUSTOM_TYPES.has(message.customType)) return undefined;
-      }
-      if (message.role === 'hookMessage' && TRANSIENT_CUSTOM_TYPES.has(message.customType)) return undefined;
-      if (message.role === 'bashExecution' || message.role === 'pythonExecution') {
-        if (message.excludeFromContext === true) return undefined;
-      }
-      return message;
-    }
-    case 'custom_message': {
-      if (entry.excludeFromContext === true) return undefined;
-      if (TRANSIENT_CUSTOM_TYPES.has(entry.customType)) return undefined;
-      return customMessage(entry);
-    }
-    case 'branch_summary':
-      if (!entry.summary) return undefined;
-      return createBranchSummaryMessage(entry.summary, entry.fromId, entry.timestamp);
-    case 'compaction':
-      return compactionSummaryMessage(entry);
-    default:
-      return undefined;
+  const message = entrySource(entry);
+  if (message === undefined) return undefined;
+  if (message.role === 'assistant' && hiddenAssistant(message)) return undefined;
+  if (message.role === 'custom') {
+    if (message.excludeFromContext === true) return undefined;
+    if (TRANSIENT_CUSTOM_TYPES.has(message.customType)) return undefined;
   }
+  if (message.role === 'hookMessage' && TRANSIENT_CUSTOM_TYPES.has(message.customType)) {
+    return undefined;
+  }
+  if (message.role === 'bashExecution' || message.role === 'pythonExecution') {
+    if (message.excludeFromContext === true) return undefined;
+  }
+  if (entry.type === 'custom_message') {
+    if (entry.excludeFromContext === true) return undefined;
+    if (TRANSIENT_CUSTOM_TYPES.has(entry.customType)) return undefined;
+  }
+  return message;
 }
 
 function customMessage(entry: Extract<SessionEntry, { type: 'custom_message' }>): AgentMessage {
@@ -759,10 +523,6 @@ function hiddenAssistant(message: AssistantMessage): boolean {
   if (message.retryRecovery !== undefined) return true;
   if (message.stopReason === 'error' && message.errorRequiresCompaction === true) return true;
   return isEmptyErrorTurn(message);
-}
-
-function toolCallIds(message: AssistantMessage): string[] {
-  return message.content.flatMap((block) => (block.type === 'toolCall' ? [block.id] : []));
 }
 
 function tokenCount(message: AssistantMessage): number | undefined {
@@ -805,7 +565,7 @@ function turnKeys(
   const counts = new Map<string, number>();
   const byKey = new Map<string, HistoryEvent>();
   const byDigest = new Map<string, HistoryEvent>();
-  for (const [eventIndex, event] of events.entries()) {
+  for (const event of events) {
     for (const id of event.ids) {
       const messages = rawByEntry.get(id) ?? [];
       for (const message of messages) {
@@ -815,9 +575,8 @@ function turnKeys(
           byKey.set(count === 0 ? key : `${key}#${count}`, event);
         }
         if (message.role === 'user') {
-          for (const digest of [firstTurnDigest(message), firstTurnDigest(markMessage(message, eventIndex))]) {
-            if (digest !== undefined) byDigest.set(digest, event);
-          }
+          const digest = firstTurnDigest(message);
+          if (digest !== undefined) byDigest.set(digest, event);
         }
       }
     }
@@ -863,61 +622,22 @@ function entrySource(entry: SessionEntry): AgentMessage | undefined {
 function expectedMessages(
   collected: Collected,
   events: readonly HistoryEvent[],
-  indexById: ReadonlyMap<string, number>,
 ): Expected[] {
   const expected: Expected[] = [];
-  for (const event of events) {
-    const eventIndex = indexById.get(event.ids[0] ?? '');
-    if (eventIndex === undefined) continue;
+  for (const [eventIndex, event] of events.entries()) {
     for (const id of event.ids) {
       const messages = collected.rawByEntry.get(id);
       if (messages === undefined) continue;
-      for (const message of messages) expected.push({ eventIndex, message });
+      const control = collected.controlIds.has(id);
+      for (const message of messages) {
+        expected.push({ eventIndex, message, ...(control ? { control: true as const } : {}) });
+      }
     }
   }
   return expected;
 }
 
-function operationsByEvent(
-  events: readonly HistoryEvent[],
-  ops: readonly Operation[],
-  indexById: ReadonlyMap<string, number>,
-): Map<number, Operation[]> {
-  const byEvent = new Map<number, Operation[]>();
-  for (const op of ops) {
-    const index = indexById.get(op.anchor);
-    if (index === undefined) continue;
-    const list = byEvent.get(index) ?? [];
-    list.push(op);
-    byEvent.set(index, list);
-  }
-  return byEvent;
-}
-
-function latestAnchor(
-  events: readonly HistoryEvent[],
-  ops: readonly Operation[],
-  indexById: ReadonlyMap<string, number>,
-): number | undefined {
-  let latest: number | undefined;
-  for (const op of ops) {
-    const index = indexById.get(op.anchor);
-    if (index !== undefined && (latest === undefined || index > latest)) latest = index;
-  }
-  return latest;
-}
-
-function eventIndices(events: readonly HistoryEvent[]): Map<string, number> {
-  const index = new Map<string, number>();
-  for (const [position, event] of events.entries()) {
-    for (const id of event.ids) {
-      if (!index.has(id)) index.set(id, position);
-    }
-  }
-  return index;
-}
-
-function summaryMessage(node: SummaryNode, timestamp: number | undefined): AgentMessage {
+function summaryMessage(node: SummaryNode, timestamp: number): AgentMessage {
   return {
     role: 'assistant',
     content: [{ type: 'text', text: renderSummary(node) }],
@@ -933,7 +653,7 @@ function summaryMessage(node: SummaryNode, timestamp: number | undefined): Agent
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
     },
     stopReason: 'stop',
-    timestamp: timestamp ?? Date.now(),
+    timestamp,
   };
 }
 
@@ -943,11 +663,12 @@ function sameMessage(left: AgentMessage, right: AgentMessage): boolean {
 
 function sameTurn(left: AgentMessage, right: AgentMessage): boolean {
   if (left.role !== right.role) return false;
+  if (left.role === 'user' && isUserMessage(left) !== isUserMessage(right)) return false;
   if (left.role === 'custom' || left.role === 'hookMessage') {
     if (!('customType' in right) || left.customType !== right.customType) return false;
   }
-  if (left.role === 'toolResult' && (!('toolCallId' in right) || left.toolCallId !== right.toolCallId)) {
-    return false;
+  if (left.role === 'toolResult') {
+    if (!('toolCallId' in right) || left.toolCallId !== right.toolCallId) return false;
   }
   const leftTime = messageTimestamp(left);
   const rightTime = messageTimestamp(right);
@@ -961,4 +682,3 @@ function findLastIndex<T>(items: readonly T[], predicate: (item: T) => boolean):
   }
   return -1;
 }
-

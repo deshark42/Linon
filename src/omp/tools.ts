@@ -2,7 +2,14 @@ import type { ImageContent } from "@oh-my-pi/pi-ai";
 import type { AgentToolResult, ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import type { State } from "../core.ts";
-import { decompress, searchContext, status, type CompressResult, type HistoryEvent, type Operation } from "../core.ts";
+import {
+  decompress,
+  searchContext,
+  status,
+  type CompressResult,
+  type HistoryEvent,
+  type Operation,
+} from "../core.ts";
 import { prompts } from "../prompts.ts";
 import { imagesForEvents } from "./media.ts";
 
@@ -12,6 +19,8 @@ export interface QuerySnapshot {
   events: HistoryEvent[];
   ops: Operation[];
   state: State;
+  /** Whether the applied view is in its post-rebuild pressure state. */
+  pressure: boolean;
 }
 
 export interface ToolHost {
@@ -20,6 +29,7 @@ export interface ToolHost {
     callId: string,
     source: unknown,
     summary: unknown,
+    revision: boolean | undefined,
     signal: AbortSignal | undefined,
     ctx: ExtensionContext,
   ): Promise<CompressResult>;
@@ -49,12 +59,22 @@ function failure(error: unknown): ToolResult {
   return textResult(text, { error: text }, true);
 }
 
+function withReport(text: string, result: CompressResult): string {
+  return result.report === undefined || result.report.length === 0
+    ? text
+    : `${text}\n\n${result.report}`;
+}
+
 export function registerTools(pi: ExtensionAPI, host: ToolHost): void {
   const z = pi.zod;
   const compressParameters = z.object({
     source: z
       .union([z.string(), z.array(z.string())])
       .describe(prompts.source),
+    summary: z.string().describe(prompts.summary),
+  });
+  const reviseParameters = z.object({
+    node: z.string().describe(prompts.node),
     summary: z.string().describe(prompts.summary),
   });
   const decompressParameters = z.object({
@@ -67,17 +87,57 @@ export function registerTools(pi: ExtensionAPI, host: ToolHost): void {
   const statusParameters = z.object({});
 
   pi.registerTool<typeof compressParameters>({
-    name: "compress",
-    label: "Compress context",
-    description: prompts.compress,
+    name: "ctx_note",
+    label: prompts.labels.note,
+    description: prompts.note,
     loadMode: "essential",
     approval: "write",
     parameters: compressParameters,
     async execute(toolCallId, params, signal, _onUpdate, ctx) {
       try {
-        const result = await host.compress(toolCallId, params.source, params.summary, signal, ctx);
-        if ("error" in result) return textResult(result.error, { error: result.error }, true);
-        return textResult(prompts.success(result.node.id), { node: result.node.id });
+        const result = await host.compress(
+          toolCallId,
+          params.source,
+          params.summary,
+          undefined,
+          signal,
+          ctx,
+        );
+        if ("error" in result) {
+          const text = withReport(result.error, result);
+          return textResult(text, { error: result.error, report: result.report }, true);
+        }
+        const text = withReport(prompts.success(result.node.id), result);
+        return textResult(text, { node: result.node.id, report: result.report });
+      } catch (error) {
+        return failure(error);
+      }
+    },
+  });
+
+  pi.registerTool<typeof reviseParameters>({
+    name: "ctx_revise",
+    label: prompts.labels.revise,
+    description: prompts.revise,
+    loadMode: "essential",
+    approval: "write",
+    parameters: reviseParameters,
+    async execute(toolCallId, params, signal, _onUpdate, ctx) {
+      try {
+        const result = await host.compress(
+          toolCallId,
+          params.node,
+          params.summary,
+          true,
+          signal,
+          ctx,
+        );
+        if ("error" in result) {
+          const text = withReport(result.error, result);
+          return textResult(text, { error: result.error, report: result.report }, true);
+        }
+        const text = withReport(prompts.revised(result.node.id), result);
+        return textResult(text, { node: result.node.id, report: result.report });
       } catch (error) {
         return failure(error);
       }
@@ -85,9 +145,9 @@ export function registerTools(pi: ExtensionAPI, host: ToolHost): void {
   });
 
   pi.registerTool<typeof decompressParameters>({
-    name: "decompress",
-    label: "Decompress context",
-    description: prompts.decompress,
+    name: "ctx_zoom",
+    label: prompts.labels.zoom,
+    description: prompts.zoom,
     loadMode: "essential",
     approval: "read",
     parameters: decompressParameters,
@@ -106,8 +166,8 @@ export function registerTools(pi: ExtensionAPI, host: ToolHost): void {
   });
 
   pi.registerTool<typeof searchParameters>({
-    name: "search_context",
-    label: "Search context",
+    name: "ctx_search",
+    label: prompts.labels.search,
     description: prompts.search,
     loadMode: "essential",
     approval: "read",
@@ -123,8 +183,8 @@ export function registerTools(pi: ExtensionAPI, host: ToolHost): void {
   });
 
   pi.registerTool<typeof statusParameters>({
-    name: "context_status",
-    label: "Context status",
+    name: "ctx_status",
+    label: prompts.labels.status,
     description: prompts.status,
     loadMode: "essential",
     approval: "read",
@@ -132,7 +192,7 @@ export function registerTools(pi: ExtensionAPI, host: ToolHost): void {
     async execute(toolCallId, _params, _signal, _onUpdate, ctx) {
       try {
         const snapshot = await host.snapshot(toolCallId, ctx);
-        return textResult(status(snapshot.state));
+        return textResult(status(snapshot.state, snapshot.pressure));
       } catch (error) {
         return failure(error);
       }

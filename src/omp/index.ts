@@ -1,6 +1,9 @@
+import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { getReadableCompactionEntry } from "@oh-my-pi/pi-coding-agent/session/session-context";
+import { isSideRequestStart } from "@oh-my-pi/pi-ai/utils/block-symbols";
+import { outputFitHeadway } from "@oh-my-pi/pi-catalog/compat/output-limits";
 import {
   compressBatch,
   restore,
@@ -11,21 +14,31 @@ import {
 } from "../core.ts";
 import { prompts } from "../prompts.ts";
 import { cleanupSessions, Store } from "../store.ts";
-import { history, project, projectPayload, type ProjectionScope } from "./history.ts";
-import { applySessionSettings, nativeCompactionCommand } from "./settings.ts";
+import { applyView, prepareView, type ViewCheckpoint, type ViewConfig } from "../view.ts";
+import { history, project } from "./history.ts";
+import { applySessionSettings, nativeCompactionCommand, readViewConfig } from "./settings.ts";
 import { registerTools, type QuerySnapshot, type ToolHost } from "./tools.ts";
 
 const CONTEXT_TOOLS: Record<string, true> = {
-  compress: true,
-  decompress: true,
-  search_context: true,
-  context_status: true,
+  ctx_note: true,
+  ctx_revise: true,
+  ctx_zoom: true,
+  ctx_search: true,
+  ctx_status: true,
 };
 
 interface CompressArguments {
   source: unknown;
   summary: unknown;
+  revision?: true;
   signal: AbortSignal | undefined;
+}
+
+interface BatchCall {
+  callId: string;
+  source: unknown;
+  summary: unknown;
+  revision?: true;
 }
 
 class PendingResponse {
@@ -39,7 +52,6 @@ class PendingResponse {
   resolveBatch?: (results: Map<string, CompressResult>) => void;
   rejectBatch?: (error: unknown) => void;
   started = false;
-  scheduled = false;
   wanted = false;
 
   constructor(
@@ -96,6 +108,113 @@ function assistantIndex(entries: readonly SessionEntry[], callIds: ReadonlySet<s
   return -1;
 }
 
+function modelIdentity(ctx: ExtensionContext): string {
+  const model = ctx.model;
+  return model === undefined ? "unknown" : `${model.provider}/${model.id}`;
+}
+
+function approximateTokens(text: string): number {
+  return text.length === 0 ? 0 : Math.ceil(Buffer.byteLength(text, "utf8") / 4);
+}
+
+function messageTokens(message: AgentMessage): number {
+  if (!("content" in message)) return 0;
+  const content: unknown = message.content;
+  if (typeof content === "string") return approximateTokens(content);
+  if (!Array.isArray(content)) return 0;
+  let text = "";
+  for (const block of content) {
+    if (typeof block === "string") {
+      text += block;
+      continue;
+    }
+    if (typeof block !== "object" || block === null) continue;
+    if ("type" in block && block.type === "text" && "text" in block && typeof block.text === "string") {
+      text += block.text;
+    }
+  }
+  return approximateTokens(text);
+}
+
+/**
+ * Usage attached to the latest completed assistant message is the one figure
+ * measured against the actual projected request. The latest Step's tool
+ * results and the next user message happened after that response, so they are
+ * counted from the request messages rather than from `read()` (which would
+ * also count the assistant text already included in the usage). When the host
+ * has not materialized those messages, late history is estimated from its
+ * serialized size instead. `getContextUsage().tokens` is only a fallback when
+ * no request usage exists: it may describe the raw persisted branch, which is
+ * exactly what a view exists to replace.
+ */
+function estimateTokens(
+  events: readonly HistoryEvent[],
+  ctx: ExtensionContext,
+  messages: readonly AgentMessage[] | undefined,
+): number {
+  let latest = -1;
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    if (events[index]?.tokens !== undefined) {
+      latest = index;
+      break;
+    }
+  }
+  if (latest < 0) {
+    if (messages !== undefined && messages.length > 0) {
+      let total = 0;
+      for (const message of messages) total += messageTokens(message);
+      return Math.max(total, ctx.getContextUsage()?.tokens ?? 0);
+    }
+    const usage = ctx.getContextUsage();
+    if (usage !== undefined && Number.isFinite(usage.tokens)) return Math.max(0, usage.tokens);
+    let total = 0;
+    for (const event of events) total += approximateTokens(event.read());
+    return total;
+  }
+  let total = Math.max(0, events[latest]!.tokens!);
+  if (messages !== undefined) {
+    let lastAssistant = -1;
+    for (let index = messages.length - 1; index >= 0; index -= 1) {
+      if (messages[index]?.role === "assistant") {
+        lastAssistant = index;
+        break;
+      }
+    }
+    if (lastAssistant >= 0) {
+      for (let index = lastAssistant + 1; index < messages.length; index += 1) {
+        total += messageTokens(messages[index]!);
+      }
+    } else {
+      for (const message of messages) total += messageTokens(message);
+    }
+    return total;
+  }
+  for (let index = latest + 1; index < events.length; index += 1) {
+    total += approximateTokens(events[index]!.read());
+  }
+  return total;
+}
+
+/**
+ * omp does not publish a per-request output reservation. Its request fitting
+ * keeps `model.maxTokens` only when it fits and otherwise shrinks output down
+ * to a small floor, using the model's public output-fit headway (64 by
+ * default). Using the advertised maximum instead would make the threshold
+ * collapse for large-output models; using half the window was arbitrary.
+ * Reserve the headway the host actually enforces. Unknown windows fall back to
+ * the absolute cap, expressed as a budget.
+ */
+function inputBudget(ctx: ExtensionContext, config: ViewConfig): number {
+  const window = ctx.getContextUsage()?.contextWindow ?? ctx.model?.contextWindow ?? 0;
+  if (!Number.isFinite(window) || window <= 0) {
+    return config.thresholdTokens / config.thresholdRatio;
+  }
+  const model = ctx.model;
+  const headway = model === undefined ? undefined : outputFitHeadway(model);
+  const reserve = headway !== undefined && Number.isFinite(headway) && headway >= 0 ? headway : 64;
+  return Math.max(0, window - reserve);
+}
+
 class ContextRuntime implements ToolHost {
   readonly #pi: ExtensionAPI;
   #store: Store | undefined;
@@ -109,7 +228,14 @@ class ContextRuntime implements ToolHost {
   #byParent = new Map<string, PendingResponse>();
   #pendingBatches = new Set<PendingResponse>();
   #batchChain: Promise<void> = Promise.resolve();
-  #scope: ProjectionScope = {};
+  /**
+   * A checkpoint prepared before the branch had any history cannot be saved by
+   * Store. Keep it here so the initial request time and empty selection survive
+   * until the first completed response attaches it to a real branch prefix.
+   */
+  #pendingView: ViewCheckpoint | undefined;
+  /** Set between agent_start and agent_end for the main agent only. */
+  #mainRun = false;
 
   constructor(pi: ExtensionAPI) {
     this.#pi = pi;
@@ -128,6 +254,7 @@ class ContextRuntime implements ToolHost {
     callId: string,
     source: unknown,
     summary: unknown,
+    revision: boolean | undefined,
     signal: AbortSignal | undefined,
     ctx: ExtensionContext,
   ): Promise<CompressResult> {
@@ -140,7 +267,12 @@ class ContextRuntime implements ToolHost {
     }
     response.calls.add(callId);
     response.anchorCalls.add(callId);
-    response.entered.set(callId, { source, summary, signal });
+    response.entered.set(callId, {
+      source,
+      summary,
+      ...(revision === true ? { revision: true as const } : {}),
+      signal,
+    });
     if (!response.compressOrder.includes(callId)) response.compressOrder.push(callId);
     response.wanted = true;
     // Reads in the same model response must see the pre-response history even
@@ -158,7 +290,10 @@ class ContextRuntime implements ToolHost {
   onToolCall(callId: string, toolName: string, parentCallId: string | undefined, ctx: ExtensionContext): void {
     if (CONTEXT_TOOLS[toolName] !== true) return;
     let response = parentCallId === undefined ? this.#current : this.#byParent.get(parentCallId);
-    if (response === undefined || response.complete) {
+    // A started response already froze its call list. A late announcement gets
+    // its own batch instead of being dropped; this also keeps a response's
+    // executed siblings together whenever the host announces them together.
+    if (response === undefined || response.complete || response.started) {
       response = new PendingResponse(this.#generation, parentCallId, ctx);
       if (parentCallId === undefined) this.#current = response;
       else this.#byParent.set(parentCallId, response);
@@ -166,7 +301,7 @@ class ContextRuntime implements ToolHost {
     response.calls.add(callId);
     response.anchorCalls.add(callId);
     if (parentCallId !== undefined) response.anchorCalls.add(parentCallId);
-    if (toolName === "compress") response.compressOrder.push(callId);
+    if (toolName === "ctx_note" || toolName === "ctx_revise") response.compressOrder.push(callId);
     this.#byCall.set(callId, response);
   }
 
@@ -176,30 +311,36 @@ class ContextRuntime implements ToolHost {
     response.ended.add(callId);
     this.#maybeStart(response);
     if (!response.complete) return;
+    this.#release(response);
     for (const id of response.calls) this.#byCall.delete(id);
     if (this.#current === response) this.#current = undefined;
   }
 
   onAssistant(): void {
-    const current = this.#current;
     this.#current = undefined;
     this.#byParent.clear();
-    for (const [id, response] of this.#byCall) {
-      if (response === current) continue;
-      if (response.entered.has(id) || response.ended.has(id)) this.#byCall.delete(id);
-    }
-    if (current?.complete) {
-      for (const id of current.calls) this.#byCall.delete(id);
-    }
+  }
+
+  onAgentStart(ctx: ExtensionContext): void {
+    this.#mainRun = ctx.agent.kind === "main";
+  }
+
+  onAgentEnd(): void {
+    this.#mainRun = false;
+  }
+
+  onTurnEnd(ctx: ExtensionContext): void {
+    this.#flushPendingView(ctx);
   }
 
   activate(ctx: ExtensionContext, previousSessionFile: string | undefined): void {
-    this.#scope = {};
+    this.#mainRun = false;
     const file = ctx.sessionManager.getSessionFile();
     if (previousSessionFile === undefined && this.#hasStore && file === this.#storeFile) {
       applySessionSettings(this.#pi, ctx.cwd);
       return;
     }
+    this.#pendingView = undefined;
     this.#closeStore();
     this.#settlePendingBatches();
     this.#generation += 1;
@@ -251,7 +392,8 @@ class ContextRuntime implements ToolHost {
   invalidate(): void {
     this.#settlePendingBatches();
     this.#generation += 1;
-    this.#scope = {};
+    this.#mainRun = false;
+    this.#pendingView = undefined;
     this.#current = undefined;
     this.#byCall.clear();
     this.#byParent.clear();
@@ -261,7 +403,8 @@ class ContextRuntime implements ToolHost {
   shutdown(): void {
     this.#settlePendingBatches();
     this.#generation += 1;
-    this.#scope = {};
+    this.#mainRun = false;
+    this.#pendingView = undefined;
     this.#current = undefined;
     this.#byCall.clear();
     this.#byParent.clear();
@@ -277,20 +420,84 @@ class ContextRuntime implements ToolHost {
       ...this.#pendingBatches,
     ]);
     if (this.#current !== undefined) responses.add(this.#current);
-    for (const response of responses) response.resolveBatch?.(new Map());
+    for (const response of responses) {
+      response.resolveBatch?.(new Map());
+      this.#release(response);
+    }
   }
 
-  projection(ctx: ExtensionContext): {
+  projection(ctx: ExtensionContext, messages?: readonly AgentMessage[]): {
     entries: SessionEntry[];
     events: HistoryEvent[];
     ops: Operation[];
     state: State;
-    scope: ProjectionScope;
   } {
     const entries = readableBranch(ctx);
     const events = history(entries);
     const ops = this.#load(ctx, events);
-    return { entries, events, ops, state: restore(events, ops), scope: this.#scope };
+    const state = restore(events, ops);
+    let view = this.#viewFor();
+    const sideRequest = messages?.some((message) => isSideRequestStart(message)) === true;
+    // `context` runs before the turn_start hook for its request; gate on the
+    // main agent run instead, and exclude marked side requests.
+    if (this.#mainRun && ctx.agent.kind === "main" && !sideRequest) {
+      try {
+        const config = readViewConfig();
+        view = prepareView(
+          state,
+          events,
+          ops,
+          view,
+          {
+            model: modelIdentity(ctx),
+            now: Date.now(),
+            inputBudget: inputBudget(ctx, config),
+            estimatedTokens: estimateTokens(events, ctx, messages),
+          },
+          config,
+        );
+        this.#saveView(view, events);
+      } catch (error) {
+        this.#pi.logger.error(`memory: context view preparation failed: ${String(error)}`);
+        applyView(state, view);
+      }
+    } else {
+      applyView(state, view);
+    }
+    return { entries, events, ops, state };
+  }
+
+  #viewFor(): ViewCheckpoint | undefined {
+    if (this.#pendingView !== undefined) return this.#pendingView;
+    return this.#store!.loadView();
+  }
+
+  #saveView(view: ViewCheckpoint, events: readonly HistoryEvent[]): void {
+    if (events.length === 0) {
+      this.#pendingView = view;
+      return;
+    }
+    try {
+      this.#store!.saveView(view);
+      this.#pendingView = undefined;
+    } catch (error) {
+      this.#pendingView = view;
+      this.#pi.logger.error(`memory: context view checkpoint not saved: ${String(error)}`);
+    }
+  }
+
+  /** Attach an initial, branch-less checkpoint once a real prefix exists. */
+  #flushPendingView(ctx: ExtensionContext): void {
+    if (this.#pendingView === undefined) return;
+    try {
+      const entries = readableBranch(ctx);
+      const events = history(entries);
+      if (events.length === 0) return;
+      this.#load(ctx, events);
+      this.#saveView(this.#pendingView, events);
+    } catch (error) {
+      this.#pi.logger.warn(`memory: initial context view not saved: ${String(error)}`);
+    }
   }
 
   #response(callId: string, ctx: ExtensionContext): PendingResponse {
@@ -303,14 +510,17 @@ class ContextRuntime implements ToolHost {
     return response;
   }
 
+  /** Drop response-scoped snapshots as soon as no call can still read them. */
+  #release(response: PendingResponse): void {
+    response.snapshot = undefined;
+    response.entered.clear();
+    response.ended.clear();
+  }
+
   #batch(response: PendingResponse): Promise<Map<string, CompressResult>> {
     if (response.batch === undefined) {
-      let resolve!: (results: Map<string, CompressResult>) => void;
-      let reject!: (error: unknown) => void;
-      response.batch = new Promise<Map<string, CompressResult>>((ok, fail) => {
-        resolve = ok;
-        reject = fail;
-      });
+      const { promise, resolve, reject } = Promise.withResolvers<Map<string, CompressResult>>();
+      response.batch = promise;
       this.#pendingBatches.add(response);
       const settle = (): void => {
         this.#pendingBatches.delete(response);
@@ -320,13 +530,9 @@ class ContextRuntime implements ToolHost {
           }
         }
         for (const id of response.calls) {
-          // Keep mappings for calls whose approval gate has not opened yet.
-          // If they execute late, they must find this started response and be
-          // rejected with outsideBranch instead of starting a second batch.
-          if (response.entered.has(id) || response.ended.has(id)) {
-            if (this.#byCall.get(id) === response) this.#byCall.delete(id);
-          }
+          if (this.#byCall.get(id) === response) this.#byCall.delete(id);
         }
+        this.#release(response);
         if (this.#current === response) this.#current = undefined;
       };
       response.resolveBatch = (results) => {
@@ -343,20 +549,20 @@ class ContextRuntime implements ToolHost {
   }
 
   #maybeStart(response: PendingResponse): void {
-    if (response.started || response.scheduled || !response.wanted) return;
-    response.scheduled = true;
-    // A tool batch dispatches all of its calls in one synchronous loop. Defer
-    // one task so inline tool_call delivery and already-queued microtasks
-    // cannot split the batch.
-    setTimeout(() => {
-      response.scheduled = false;
-      if (response.generation !== this.#generation) {
-        response.resolveBatch?.(new Map());
-        return;
-      }
-      if (response.started || !response.wanted) return;
-      this.#startBatch(response);
-    }, 0);
+    if (response.started || !response.wanted) return;
+    if (response.generation !== this.#generation) {
+      response.resolveBatch?.(new Map());
+      return;
+    }
+    // A response's context-tool calls are announced before dispatch, then
+    // approval decides which execute. Wait until every announced call has
+    // either entered our tool method or ended without doing so (denied,
+    // invalid, skipped). A call that entered cannot emit tool_execution_end
+    // until this batch returns, so entering is its readiness signal.
+    for (const id of response.calls) {
+      if (!response.entered.has(id) && !response.ended.has(id)) return;
+    }
+    this.#startBatch(response);
   }
 
   #startBatch(response: PendingResponse): void {
@@ -365,12 +571,17 @@ class ContextRuntime implements ToolHost {
       return;
     }
     response.started = true;
-    const calls = response.compressOrder
-      .filter((id) => response.entered.has(id) && response.entered.get(id)?.signal?.aborted !== true)
-      .map((id) => {
-        const entry = response.entered.get(id)!;
-        return { callId: id, source: entry.source, summary: entry.summary };
+    const calls: BatchCall[] = [];
+    for (const id of response.compressOrder) {
+      const entry = response.entered.get(id);
+      if (entry === undefined || entry.signal?.aborted === true) continue;
+      calls.push({
+        callId: id,
+        source: entry.source,
+        summary: entry.summary,
+        ...(entry.revision === true ? { revision: true as const } : {}),
       });
+    }
     if (calls.length === 0) {
       response.resolveBatch?.(new Map());
       return;
@@ -381,24 +592,18 @@ class ContextRuntime implements ToolHost {
     );
   }
 
-  #runCompress(
-    response: PendingResponse,
-    calls: readonly { callId: string; source: unknown; summary: unknown }[],
-  ): Promise<Map<string, CompressResult>> {
+  #runCompress(response: PendingResponse, calls: readonly BatchCall[]): Promise<Map<string, CompressResult>> {
     const generation = response.generation;
     const run = this.#batchChain.then(async () => {
       if (generation !== this.#generation) {
         throw new Error(prompts.error(prompts.errors.outsideBranch));
       }
-      // Snapshot only after earlier batches in this generation have committed,
-      // so every batch sees the leaves and next-event cursor they created.
-      const snapshot = await this.#buildSnapshot(response, response.ctx);
-      if (generation !== this.#generation) {
-        throw new Error(prompts.error(prompts.errors.outsideBranch));
-      }
+      // The anchor and its operations are loaded only after earlier batches in
+      // this generation have committed, so every batch sees their leaves.
       const anchor = this.#anchor(response);
-      this.#load(response.ctx, anchor.events);
-      return compressBatch(snapshot.state, anchor.events, anchor.id, calls, (operation) => {
+      const ops = this.#load(response.ctx, anchor.events);
+      const state = restore(anchor.events, ops);
+      return compressBatch(state, anchor.events, anchor.id, calls, (operation) => {
         this.#store!.commit(operation);
       });
     });
@@ -422,11 +627,13 @@ class ContextRuntime implements ToolHost {
     const events = history(entries);
     const ops = this.#load(ctx, events);
     const state = restore(events, ops);
+    const view = this.#viewFor();
+    applyView(state, view);
     if (index >= 0) {
       const latest = history(branch).findLast((event) => event.tokens !== undefined);
       if (latest?.tokens !== undefined) state.tokens = latest.tokens;
     }
-    return { entries, events, ops, state };
+    return { entries, events, ops, state, pressure: view?.pressure === true };
   }
 
   #anchor(response: PendingResponse): { id: string; events: HistoryEvent[] } {
@@ -517,6 +724,18 @@ export default function memoryContextExtension(pi: ExtensionAPI): void {
     return { handled: true };
   });
 
+  pi.on("agent_start", (_event, ctx) => {
+    runtime.onAgentStart(ctx);
+  });
+
+  pi.on("agent_end", () => {
+    runtime.onAgentEnd();
+  });
+
+  pi.on("turn_end", (_event, ctx) => {
+    runtime.onTurnEnd(ctx);
+  });
+
   pi.on("assistant_message", () => {
     runtime.onAssistant();
   });
@@ -536,20 +755,10 @@ export default function memoryContextExtension(pi: ExtensionAPI): void {
     return { systemPrompt: [...event.systemPrompt, prompts.system] };
   });
 
-  pi.on("before_provider_request", (event, ctx) => {
-    try {
-      const { entries, events, state, scope } = runtime.projection(ctx);
-      return projectPayload(event.payload, events, state, entries, scope);
-    } catch (error) {
-      pi.logger.error(`memory: provider payload projection failed: ${String(error)}`);
-      return undefined;
-    }
-  });
-
   pi.on("context", (event, ctx) => {
     try {
-      const { entries, events, ops, state, scope } = runtime.projection(ctx);
-      return { messages: project(event.messages, events, state, ops, entries, scope) };
+      const { entries, events, state } = runtime.projection(ctx, event.messages);
+      return { messages: project(event.messages, events, state, entries) };
     } catch (error) {
       pi.logger.error(`memory: context projection failed: ${String(error)}`);
       return undefined;

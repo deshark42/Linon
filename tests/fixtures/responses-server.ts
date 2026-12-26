@@ -231,6 +231,15 @@ export function scriptedModel(url: string): Model<"openai-responses"> {
   };
 }
 
+export function scriptedVariantModel(url: string): Model<"openai-responses"> {
+  const model = scriptedModel(url);
+  return {
+    ...model,
+    id: "gpt-4.1-alt",
+    name: "Scripted Alternate",
+  };
+}
+
 export function scriptedCodexModel(url: string): Model<"openai-codex-responses"> {
   const model = getBundledModel<"openai-codex-responses">("openai", "gpt-4.1");
   const compat = model.compat as ResolvedOpenAIResponsesCompat;

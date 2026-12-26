@@ -1,17 +1,22 @@
-import { mergeThreshold, prompts } from './prompts.ts';
+import { prompts } from './prompts.ts';
 
 export type RecordInput = {
   id: string;
-  kind: 'assistant' | 'toolResult' | 'other';
+  kind: 'assistant' | 'user' | 'toolResult' | 'other';
   calls?: string[];
   callId?: string;
   tokens?: number;
+  role?: string;
   read: () => string;
 };
 
 export type HistoryEvent = {
   ids: string[];
+  kind: 'step' | 'user' | 'other';
+  step: number;
+  complete?: boolean;
   tokens?: number;
+  role?: string;
   read: () => string;
 };
 
@@ -28,6 +33,7 @@ export type Operation = {
   anchor: string;
   callId: string;
   node: SummaryNode;
+  revision?: true;
 };
 
 export type Reminder = {
@@ -40,68 +46,116 @@ export type State = {
   visible: SummaryNode[];
   reminders: Reminder[];
   tokens: number;
-  nextEvent: number;
+  nextStep: number;
   nextLeaf: number;
-  threshold: number;
-  compressionPending: boolean;
-  pendingAfter: number;
 };
 
-export type CompressResult = { node: SummaryNode } | { error: string };
+export type CompressResult = ({ node: SummaryNode } | { error: string }) & { report?: string };
 
-const LENGTH_BASE = 96_000;
-const LENGTH_STEP = 16_000;
+export type CompressCall = {
+  callId: string;
+  source: unknown;
+  summary: unknown;
+  revision?: true;
+};
+
 const SEARCH_PAGE_SIZE = 10;
 const SEARCH_RESULT_LIMIT = 200;
 const SUMMARY_SEPARATOR = '\n\n';
 const ELLIPSIS = '…';
+const MERGE_ARROW = '→';
+const REMINDER_OPEN = '<context-reminder>';
+const REMINDER_CLOSE = '</context-reminder>';
 
 export function groupEvents(records: readonly RecordInput[]): HistoryEvent[] {
-  type Builder = { ids: string[]; records: RecordInput[]; tokens?: number };
-  const events: Builder[] = [];
+  type Builder = {
+    kind: 'step' | 'user' | 'other';
+    ids: string[];
+    records: RecordInput[];
+    calls?: Set<string>;
+    resolved?: Set<string>;
+    tokens?: number;
+    role?: string;
+  };
+  const builders: Builder[] = [];
   const callOwners = new Map<string, Builder>();
+  const resolvedCalls = new Map<Builder, Set<string>>();
 
   for (const record of records) {
-    if (record.callId !== undefined) {
+    if (record.kind === 'toolResult' && record.callId !== undefined) {
       const owner = callOwners.get(record.callId);
       if (owner !== undefined) {
         owner.ids.push(record.id);
         owner.records.push(record);
+        resolvedCalls.get(owner)?.add(record.callId);
         continue;
       }
+      builders.push({
+        kind: 'other',
+        ids: [record.id],
+        records: [record],
+        ...(record.role !== undefined ? { role: record.role } : {}),
+      });
+      continue;
     }
 
-    const builder: Builder = { ids: [record.id], records: [record] };
-    if (record.kind === 'assistant' && record.tokens !== undefined) {
-      builder.tokens = record.tokens;
-    }
-    events.push(builder);
-
-    if (record.kind === 'assistant' && record.calls !== undefined) {
-      for (const callId of record.calls) {
-        callOwners.set(callId, builder);
+    if (record.kind === 'assistant') {
+      const builder: Builder = { kind: 'step', ids: [record.id], records: [record] };
+      if (record.tokens !== undefined) builder.tokens = record.tokens;
+      if (record.role !== undefined) builder.role = record.role;
+      if (record.calls !== undefined && record.calls.length > 0) {
+        const calls = new Set(record.calls);
+        builder.calls = calls;
+        resolvedCalls.set(builder, new Set());
+        for (const callId of calls) callOwners.set(callId, builder);
       }
+      builders.push(builder);
+      continue;
     }
+
+    builders.push({
+      kind: record.kind === 'user' ? 'user' : 'other',
+      ids: [record.id],
+      records: [record],
+      ...(record.role !== undefined ? { role: record.role } : {}),
+    });
   }
 
-  return events.map((builder) => ({
-    ids: builder.ids,
-    ...(builder.tokens !== undefined ? { tokens: builder.tokens } : {}),
-    read: () => builder.records.map((record) => record.read()).join(SUMMARY_SEPARATOR),
-  }));
+  let step = 0;
+  return builders.map((builder) => {
+    const kind = builder.kind;
+    const ordinal = kind === 'step' ? step++ : step;
+    let complete: boolean | undefined;
+    if (kind === 'step' && builder.calls !== undefined) {
+      const resolved = resolvedCalls.get(builder);
+      for (const callId of builder.calls) {
+        if (resolved?.has(callId) === true) continue;
+        complete = false;
+        break;
+      }
+    }
+    return {
+      ids: builder.ids,
+      kind,
+      step: ordinal,
+      ...(complete === false ? { complete } : {}),
+      ...(builder.tokens !== undefined ? { tokens: builder.tokens } : {}),
+      ...(builder.role !== undefined ? { role: builder.role } : {}),
+      read: () => builder.records.map((record) => record.read()).join(SUMMARY_SEPARATOR),
+    };
+  });
 }
 
 export function restore(events: readonly HistoryEvent[], operations: readonly Operation[]): State {
   const state = createState();
-  const opsByIndex = new Map<number, Operation[]>();
   const anchorIndex = new Map<string, number>();
-
   events.forEach((event, index) => {
     for (const id of event.ids) {
       if (!anchorIndex.has(id)) anchorIndex.set(id, index);
     }
   });
 
+  const opsByIndex = new Map<number, Operation[]>();
   for (const op of operations) {
     const index = anchorIndex.get(op.anchor);
     if (index === undefined) continue;
@@ -111,15 +165,10 @@ export function restore(events: readonly HistoryEvent[], operations: readonly Op
   }
 
   events.forEach((event, index) => {
-    let suppress = false;
-    if (state.compressionPending && event.tokens !== undefined && index >= state.pendingAfter) {
-      suppress = true;
-      state.compressionPending = false;
-    }
-    if (event.tokens !== undefined) observeUsage(state, event.tokens, index, suppress);
+    if (event.tokens !== undefined) state.tokens = event.tokens;
     const list = opsByIndex.get(index);
     if (list !== undefined) {
-      for (const op of list) applyOp(state, op, index);
+      for (const op of list) replayOp(state, op);
     }
   });
 
@@ -130,7 +179,7 @@ export function compressBatch(
   state: State,
   events: readonly HistoryEvent[],
   anchor: string,
-  calls: readonly { callId: string; source: unknown; summary: unknown }[],
+  calls: readonly CompressCall[],
   save: (op: Operation) => void,
 ): Map<string, CompressResult> {
   const anchorIndex = findAnchorIndex(events, anchor);
@@ -138,8 +187,20 @@ export function compressBatch(
 
   if (anchorIndex < 0) {
     const error = prompts.error(`${prompts.errors.anchorMissing} ${anchor}`);
-    for (const call of calls) results.set(call.callId, { error });
-    return results;
+    const failures = calls.map((call) => ({ callId: call.callId, error }));
+    const ordered = new Map<string, CompressResult>();
+    for (const failure of failures) ordered.set(failure.callId, { error });
+    const lastKey = [...ordered.keys()].at(-1);
+    if (lastKey !== undefined) {
+      ordered.set(lastKey, { error, report: buildReport(state, [], [], failures) });
+    }
+    return ordered;
+  }
+
+  const anchorStep = events[anchorIndex].step;
+  const stepEvents = new Map<number, HistoryEvent>();
+  for (const event of events) {
+    if (event.kind === 'step' && !stepEvents.has(event.step)) stepEvents.set(event.step, event);
   }
 
   let working = state;
@@ -151,13 +212,28 @@ export function compressBatch(
     }
     return working;
   };
+
+  const created: string[] = [];
+  const revised: string[] = [];
+  const failures: { callId: string; error: string }[] = [];
+
+  const fail = (callId: string, detail: string): void => {
+    const error = prompts.error(detail);
+    failures.push({ callId, error });
+    results.set(callId, { error });
+  };
+
   type Deferred = { callId: string; start: number; end: number; summary: string };
+  type DeferredMerge = { callId: string; source: [string, string]; summary: string };
+  type DeferredRevision = { callId: string; source: string; summary: string };
   const deferred: Deferred[] = [];
   const settled = new Set<Deferred>();
+  const deferredMerges: (DeferredMerge | undefined)[] = [];
+  const deferredRevisions: (DeferredRevision | undefined)[] = [];
 
   const createLeaf = (request: Deferred): void => {
     const node: SummaryNode = {
-      id: `N${working.nextLeaf}`,
+      id: `n${working.nextLeaf}`,
       start: request.start,
       end: request.end,
       level: 1,
@@ -166,20 +242,14 @@ export function compressBatch(
     const op: Operation = { anchor, callId: request.callId, node };
     const failure = persist(save, op);
     if (failure !== undefined) {
-      results.set(request.callId, {
-        error: prompts.error(`${prompts.errors.persist} ${node.id}: ${failure}`),
-      });
+      const error = prompts.error(`${prompts.errors.persist} ${node.id}: ${failure}`);
+      failures.push({ callId: request.callId, error });
+      results.set(request.callId, { error });
       return;
     }
-    applyOp(ensureWorking(), op, anchorIndex);
+    applyCreated(ensureWorking(), op);
+    created.push(node.id);
     results.set(request.callId, { node });
-  };
-
-  const settleOverlap = (request: Deferred): void => {
-    settled.add(request);
-    results.set(request.callId, {
-      error: prompts.error(`${prompts.errors.overlap} E${request.start}-E${request.end}`),
-    });
   };
 
   const drain = (): void => {
@@ -188,9 +258,13 @@ export function compressBatch(
       progressed = false;
       for (const request of deferred) {
         if (settled.has(request)) continue;
-        if (request.start < working.nextEvent) {
-          settleOverlap(request);
-        } else if (request.start === working.nextEvent) {
+        if (request.start < working.nextStep) {
+          settled.add(request);
+          fail(
+            request.callId,
+            `${prompts.errors.overlap} ${formatStepRange(request.start, request.end)}`,
+          );
+        } else if (request.start === working.nextStep) {
           settled.add(request);
           createLeaf(request);
           progressed = true;
@@ -200,37 +274,219 @@ export function compressBatch(
     }
   };
 
+  const mergeRequest = (
+    callId: string,
+    source: readonly unknown[],
+    summary: string,
+    deferrable: boolean,
+  ): void => {
+    const rawLeft = source[0];
+    const rawRight = source[1];
+    if (
+      source.length !== 2 ||
+      typeof rawLeft !== 'string' ||
+      typeof rawRight !== 'string'
+    ) {
+      fail(callId, prompts.errors.mergeShape);
+      return;
+    }
+    const leftId = rawLeft.trim();
+    const rightId = rawRight.trim();
+    const left = working.nodes.get(leftId);
+    const right = working.nodes.get(rightId);
+    if (left === undefined || right === undefined) {
+      if (deferrable) {
+        deferredMerges.push({ callId, source: [leftId, rightId], summary });
+        return;
+      }
+      const missing: string[] = [];
+      if (left === undefined) missing.push(leftId);
+      if (right === undefined) missing.push(rightId);
+      fail(callId, `${prompts.errors.missingChildren} ${missing.join(', ')}`);
+      return;
+    }
+    const leftBounds = leafBounds(leftId);
+    const rightBounds = leafBounds(rightId);
+    if (leftBounds === undefined || rightBounds === undefined) {
+      fail(callId, prompts.errors.metadata);
+      return;
+    }
+    if (left.end + 1 !== right.start) {
+      fail(callId, `${prompts.errors.metadata} ${leftId}, ${rightId}`);
+      return;
+    }
+    const leftSize = leftBounds[1] - leftBounds[0] + 1;
+    const rightSize = rightBounds[1] - rightBounds[0] + 1;
+    const aligned =
+      left.level === right.level &&
+      leftSize === rightSize &&
+      leftSize > 0 &&
+      (leftSize & (leftSize - 1)) === 0 &&
+      leftBounds[0] % (leftSize * 2) === 0 &&
+      rightBounds[0] === leftBounds[0] + leftSize &&
+      rightBounds[1] === rightBounds[0] + rightSize - 1;
+    if (!aligned) {
+      fail(callId, `${prompts.errors.notAligned} ${leftId}, ${rightId}`);
+      return;
+    }
+    const parentId = `n${leftBounds[0]}-${rightBounds[1]}`;
+    if (working.nodes.has(parentId)) {
+      fail(callId, `${prompts.errors.duplicate} ${parentId}`);
+      return;
+    }
+    const node: SummaryNode = {
+      id: parentId,
+      start: left.start,
+      end: right.end,
+      level: left.level + 1,
+      summary,
+      children: [leftId, rightId],
+    };
+    const op: Operation = { anchor, callId, node };
+    const failure = persist(save, op);
+    if (failure !== undefined) {
+      const error = prompts.error(`${prompts.errors.persist} ${node.id}: ${failure}`);
+      failures.push({ callId, error });
+      results.set(callId, { error });
+      return;
+    }
+    applyCreated(ensureWorking(), op);
+    created.push(node.id);
+    results.set(callId, { node });
+  };
+
+  const reviseRequest = (
+    callId: string,
+    source: unknown,
+    summary: string,
+    deferrable: boolean,
+  ): void => {
+    const nodeId = typeof source === 'string' ? source.trim() : '';
+    if (!/^n\d+(?:-\d+)?$/.test(nodeId)) {
+      const detail = nodeId.length > 0 ? nodeId : String(source);
+      fail(callId, `${prompts.errors.invalidTarget} ${detail}`);
+      return;
+    }
+    const existing = working.nodes.get(nodeId);
+    if (existing === undefined) {
+      if (deferrable) {
+        deferredRevisions.push({ callId, source: nodeId, summary });
+        return;
+      }
+      fail(callId, `${prompts.errors.unknownNode} ${nodeId}`);
+      return;
+    }
+    const node: SummaryNode = { ...existing, summary };
+    const op: Operation = { anchor, callId, node, revision: true };
+    const failure = persist(save, op);
+    if (failure !== undefined) {
+      const error = prompts.error(`${prompts.errors.persist} ${node.id}: ${failure}`);
+      failures.push({ callId, error });
+      results.set(callId, { error });
+      return;
+    }
+    ensureWorking().nodes.set(node.id, node);
+    if (!revised.includes(node.id)) revised.push(node.id);
+    results.set(callId, { node });
+  };
+
+  const retryDeferred = (): void => {
+    let progressed = true;
+    while (progressed) {
+      progressed = false;
+      deferredRevisions.forEach((request, index) => {
+        if (request === undefined || !working.nodes.has(request.source)) return;
+        deferredRevisions[index] = undefined;
+        reviseRequest(request.callId, request.source, request.summary, false);
+        progressed = true;
+      });
+      deferredMerges.forEach((request, index) => {
+        if (request === undefined) return;
+        if (!working.nodes.has(request.source[0]) || !working.nodes.has(request.source[1])) {
+          return;
+        }
+        deferredMerges[index] = undefined;
+        mergeRequest(request.callId, request.source, request.summary, false);
+        progressed = true;
+      });
+    }
+    for (const request of deferredRevisions) {
+      if (request === undefined) continue;
+      reviseRequest(request.callId, request.source, request.summary, false);
+    }
+    for (const request of deferredMerges) {
+      if (request === undefined) continue;
+      mergeRequest(request.callId, request.source, request.summary, false);
+    }
+  };
+
   for (const call of calls) {
+    const { callId } = call;
     if (typeof call.summary !== 'string') {
-      results.set(call.callId, { error: prompts.error(prompts.errors.summaryType) });
+      fail(callId, prompts.errors.summaryType);
+      continue;
+    }
+    const summary = call.summary;
+
+    if (call.revision === true) {
+      reviseRequest(callId, call.source, summary, true);
       continue;
     }
 
     if (typeof call.source === 'string') {
-      const range = parseEventRange(call.source);
+      const source = call.source.trim();
+      const range = parseStepRange(source);
       if (range === undefined) {
-        results.set(call.callId, {
-          error: prompts.error(`${prompts.errors.invalidRange} ${String(call.source)}`),
-        });
+        fail(callId, `${prompts.errors.invalidRange} ${source}`);
         continue;
       }
-      if (range.end >= anchorIndex) {
-        results.set(call.callId, {
-          error: prompts.error(`${prompts.errors.notBeforeAnchor} E${range.start}-E${range.end}`),
-        });
+      if (range.end >= anchorStep) {
+        fail(
+          callId,
+          `${prompts.errors.notBeforeAnchor} ${formatStepRange(range.start, range.end)}`,
+        );
         continue;
       }
-      if (range.start < working.nextEvent) {
-        settleOverlap({ ...range, callId: call.callId, summary: call.summary });
+      if (range.start < working.nextStep) {
+        fail(
+          callId,
+          `${prompts.errors.overlap} ${formatStepRange(range.start, range.end)}`,
+        );
+        continue;
+      }
+      const boundary = userBoundary(events, range.start, range.end);
+      if (boundary !== undefined) {
+        fail(callId, `${prompts.errors.userBoundary} ${formatStepRange(range.start, range.end)}`);
+        continue;
+      }
+      let incomplete: number | undefined;
+      let missing: number | undefined;
+      for (let step = range.start; step <= range.end; step += 1) {
+        const event = stepEvents.get(step);
+        if (event === undefined) {
+          missing = step;
+          break;
+        }
+        if (event.complete === false) {
+          incomplete = step;
+          break;
+        }
+      }
+      if (missing !== undefined) {
+        fail(callId, `${prompts.errors.outsideBranch} s${missing}`);
+        continue;
+      }
+      if (incomplete !== undefined) {
+        fail(callId, `${prompts.errors.incomplete} s${incomplete}`);
         continue;
       }
       const request: Deferred = {
-        callId: call.callId,
+        callId,
         start: range.start,
         end: range.end,
-        summary: call.summary,
+        summary,
       };
-      if (request.start > working.nextEvent) {
+      if (request.start > working.nextStep) {
         deferred.push(request);
         continue;
       }
@@ -239,34 +495,20 @@ export function compressBatch(
       continue;
     }
 
-    if (!Array.isArray(call.source)) {
-      results.set(call.callId, {
-        error: prompts.error(prompts.errors.sourceType),
-      });
+    if (Array.isArray(call.source)) {
+      mergeRequest(callId, call.source, summary, true);
       continue;
     }
 
-    attemptMerge(
-      working,
-      anchor,
-      call.callId,
-      call.source,
-      call.summary,
-      anchorIndex,
-      save,
-      results,
-      ensureWorking,
-    );
+    fail(callId, prompts.errors.sourceType);
   }
+
+  retryDeferred();
 
   for (const request of deferred) {
     if (settled.has(request)) continue;
     settled.add(request);
-    results.set(request.callId, {
-      error: prompts.error(
-        `${prompts.errors.gap} E${working.nextEvent}; E${request.start}-E${request.end}`,
-      ),
-    });
+    fail(request.callId, `${prompts.errors.gap} s${working.nextStep}`);
   }
 
   const ordered = new Map<string, CompressResult>();
@@ -274,99 +516,24 @@ export function compressBatch(
     const result = results.get(call.callId);
     if (result !== undefined) ordered.set(call.callId, result);
   }
+
+  const lastKey = [...ordered.keys()].at(-1);
+  if (lastKey !== undefined) {
+    const last = ordered.get(lastKey);
+    if (last !== undefined) {
+      const report = buildReport(working, created, revised, failures);
+      ordered.set(
+        lastKey,
+        'node' in last ? { node: last.node, report } : { error: last.error, report },
+      );
+    }
+  }
+
   return ordered;
 }
 
-function attemptMerge(
-  state: State,
-  anchor: string,
-  callId: string,
-  source: unknown[],
-  summary: string,
-  anchorIndex: number,
-  save: (op: Operation) => void,
-  results: Map<string, CompressResult>,
-  ensureWorking: () => State,
-): void {
-  if (source.length !== 2 || typeof source[0] !== 'string' || typeof source[1] !== 'string') {
-    results.set(callId, {
-      error: prompts.error(prompts.errors.mergeShape),
-    });
-    return;
-  }
-  const leftIndex = state.visible.findIndex((node) => node.id === source[0]);
-  const rightIndex = state.visible.findIndex((node) => node.id === source[1]);
-  if (leftIndex < 0 || rightIndex < 0) {
-    results.set(callId, {
-      error: prompts.error(prompts.errors.notVisible),
-    });
-    return;
-  }
-  if (rightIndex !== leftIndex + 1) {
-    results.set(callId, {
-      error: prompts.error(prompts.errors.notAdjacent),
-    });
-    return;
-  }
-  const left = state.visible[leftIndex];
-  const right = state.visible[rightIndex];
-  if (left.level !== right.level) {
-    results.set(callId, {
-      error: prompts.error(prompts.errors.levelMismatch),
-    });
-    return;
-  }
-  // The requested pair is visible, adjacent, and same-level, so only the count gate can leave no candidate.
-  const candidate = mergeCandidate(state.visible);
-  if (candidate === undefined) {
-    results.set(callId, {
-      error: prompts.error(prompts.errors.mergeCount),
-    });
-    return;
-  }
-  if (candidate[0].id !== left.id || candidate[1].id !== right.id) {
-    results.set(callId, {
-      error: prompts.error(
-        `${prompts.errors.mergeEarliest} ${candidate[0].id} and ${candidate[1].id}.`,
-      ),
-    });
-    return;
-  }
-  const leftBounds = leafBounds(left.id);
-  const rightBounds = leafBounds(right.id);
-  if (leftBounds === undefined || rightBounds === undefined) {
-    results.set(callId, {
-      error: prompts.error(prompts.errors.metadata),
-    });
-    return;
-  }
-  const node: SummaryNode = {
-    id: `N${leftBounds[0]}-${rightBounds[1]}`,
-    start: left.start,
-    end: right.end,
-    level: left.level + 1,
-    summary,
-    children: [left.id, right.id],
-  };
-  const op: Operation = { anchor, callId, node };
-  const failure = persist(save, op);
-  if (failure !== undefined) {
-    results.set(callId, {
-      error: prompts.error(`${prompts.errors.persist} ${node.id}: ${failure}`),
-    });
-    return;
-  }
-  applyOp(ensureWorking(), op, anchorIndex);
-  results.set(callId, { node });
-}
-
-function persist(save: (op: Operation) => void, op: Operation): string | undefined {
-  try {
-    save(op);
-    return undefined;
-  } catch (error) {
-    return error instanceof Error ? error.message : String(error);
-  }
+export function pendingMerges(state: State): [string, string, string][] {
+  return pendingPath(state.nextLeaf, state.nodes);
 }
 
 export function decompress(
@@ -380,19 +547,34 @@ export function decompress(
 
   const node = state.nodes.get(value);
   if (node !== undefined) {
-    if (node.children === undefined) return readEvents(events, node.start, node.end, onEvent);
+    if (node.children === undefined) return readStepRange(events, node.start, node.end, onEvent);
     const left = state.nodes.get(node.children[0]);
     const right = state.nodes.get(node.children[1]);
     if (left === undefined || right === undefined) {
       throw new Error(prompts.error(`${prompts.errors.missingChildren} ${node.id}`));
     }
-    return `${renderSummary(left)}${SUMMARY_SEPARATOR}${renderSummary(right)}`;
+    // Child raw steps never leak into a parent read; only the two child
+    // summaries and the intervening gap messages (including their media).
+    const between = gapMessages(events, right.start, onEvent);
+    const leftText = renderSummary(left);
+    const rightText = renderSummary(right);
+    if (between.length === 0) return `${leftText}${SUMMARY_SEPARATOR}${rightText}`;
+    return `${leftText}${SUMMARY_SEPARATOR}${between.join(SUMMARY_SEPARATOR)}${SUMMARY_SEPARATOR}${rightText}`;
   }
 
-  const range = parseEventRange(value);
-  if (range !== undefined) return readEvents(events, range.start, range.end, onEvent);
+  const gap = parseGapId(value);
+  if (gap !== undefined) {
+    const parts = gapMessages(events, gap, onEvent);
+    if (parts.length === 0) {
+      throw new Error(prompts.error(`${prompts.errors.emptyGap} ${value}`));
+    }
+    return parts.join(SUMMARY_SEPARATOR);
+  }
 
-  if (/^N\d+(-\d+)?$/.test(value)) {
+  const range = parseStepRange(value);
+  if (range !== undefined) return readStepRange(events, range.start, range.end, onEvent);
+
+  if (/^n\d+(?:-\d+)?$/.test(value)) {
     throw new Error(prompts.error(`${prompts.errors.unknownNode} ${value}`));
   }
   throw new Error(prompts.error(`${prompts.errors.invalidTarget} ${value}`));
@@ -435,40 +617,55 @@ export function searchContext(
   for (const bucket of nodesByEnd.values()) {
     bucket.sort(
       (left, right) =>
-        right.start - left.start ||
-        (left.id < right.id ? -1 : left.id > right.id ? 1 : 0),
+        right.start - left.start || (left.id < right.id ? -1 : left.id > right.id ? 1 : 0),
     );
   }
 
   for (let index = events.length - 1; index >= 0 && !done; index -= 1) {
-    consider(`E${index}`, events[index].read());
-    const bucket = nodesByEnd.get(index);
-    if (bucket !== undefined) {
-      for (const node of bucket) consider(node.id, node.summary);
-    }
+    const event = events[index];
+    consider(event.kind === 'step' ? `s${event.step}` : `g${event.step}`, event.read());
+    if (event.kind !== 'step') continue;
+    const bucket = nodesByEnd.get(event.step);
+    if (bucket === undefined) continue;
+    for (const node of bucket) consider(node.id, node.summary);
   }
 
   if (selected.length === 0) return prompts.noResults;
   return selected.join('\n');
 }
 
-export function status(state: State): string {
-  return renderStatus(state, mergeCandidate(state.visible) !== undefined);
-}
-
-function renderStatus(state: State, mergeEligible: boolean): string {
-  return [
-    '<context-reminder>',
+export function status(state: State, pressure = false): string {
+  const lines = [
+    REMINDER_OPEN,
     `${prompts.contextLabel} ${formatCount(state.tokens)} ${prompts.tokenUnit}`,
     `${prompts.visibleSummariesLabel} ${state.visible.length}`,
-    `${prompts.nextEventLabel} E${state.nextEvent}`,
-    mergeEligible ? prompts.mergeHint : prompts.hint,
-    '</context-reminder>',
-  ].join('\n');
+    `${prompts.nextStepLabel} s${state.nextStep}`,
+    `${prompts.nextLeafLabel} n${state.nextLeaf}`,
+  ];
+  const pending = pendingMerges(state);
+  const planned = new Set(pending.map((pair) => pair.join('\u0000')));
+  if (pending.length > 0) {
+    lines.push(prompts.pendingLabel);
+    for (const [left, right, parent] of pending) {
+      lines.push(`${left}, ${right} ${MERGE_ARROW} ${parent}`);
+    }
+  }
+  const predicted = predictedMerges(state).filter(
+    (pair) => !planned.has(pair.join('\u0000')),
+  );
+  if (predicted.length > 0) {
+    lines.push(prompts.predictedLabel);
+    for (const [left, right, parent] of predicted) {
+      lines.push(`${left}, ${right} ${MERGE_ARROW} ${parent}`);
+    }
+  }
+  lines.push(pressure ? prompts.pressureHint : prompts.hint);
+  lines.push(REMINDER_CLOSE);
+  return lines.join('\n');
 }
 
 export function renderSummary(node: SummaryNode): string {
-  return `[${node.id} | ${formatRange(node.start, node.end)}]${SUMMARY_SEPARATOR}${node.summary}`;
+  return `[${node.id} | ${formatStepRange(node.start, node.end)}]${SUMMARY_SEPARATOR}${node.summary}`;
 }
 
 function createState(): State {
@@ -477,11 +674,8 @@ function createState(): State {
     visible: [],
     reminders: [],
     tokens: 0,
-    nextEvent: 0,
+    nextStep: 0,
     nextLeaf: 0,
-    threshold: LENGTH_BASE,
-    compressionPending: false,
-    pendingAfter: 0,
   };
 }
 
@@ -489,76 +683,126 @@ function cloneState(state: State): State {
   return {
     nodes: new Map(state.nodes),
     visible: [...state.visible],
-    reminders: state.reminders,
+    reminders: [...state.reminders],
     tokens: state.tokens,
-    nextEvent: state.nextEvent,
+    nextStep: state.nextStep,
     nextLeaf: state.nextLeaf,
-    threshold: state.threshold,
-    compressionPending: state.compressionPending,
-    pendingAfter: state.pendingAfter,
   };
 }
 
-function applyOp(state: State, op: Operation, after: number): void {
+function replayOp(state: State, op: Operation): void {
   const node = op.node;
-  if (state.nodes.has(node.id)) return;
-
-  if (node.children !== undefined) {
-    const [leftId, rightId] = node.children;
-    const leftIndex = state.visible.findIndex((item) => item.id === leftId);
-    if (leftIndex < 0 || state.visible[leftIndex + 1]?.id !== rightId) return;
-    state.nodes.set(node.id, node);
-    state.visible.splice(leftIndex, 2, node);
-  } else {
-    state.nodes.set(node.id, node);
-    insertVisible(state, node);
-    state.nextEvent = node.end + 1;
-    const leaf = leafNumber(node.id);
-    if (leaf !== undefined) state.nextLeaf = leaf + 1;
-  }
-
-  state.reminders = [];
-  state.compressionPending = true;
-  state.pendingAfter = after + 1;
-
-  if (node.children === undefined && mergeCandidate(state.visible) !== undefined) {
-    state.reminders.push({ after, text: renderStatus(state, true) });
-  }
-}
-
-function insertVisible(state: State, node: SummaryNode): void {
-  let index = 0;
-  while (index < state.visible.length && state.visible[index].start <= node.start) index += 1;
-  state.visible.splice(index, 0, node);
-}
-
-function mergeCandidate(
-  visible: readonly SummaryNode[],
-): [SummaryNode, SummaryNode] | undefined {
-  if (visible.length < mergeThreshold) return undefined;
-  for (let index = 0; index + 1 < visible.length; index += 1) {
-    if (visible[index].level === visible[index + 1].level) {
-      return [visible[index], visible[index + 1]];
-    }
-  }
-  return undefined;
-}
-
-function observeUsage(state: State, tokens: number, after: number, suppress: boolean): void {
-  state.tokens = tokens;
-  if (suppress) {
-    state.threshold = thresholdAfter(tokens);
+  if (op.revision === true) {
+    const existing = state.nodes.get(node.id);
+    if (existing === undefined) return;
+    state.nodes.set(node.id, { ...existing, summary: node.summary });
     return;
   }
-  if (tokens >= state.threshold) {
-    state.reminders.push({ after, text: status(state) });
-    state.threshold = thresholdAfter(tokens);
+  if (state.nodes.has(node.id)) return;
+  if (
+    node.children !== undefined &&
+    (!state.nodes.has(node.children[0]) || !state.nodes.has(node.children[1]))
+  ) {
+    return;
   }
+  state.nodes.set(node.id, node);
+  state.nextStep = Math.max(state.nextStep, node.end + 1);
+  const bounds = leafBounds(node.id);
+  if (bounds !== undefined) state.nextLeaf = Math.max(state.nextLeaf, bounds[1] + 1);
 }
 
-function thresholdAfter(tokens: number): number {
-  if (tokens < LENGTH_BASE) return LENGTH_BASE;
-  return LENGTH_BASE + (Math.floor((tokens - LENGTH_BASE) / LENGTH_STEP) + 1) * LENGTH_STEP;
+function applyCreated(state: State, op: Operation): void {
+  const node = op.node;
+  state.nodes.set(node.id, node);
+  state.nextStep = Math.max(state.nextStep, node.end + 1);
+  const bounds = leafBounds(node.id);
+  if (bounds !== undefined) state.nextLeaf = Math.max(state.nextLeaf, bounds[1] + 1);
+}
+
+function buildReport(
+  state: State,
+  createdIds: readonly string[],
+  revisedIds: readonly string[],
+  failures: readonly { callId: string; error: string }[],
+): string {
+  const lines: string[] = [];
+  if (createdIds.length > 0) {
+    lines.push(`${prompts.createdLabel} ${createdIds.join(', ')}`);
+  }
+  if (failures.length > 0) {
+    lines.push(prompts.failedLabel);
+    for (const failure of failures) lines.push(`- ${failure.callId}: ${failure.error}`);
+  }
+  const pending = pendingMerges(state);
+  if (pending.length === 0) {
+    lines.push(`${prompts.pendingLabel} ${prompts.none}`);
+  } else {
+    lines.push(prompts.pendingLabel);
+    for (const [left, right, parent] of pending) {
+      lines.push(`- ${left}, ${right} ${MERGE_ARROW} ${parent}`);
+    }
+  }
+  const ancestors = ancestorsOf(state, revisedIds);
+  if (ancestors.length > 0) {
+    lines.push(prompts.ancestorsLabel);
+    for (const node of ancestors) lines.push(`- ${node.id}: ${node.summary}`);
+  }
+  return lines.join('\n');
+}
+
+function ancestorsOf(state: State, ids: readonly string[]): SummaryNode[] {
+  const found = new Map<string, SummaryNode>();
+  for (const id of ids) {
+    let current = state.nodes.get(id);
+    while (current !== undefined) {
+      const parent = parentNode(state, current);
+      if (parent === undefined || found.has(parent.id)) break;
+      found.set(parent.id, parent);
+      current = parent;
+    }
+  }
+  return [...found.values()].sort(
+    (left, right) =>
+      left.start - right.start || (left.id < right.id ? -1 : left.id > right.id ? 1 : 0),
+  );
+}
+
+function parentNode(state: State, node: SummaryNode): SummaryNode | undefined {
+  const bounds = leafBounds(node.id);
+  if (bounds === undefined) return undefined;
+  const size = bounds[1] - bounds[0] + 1;
+  if (size <= 0) return undefined;
+  const start = bounds[0] % (size * 2) === 0 ? bounds[0] : bounds[0] - size;
+  if (start < 0) return undefined;
+  const end = start + size * 2 - 1;
+  return state.nodes.get(`n${start}-${end}`);
+}
+
+function predictedMerges(state: State): [string, string, string][] {
+  if (state.nextStep === 0) return [];
+  return pendingPath(state.nextLeaf + 1, state.nodes);
+}
+
+function pendingPath(
+  count: number,
+  nodes: Map<string, SummaryNode>,
+): [string, string, string][] {
+  const result: [string, string, string][] = [];
+  for (let width = 2; width <= count; width *= 2) {
+    const half = width / 2;
+    for (let start = 0; start + width <= count; start += width) {
+      const parent = `n${start}-${start + width - 1}`;
+      if (nodes.has(parent)) continue;
+      const left =
+        half === 1 ? `n${start}` : `n${start}-${start + half - 1}`;
+      const right =
+        half === 1
+          ? `n${start + half}`
+          : `n${start + half}-${start + width - 1}`;
+      result.push([left, right, parent]);
+    }
+  }
+  return result;
 }
 
 function findAnchorIndex(events: readonly HistoryEvent[], anchor: string): number {
@@ -567,8 +811,29 @@ function findAnchorIndex(events: readonly HistoryEvent[], anchor: string): numbe
   return events.findIndex((event) => event.ids.includes(anchor));
 }
 
-function parseEventRange(source: string): { start: number; end: number } | undefined {
-  const match = /^E(\d+)(?:-(\d+))?$/.exec(source.trim());
+function persist(save: (op: Operation) => void, op: Operation): string | undefined {
+  try {
+    save(op);
+    return undefined;
+  } catch (error) {
+    return error instanceof Error ? error.message : String(error);
+  }
+}
+
+function userBoundary(
+  events: readonly HistoryEvent[],
+  start: number,
+  end: number,
+): HistoryEvent | undefined {
+  for (const event of events) {
+    if (event.kind !== 'user') continue;
+    if (event.step > start && event.step <= end) return event;
+  }
+  return undefined;
+}
+
+function parseStepRange(source: string): { start: number; end: number } | undefined {
+  const match = /^s(\d+)(?:-(\d+))?$/.exec(source.trim());
   if (match === null) return undefined;
   const start = Number(match[1]);
   const end = match[2] === undefined ? start : Number(match[2]);
@@ -576,14 +841,15 @@ function parseEventRange(source: string): { start: number; end: number } | undef
   return { start, end };
 }
 
-function leafNumber(id: string): number | undefined {
-  const match = /^N(\d+)$/.exec(id);
+function parseGapId(value: string): number | undefined {
+  const match = /^g(\d+)$/.exec(value);
   if (match === null) return undefined;
-  return Number(match[1]);
+  const gap = Number(match[1]);
+  return Number.isSafeInteger(gap) ? gap : undefined;
 }
 
 function leafBounds(id: string): [number, number] | undefined {
-  const match = /^N(\d+)(?:-(\d+))?$/.exec(id);
+  const match = /^n(\d+)(?:-(\d+))?$/.exec(id);
   if (match === null) return undefined;
   const start = Number(match[1]);
   const end = match[2] === undefined ? start : Number(match[2]);
@@ -591,26 +857,50 @@ function leafBounds(id: string): [number, number] | undefined {
   return [start, end];
 }
 
-function readEvents(
+function readStepRange(
   events: readonly HistoryEvent[],
   start: number,
   end: number,
   onEvent?: (event: HistoryEvent) => void,
 ): string {
-  if (start < 0 || end < start || end >= events.length) {
-    throw new Error(prompts.error(`${prompts.errors.outsideBranch} E${start}-E${end}`));
+  const indexes = new Map<number, number>();
+  events.forEach((event, index) => {
+    if (event.kind === 'step' && !indexes.has(event.step)) indexes.set(event.step, index);
+  });
+  const startIndex = indexes.get(start);
+  const endIndex = indexes.get(end);
+  if (startIndex === undefined || endIndex === undefined || end < start) {
+    throw new Error(prompts.error(`${prompts.errors.outsideBranch} ${formatStepRange(start, end)}`));
   }
   const parts: string[] = [];
-  for (let index = start; index <= end; index += 1) {
+  for (let index = startIndex; index <= endIndex; index += 1) {
     const event = events[index];
-    parts.push(event.read());
+    parts.push(event.kind === 'step' ? event.read() : labeled(event));
     onEvent?.(event);
   }
   return parts.join(SUMMARY_SEPARATOR);
 }
 
-function formatRange(start: number, end: number): string {
-  return start === end ? `E${start}` : `E${start}-${end}`;
+function gapMessages(
+  events: readonly HistoryEvent[],
+  gap: number,
+  onEvent?: (event: HistoryEvent) => void,
+): string[] {
+  const parts: string[] = [];
+  for (const event of events) {
+    if (event.kind === 'step' || event.step !== gap) continue;
+    parts.push(labeled(event));
+    onEvent?.(event);
+  }
+  return parts;
+}
+
+function labeled(event: HistoryEvent): string {
+  return event.role === undefined ? event.read() : `[${event.role}]\n${event.read()}`;
+}
+
+function formatStepRange(start: number, end: number): string {
+  return start === end ? `s${start}` : `s${start}-${end}`;
 }
 
 function formatCount(value: number): string {

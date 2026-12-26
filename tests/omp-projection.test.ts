@@ -1,146 +1,493 @@
 import { describe, expect, test } from "bun:test";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent";
-import { restore, type Operation } from "../src/core.ts";
-import { history, project, projectPayload, type ProjectionScope } from "../src/omp/history.ts";
-import { prompts } from "../src/prompts.ts";
+import {
+  decompress,
+  renderSummary,
+  restore,
+  type HistoryEvent,
+  type Operation,
+  type State,
+  type SummaryNode,
+} from "../src/core.ts";
+import { history, project } from "../src/omp/history.ts";
 import {
   assistantEntry,
   chain,
   customEntry,
+  hookEntry,
+  messageEntry,
   textBlock,
   toolCall,
   toolEntry,
   userEntry,
-  userMessage,
 } from "./fixtures/session.ts";
 
-function eventsAndMessages(entries: SessionEntry[]) {
-  const events = history(entries);
-  const messages = entries
-    .filter((entry) => entry.type === "message")
-    .map((entry) => entry.message as AgentMessage);
-  return { events, messages };
+function stepEnd(step: number): string {
+  return `<step-end id="s${step}" />`;
 }
 
-function payloadMessages(payload: unknown): unknown[] {
-  if (payload === null || typeof payload !== "object" || !("messages" in payload)) return [];
-  return Array.isArray(payload.messages) ? payload.messages : [];
+function leaf(
+  anchor: string,
+  callId: string,
+  id: string,
+  start: number,
+  end: number,
+  summary: string,
+): Operation {
+  return { anchor, callId, node: { id, start, end, level: 1, summary } };
 }
 
-function payloadText(payload: unknown): string {
-  return payloadMessages(payload)
+function summaryText(message: AgentMessage): string {
+  if (!("content" in message)) return "";
+  const content: unknown = message.content;
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content
+    .map((block: unknown) => {
+      if (block === null || typeof block !== "object" || !("text" in block)) return "";
+      return typeof block.text === "string" ? block.text : "";
+    })
+    .join("");
+}
+
+function projectedText(messages: readonly AgentMessage[]): string {
+  return messages
     .map((message) => {
-      if (message === null || typeof message !== "object" || !("content" in message)) return "";
-      const content = message.content;
-      if (typeof content === "string") return content;
-      if (!Array.isArray(content)) return "";
-      return content
-        .map((block) => {
-          if (block === null || typeof block !== "object" || !("text" in block)) return "";
-          return typeof block.text === "string" ? block.text : "";
-        })
-        .join("");
+      if (message.role === "developer" || message.role === "user" || message.role === "custom") {
+        return typeof message.content === "string" ? message.content : summaryText(message);
+      }
+      return summaryText(message);
     })
     .join("\n");
 }
 
-function markerCount(text: string, index: number): number {
-  return text.split(`[E${index}]`).length - 1;
+function scenario() {
+  const firstUser = userEntry("first");
+  const assistant = assistantEntry([
+    textBlock("calling"),
+    toolCall("call_a", "read", { path: "a.txt" }),
+  ]);
+  const result = toolEntry("call_a", "read", "A");
+  const secondUser = userEntry("second");
+  const reply = assistantEntry([textBlock("reply")]);
+  const note = hookEntry("background-task", "background done");
+  return {
+    firstUser,
+    assistant,
+    result,
+    secondUser,
+    reply,
+    note,
+    entries: chain([firstUser, assistant, result, secondUser, reply, note]),
+  };
 }
 
-function messageText(message: AgentMessage): string {
-  if (message.role === "user" || message.role === "developer") {
-    return typeof message.content === "string"
-      ? message.content
-      : message.content
-          .map((block: { type: string; text?: string }) => (block.type === "text" ? block.text : ""))
-          .join("");
-  }
-  if (message.role === "assistant") {
-    return message.content.map((block) => (block.type === "text" ? block.text : "")).join("");
-  }
-  if (message.role === "toolResult") {
-    return message.content.map((block) => (block.type === "text" ? block.text : "")).join("");
-  }
-  return "";
+function entryMessages(entries: readonly SessionEntry[]): AgentMessage[] {
+  return entries
+    .filter((entry) => entry.type === "message")
+    .map((entry) => entry.message as AgentMessage);
 }
 
-function leaf(anchor: string, start: number, end: number, summary: string): Operation[] {
-  return [
-    {
-      anchor,
-      callId: `call_${start}`,
-      node: { id: "N0", start, end, level: 1, summary },
-    },
-  ];
+function projectEntries(
+  entries: readonly SessionEntry[],
+  operations: readonly Operation[] = [],
+  visible?: SummaryNode[],
+  live?: readonly AgentMessage[],
+): { messages: AgentMessage[]; state: State; events: HistoryEvent[] } {
+  const events = history(entries);
+  const messages = live === undefined ? entryMessages(entries) : [...live];
+  const state = restore(events, operations);
+  if (visible !== undefined) state.visible = visible;
+  return { messages: project(messages, events, state, entries), state, events };
+}
+
+function parallelScenario() {
+  const assistant = assistantEntry([
+    textBlock("calling both"),
+    toolCall("call_a", "read", { path: "a.txt" }),
+    toolCall("call_b", "read", { path: "b.txt" }),
+  ]);
+  const a = toolEntry("call_a", "read", "a body");
+  const b = toolEntry("call_b", "read", "b body");
+  const entries = chain([assistant, a, b]);
+  const live = entryMessages(entries);
+  return {
+    assistant,
+    a,
+    b,
+    entries,
+    live,
+    events: history(entries),
+  };
 }
 
 describe("projection", () => {
-  test("marks every event once and keeps tool pairing", () => {
-    const user = userEntry("first");
-    const assistant = assistantEntry([
-      textBlock("calling"),
-      toolCall("call_a", "read", { path: "a.txt" }),
-    ]);
-    const result = toolEntry("call_a", "read", "A");
-    const entries = chain([user, assistant, result]);
-    const { events, messages } = eventsAndMessages(entries);
+  test("leaves native messages untouched and marks each completed step once", () => {
+    const { assistant, result, reply, entries } = scenario();
+    const events = history(entries);
+    const messages = entries
+      .filter((entry) => entry.type === "message")
+      .map((entry) => entry.message as AgentMessage);
+    const before = structuredClone(messages);
     const state = restore(events, []);
 
-    const projected = project(messages, events, state, [], entries);
+    const projected = project(messages, events, state, entries);
 
-    const userText = projected.map(messageText).join("\n");
-    expect(userText).toContain("first");
-    expect(userText).toContain("calling");
-    expect(userText).toContain("A");
-    expect(userText.split("[E0]").length - 1).toBe(1);
-    expect(userText.split("[E1]").length - 1).toBe(1);
-    const toolResults = projected.filter((message) => message.role === "toolResult");
-    expect(toolResults).toHaveLength(1);
-    expect(toolResults[0].role === "toolResult" && toolResults[0].toolCallId).toBe("call_a");
+    expect(projected.map((message) => message.role)).toEqual([
+      "user",
+      "assistant",
+      "toolResult",
+      "developer",
+      "user",
+      "assistant",
+      "developer",
+      "custom",
+    ]);
+    const body = projectedText(projected);
+    expect(body).toContain(stepEnd(0));
+    expect(body).toContain(stepEnd(1));
+    expect(body.split(stepEnd(0)).length - 1).toBe(1);
+    expect(body.split(stepEnd(1)).length - 1).toBe(1);
+    expect(body).not.toContain("[E");
+    const markers = projected.filter(
+      (message) => message.role === "developer" && summaryText(message).startsWith("<step-end"),
+    );
+    expect(markers.every((message) => message.role === "developer" && message.attribution === "agent")).toBe(true);
+
+    expect(projected[1]).toEqual(before[1]!);
+    expect(projected[2]).toEqual(before[2]!);
+    expect(projected[4]).toEqual(before[3]!);
+    expect(projected[5]).toEqual(before[4]!);
+    expect(projected[7]).toEqual(before[5]!);
+    expect(messages).toEqual(before);
+    expect(projected.some((message) => message === messages[3] && message.role === "user")).toBe(true);
+    expect(projected.find((message) => message.role === "assistant" && summaryText(message) === "calling")).toEqual(
+      assistant.message,
+    );
+    expect(projected.find((message) => message.role === "toolResult") as AgentMessage | undefined).toEqual(
+      result.message,
+    );
+    expect(projected.find((message) => message.role === "assistant" && summaryText(message) === "reply")).toEqual(
+      reply.message,
+    );
   });
 
-  test("replaces compressed events with one summary message and keeps later markers", () => {
-    const first = userEntry("first");
-    const reply = assistantEntry([textBlock("reply")]);
-    const second = userEntry("second");
-    const entries = chain([first, reply, second]);
-    const { events, messages } = eventsAndMessages(entries);
-    const ops = leaf(reply.id, 0, 1, "compressed first");
+  test("drops excluded context while keeping hidden and harness messages", () => {
+    const user = userEntry("go");
+    const reply = assistantEntry([textBlock("answer")]);
+    const excluded = hookEntry("hook", "excluded note", true, true);
+    const hidden = hookEntry("hook", "hidden note", false);
+    const harness = hookEntry("background-task", "harness note");
+    const entries = chain([user, reply, excluded, hidden, harness]);
+
+    const projected = projectEntries(entries).messages;
+
+    expect(projected.map((message) => message.role)).toEqual([
+      "user",
+      "assistant",
+      "developer",
+      "custom",
+      "custom",
+    ]);
+    expect(projectedText(projected)).not.toContain("excluded note");
+    expect(projectedText(projected)).toContain("hidden note");
+    expect(projectedText(projected)).toContain("harness note");
+  });
+
+  test("a completed step at the end of the branch still gets its marker", () => {
+    const reply = assistantEntry([textBlock("answer")]);
+    const entries = chain([userEntry("go"), reply]);
+    const projected = projectEntries(entries).messages;
+
+    expect(projected.map((message) => message.role)).toEqual(["user", "assistant", "developer"]);
+    expect(summaryText(projected.at(-1)!)).toBe(stepEnd(0));
+  });
+
+  test("a tool-only step gets its marker after the tool results", () => {
+    const assistant = assistantEntry([toolCall("call_only", "read", { path: "a" })]);
+    const result = toolEntry("call_only", "read", "contents");
+    const later = userEntry("next");
+    const entries = chain([assistant, result, later]);
+
+    const projected = projectEntries(entries).messages;
+
+    expect(projected.map((message) => message.role)).toEqual([
+      "assistant",
+      "toolResult",
+      "developer",
+      "user",
+    ]);
+    expect(summaryText(projected[2]!)).toBe(stepEnd(0));
+    expect(projectedText(projected).split(stepEnd(0)).length - 1).toBe(1);
+  });
+
+  test("holds the marker while only part of a parallel batch is live", () => {
+    const { entries, live, events } = parallelScenario();
+    const state = restore(events, []);
+
+    const projected = project(live.slice(0, 2), events, state, entries);
+    const body = projectedText(projected);
+
+    expect(body).toContain("a body");
+    expect(body).not.toContain("b body");
+    expect(body).not.toContain("<step-end");
+  });
+
+  test("puts one marker after the last out-of-order live result", () => {
+    const { a, b, entries, live, events } = parallelScenario();
+    const state = restore(events, []);
+    const reordered = [live[0]!, entryMessages([b])[0]!, entryMessages([a])[0]!];
+
+    const projected = project(reordered, events, state, entries);
+    const body = projectedText(projected);
+
+    expect(body).toContain("a body");
+    expect(body).toContain("b body");
+    expect(body.split("a body").length - 1).toBe(1);
+    expect(body.split("b body").length - 1).toBe(1);
+    expect(body.split(stepEnd(0)).length - 1).toBe(1);
+    expect(body.indexOf(stepEnd(0))).toBeGreaterThan(body.indexOf("a body"));
+    expect(body.indexOf(stepEnd(0))).toBeGreaterThan(body.indexOf("b body"));
+  });
+
+  test("keeps an unpersisted synthetic user before the covered genuine user", () => {
+    const first = assistantEntry([textBlock("first")]);
+    const genuineEntry = userEntry("same words");
+    const genuine = genuineEntry.message as AgentMessage;
+    const second = assistantEntry([textBlock("second")]);
+    const entries = chain([first, genuineEntry, second]);
+    const events = history(entries);
+    const state = restore(events, []);
+    state.visible = [
+      { id: "n0-1", start: 0, end: 1, level: 2, summary: "covered turn" },
+    ];
+
+    for (const timestamp of [0, genuine.timestamp]) {
+      const synthetic = { ...genuine, synthetic: true, timestamp } as AgentMessage;
+      const live = entryMessages([first]);
+      live.push(synthetic, genuine, ...entryMessages([second]));
+
+      const projected = project(live, events, state, entries);
+
+      expect(projected).toContain(synthetic);
+      expect(projected).not.toContain(genuine);
+      expect(projectedText(projected)).toContain("covered turn");
+      expect(projectedText(projected).split("same words").length - 1).toBe(1);
+    }
+  });
+
+  test("drops an explicit journaled date/cwd control covered by a parent", () => {
+    const first = assistantEntry([textBlock("first")]);
+    const user = userEntry("hello");
+    const second = assistantEntry([textBlock("second")]);
+    const stamp = (user as { message: { timestamp: number } }).message.timestamp;
+    const control = customEntry("date-cwd-reminder", {
+      conversation: `user:${stamp}:`,
+      turn: `user:${stamp}:`,
+      reminder: "date reminder",
+      placement: "control",
+    });
+    const entries = chain([first, user, second, control]);
+    const events = history(entries);
+    const state = restore(events, []);
+    state.visible = [
+      { id: "n0-1", start: 0, end: 1, level: 2, summary: "covered turn" },
+    ];
+    const liveControl: AgentMessage = {
+      role: "developer",
+      content: "date reminder",
+      synthetic: true,
+      timestamp: Date.parse(control.timestamp),
+    };
+    const live = [
+      ...entryMessages([first]),
+      ...entryMessages([user]),
+      liveControl,
+      ...entryMessages([second]),
+    ];
+
+    const projected = project(live, events, state, entries);
+    const body = projectedText(projected);
+
+    expect(body).toContain("covered turn");
+    expect(body).not.toContain("date reminder");
+    expect(body).not.toContain("hello");
+    expect(body).not.toContain("first");
+    expect(body).not.toContain("second");
+  });
+
+  test("does not leak covered parallel results beside the summary", () => {
+    const { a, b, assistant, entries, live, events } = parallelScenario();
+    const node: SummaryNode = {
+      id: "n0",
+      start: 0,
+      end: 0,
+      level: 1,
+      summary: "covered both",
+    };
+    const state = restore(events, [leaf(assistant.id, "call_0", "n0", 0, 0, "covered both")]);
+    state.visible = [node];
+
+    const reordered = [live[0]!, entryMessages([b])[0]!, entryMessages([a])[0]!];
+    const projected = project(reordered, events, state, entries);
+    const body = projectedText(projected);
+
+    expect(body).toContain("covered both");
+    expect(body.split("covered both").length - 1).toBe(1);
+    expect(body).not.toContain("calling both");
+    expect(body).not.toContain("a body");
+    expect(body).not.toContain("b body");
+    expect(body).not.toContain("<step-end");
+  });
+
+  test("a step with pending parallel tools has no marker yet", () => {
+    const assistant = assistantEntry([
+      toolCall("call_a", "read", {}),
+      toolCall("call_b", "read", {}),
+    ]);
+    const first = toolEntry("call_a", "read", "A");
+    const later = userEntry("next");
+    const entries = chain([assistant, first, later]);
+
+    const projected = projectEntries(entries).messages;
+
+    expect(projected.some((message) => message.role === "developer")).toBe(false);
+    expect(projectedText(projected)).not.toContain("<step-end");
+  });
+
+  test("compressed steps become one independent summary message", () => {
+    const { firstUser, assistant, result, entries } = scenario();
+    const events = history(entries);
+    const ops = [leaf(assistant.id, "call_0", "n0", 0, 0, "compressed first")];
     const state = restore(events, ops);
+    const node: SummaryNode = { id: "n0", start: 0, end: 0, level: 1, summary: "compressed first" };
+    state.visible = [node];
 
-    const projected = project(messages, events, state, ops, entries);
-    const text = projected.map(messageText).join("\n");
+    const projected = project(
+      entries.filter((entry) => entry.type === "message").map((entry) => entry.message as AgentMessage),
+      events,
+      state,
+      entries,
+    );
 
-    expect(text).toContain("[N0 | E0-1]");
-    expect(text).toContain("compressed first");
-    expect(text).not.toContain("reply");
-    expect(text).toContain("second");
-    expect(text).toContain("[E2]");
-    expect(text).not.toContain(prompts.reference("N0"));
+    const summary = projected.find(
+      (message) => message.role === "assistant" && summaryText(message).includes("compressed first"),
+    );
+    expect(summary).toBeDefined();
+    expect(summary && summaryText(summary)).toBe(renderSummary(node));
+    expect(summary && summaryText(summary)).not.toContain("<step-end");
+    expect(projectedText(projected)).not.toContain("calling");
+    expect(projectedText(projected)).not.toContain("call_a");
+    expect(projectedText(projected)).not.toContain(stepEnd(0));
+    expect(projectedText(projected)).toContain("first");
+    expect(projectedText(projected)).toContain(stepEnd(1));
+    expect(projected[0]).toEqual(firstUser.message);
+    expect(projected.some((message) => message.role === "toolResult")).toBe(false);
+    expect(projectedText(projected)).toContain("reply");
   });
 
-  test("compressing one duplicate identity leaves the other in place", () => {
-    const first = userEntry("same words");
-    const second = userEntry("same words");
-    const entries = chain([first, second]);
-    const { events, messages } = eventsAndMessages(entries);
-    const ops = leaf(second.id, 0, 0, "only the first");
+  test("duplicate prompts stay distinct and compression keeps user words", () => {
+    const first = messageEntry({ role: "user", content: "same words", timestamp: 1 });
+    const reply = assistantEntry([textBlock("one")]);
+    const second = messageEntry({ role: "user", content: "same words", timestamp: 2 });
+    const later = assistantEntry([textBlock("two")]);
+    const entries = chain([first, reply, second, later]);
+    const events = history(entries);
+    const ops = [leaf(reply.id, "call_0", "n0", 0, 0, "sum")];
     const state = restore(events, ops);
+    state.visible = [{ id: "n0", start: 0, end: 0, level: 1, summary: "sum" }];
 
-    const projected = project(messages, events, state, ops, entries);
-    const text = projected.map(messageText).join("\n");
+    const projected = project(
+      entries.filter((entry) => entry.type === "message").map((entry) => entry.message as AgentMessage),
+      events,
+      state,
+      entries,
+    );
+    const body = projectedText(projected);
 
-    expect(text).toContain("only the first");
-    expect(text).toContain("same words");
-    expect(text.split("same words").length - 1).toBe(1);
-    expect(text).toContain("[E1]");
+    expect(body).not.toContain(stepEnd(0));
+    expect(body).toContain(stepEnd(1));
+    expect(body.split("same words").length - 1).toBe(2);
   });
 
-  for (const provider of ["openai", "openai-codex"] as const) {
-    test(`preserves encrypted ${provider} reasoning while marking the event`, () => {
-      const user = userEntry("first");
+  test("reminders follow the step-end marker before the next turn", () => {
+    const { entries } = scenario();
+    const events = history(entries);
+    const state = restore(events, []);
+    state.reminders = [{ after: 1, text: "context pressure" }];
+
+    const projected = project(
+      entries.filter((entry) => entry.type === "message").map((entry) => entry.message as AgentMessage),
+      events,
+      state,
+      entries,
+    );
+    const marker = projected.find(
+      (message) => message.role === "developer" && summaryText(message) === stepEnd(1),
+    );
+    const reminder = projected.find(
+      (message) => message.role === "developer" && summaryText(message) === "context pressure",
+    );
+
+    expect(marker).toBeDefined();
+    expect(reminder).toBeDefined();
+    expect(projected.indexOf(marker!)).toBeLessThan(projected.indexOf(reminder!));
+    expect(projected.indexOf(reminder!)).toBeLessThan(
+      projected.indexOf(projected.find((message) => message.role === "custom")!),
+    );
+  });
+
+  test("a correction leaves the displayed snapshot while decompression shows the new text", () => {
+    const firstUser = userEntry("one");
+    const firstReply = assistantEntry([textBlock("first answer")]);
+    const secondUser = userEntry("two");
+    const secondReply = assistantEntry([textBlock("second answer")]);
+    const entries = chain([firstUser, firstReply, secondUser, secondReply]);
+    const events = history(entries);
+    const ops: Operation[] = [
+      leaf(firstReply.id, "call_left", "n0", 0, 0, "left summary"),
+      leaf(secondReply.id, "call_right", "n1", 1, 1, "old summary"),
+      {
+        anchor: secondReply.id,
+        callId: "call_parent",
+        node: {
+          id: "n0-1",
+          start: 0,
+          end: 1,
+          level: 2,
+          summary: "merged summary",
+          children: ["n0", "n1"],
+        },
+      },
+      {
+        anchor: secondReply.id,
+        callId: "call_revise",
+        revision: true,
+        node: { id: "n1", start: 1, end: 1, level: 1, summary: "new summary" },
+      },
+    ];
+    const displayed: SummaryNode = { id: "n1", start: 1, end: 1, level: 1, summary: "old summary" };
+    const state = restore(events, ops);
+    state.visible = [displayed];
+
+    const projected = project(
+      entries.filter((entry) => entry.type === "message").map((entry) => entry.message as AgentMessage),
+      events,
+      state,
+      entries,
+    );
+
+    expect(projectedText(projected)).toContain("old summary");
+    expect(projectedText(projected)).not.toContain("new summary");
+    expect(decompress(state, events, "n0-1")).toContain("left summary");
+    expect(decompress(state, events, "n0-1")).toContain("new summary");
+    expect(decompress(state, events, "n0-1")).not.toContain("old summary");
+    expect(state.visible[0]?.summary).toBe("old summary");
+  });
+
+  test("keeps native assistant provider payloads byte-identical", () => {
+    for (const provider of ["openai", "openai-codex"] as const) {
       const payload = {
         type: "openaiResponsesHistory" as const,
         provider,
@@ -153,6 +500,7 @@ describe("projection", () => {
           },
         ],
       };
+      const user = userEntry("first");
       const assistant = assistantEntry([textBlock("signed")], {
         providerPayload: payload,
         api: provider === "openai-codex" ? "openai-codex-responses" : "openai-responses",
@@ -160,335 +508,40 @@ describe("projection", () => {
       });
       const later = userEntry("later");
       const entries = chain([user, assistant, later]);
-      const { events, messages } = eventsAndMessages(entries);
+      const events = history(entries);
       const state = restore(events, []);
       const before = structuredClone(payload);
 
-      const projected = project(messages, events, state, [], entries);
+      const projected = project(
+        entries.filter((entry) => entry.type === "message").map((entry) => entry.message as AgentMessage),
+        events,
+        state,
+        entries,
+      );
       const assistantOut = projected.find((message) => message.role === "assistant");
 
       expect(assistantOut?.role).toBe("assistant");
-      expect(assistantOut?.role === "assistant" && assistantOut.providerPayload?.type).toBe(
-        "openaiResponsesHistory",
-      );
-      if (assistantOut?.role === "assistant" && assistantOut.providerPayload?.type === "openaiResponsesHistory") {
-        expect(assistantOut.providerPayload.provider).toBe(provider);
-        expect(assistantOut.providerPayload.items.map((item) => item.type)).toEqual([
-          "reasoning",
-          "message",
-        ]);
-        expect(assistantOut.providerPayload.items[0]).toEqual(before.items[0]);
-        expect(assistantOut.providerPayload.items[1]).toEqual({
-          type: "message",
-          role: "assistant",
-          content: [{ type: "output_text", text: "[E1] signed" }],
-        });
-      }
-    });
-  }
-
-  test("a summary is not marked as an event", () => {
-    const user = userEntry("first");
-    const reply = assistantEntry([textBlock("reply")]);
-    const entries = chain([user, reply]);
-    const { events, messages } = eventsAndMessages(entries);
-    const ops = leaf(reply.id, 0, 0, "sum");
-    const state = restore(events, ops);
-
-    const projected = project(messages, events, state, ops, entries);
-    const text = projected.map(messageText).join("\n");
-
-    expect(text).toContain("[N0 | E0]");
-    expect(text).not.toContain("[E0]");
-    expect(text).toContain("[E1]");
+      expect(assistantOut?.role === "assistant" && assistantOut.providerPayload).toEqual(before);
+    }
   });
 
-  test("dynamic persistent-thinking developer messages stay unnumbered", () => {
-    const user = userEntry("hello");
-    const reminder: AgentMessage = {
-      role: "developer",
-      content: "persistent thinking control",
-      timestamp: 1,
-    };
-    const entries = chain([user]);
-    const { events, messages } = eventsAndMessages(entries);
-    const state = restore(events, []);
-
-    const projected = project([...messages, reminder], events, state, [], entries);
-    const text = projected.map(messageText).join("\n");
-
-    expect(text).toContain("persistent thinking control");
-    expect(text).not.toContain("[E1]");
-  });
-});
-
-describe("date injection and status expiry", () => {
-  test("prefix reminder rides the user event and a late control is its own event", () => {
-    const reminder = "Today: 2026-12-25; cwd: /tmp/work";
+  test("fills no markers into user or harness text and injects no date prefix", () => {
     const user = userEntry("see literal <system-reminder> text");
-    const reply = assistantEntry([textBlock("answer")]);
-    const userKey = `user:${(user.message as { timestamp: number }).timestamp}:`;
-    const assistantKey = `assistant:${(reply.message as { timestamp: number }).timestamp}`;
-    const prefix = customEntry("date-cwd-reminder", {
-      conversation: userKey,
-      turn: userKey,
-      reminder,
-      placement: "prefix",
-    });
-    const control = customEntry("date-cwd-reminder", {
-      conversation: userKey,
-      turn: assistantKey,
-      reminder,
-      placement: "control",
-    });
-    const entries = chain([prefix, user, reply, control]);
-    const { events, messages } = eventsAndMessages(entries);
-    expect(events).toHaveLength(3);
-    expect(events[0].read()).toContain(reminder);
-    expect(events[0].read()).toContain("literal <system-reminder>");
-    expect(events[2].read()).toBe(reminder);
-
+    const note = hookEntry("background-task", "harness note");
+    const entries = chain([user, note]);
+    const events = history(entries);
     const state = restore(events, []);
-    const marked = project(messages, events, state, [], entries);
-    const lateControl: AgentMessage = { role: "developer", content: reminder, timestamp: 1 };
-    const projected = projectPayload(
-      {
-        messages: [
-          ...marked.map((message) => ({ role: message.role, content: messageText(message) })),
-          { role: lateControl.role, content: lateControl.content },
-        ],
-      },
+
+    const projected = project(
+      entries.filter((entry) => entry.type === "message").map((entry) => entry.message as AgentMessage),
       events,
       state,
       entries,
-    ) as { messages: { role: string; content: unknown }[] };
-    const userOut = projected.messages.find((message) => message.role === "user");
-    const controlOut = projected.messages.filter(
-      (message) => message.role === "developer" && String(message.content).includes(reminder),
-    );
-    expect(String(userOut?.content)).toContain("literal <system-reminder>");
-    expect(String(userOut?.content)).toContain("[E0]");
-    expect(controlOut).toHaveLength(1);
-    expect(String(controlOut[0]?.content)).toContain("[E2]");
-  });
-
-  test("an old status result expires after a later compression", () => {
-    const user = userEntry("status please");
-    const assistant = assistantEntry([toolCall("call_status", "context_status", {})]);
-    const status = toolEntry("call_status", "context_status", "<context-reminder>old</context-reminder>");
-    const later = userEntry("continue");
-    const entries = chain([user, assistant, status, later]);
-    const { events, messages } = eventsAndMessages(entries);
-    const ops: Operation[] = [
-      {
-        anchor: later.id,
-        callId: "call_1",
-        node: { id: "N0", start: 0, end: 0, level: 1, summary: "compressed" },
-      },
-    ];
-    const state = restore(events, ops);
-
-    const projected = project(messages, events, state, ops, entries);
-    const statusOut = projected.find(
-      (message) => message.role === "toolResult" && message.toolName === "context_status",
-    );
-    if (statusOut === undefined || statusOut.role !== "toolResult") throw new Error("status missing");
-    expect(messageText(statusOut)).toContain(prompts.expired);
-    expect(events[1]?.read()).toContain("<context-reminder>old");
-  });
-
-  test("a tool-only assistant response still gets one event marker", () => {
-    const user = userEntry("run it");
-    const assistant = assistantEntry([toolCall("call_only", "read", { path: "a" })]);
-    const result = toolEntry("call_only", "read", "contents");
-    const entries = chain([user, assistant, result]);
-    const { events, messages } = eventsAndMessages(entries);
-    const state = restore(events, []);
-
-    const projected = project(messages, events, state, [], entries);
-    const text = projected.map(messageText).join("\n");
-
-    expect(events[1]?.read()).toContain("call_only");
-    expect(text.split("[E1]").length - 1).toBe(1);
-    expect(projected.some((message) => message.role === "toolResult")).toBe(true);
-  });
-});
-
-describe("live main prompt projection", () => {
-  const scope = (): ProjectionScope => ({});
-  const markedPrior = () => [
-    { role: "user", content: "[E0] same prompt" },
-    { role: "assistant", content: "[E1] reply" },
-  ];
-  const splitPrompt = (text: string, prior: unknown[] = []) => ({
-    messages: [
-      ...prior,
-      {
-        role: "user",
-        content: [
-          { type: "input_text", text: "<system-reminder>Today</system-reminder>" },
-          { type: "input_text", text },
-        ],
-      },
-    ],
-  });
-
-  test("marks the first prompt before and after it is persisted", () => {
-    const contextScope = scope();
-    const live = userMessage("first live prompt");
-    const context = project([live], [], restore([], []), [], [], contextScope);
-    expect(markerCount(context.map(messageText).join("\n"), 0)).toBe(1);
-
-    const unpersisted = payloadText(projectPayload(splitPrompt("first live prompt"), [], restore([], []), [], contextScope));
-    expect(unpersisted).toContain("first live prompt");
-    expect(markerCount(unpersisted, 0)).toBe(1);
-
-    const persistedScope = scope();
-    project([userMessage("first live prompt")], [], restore([], []), [], [], persistedScope);
-    const saved = userEntry("first live prompt");
-    const entries = chain([saved]);
-    const { events } = eventsAndMessages(entries);
-    expect(events).toHaveLength(1);
-    const persisted = payloadText(
-      projectPayload(splitPrompt("first live prompt"), events, restore(events, []), entries, persistedScope),
-    );
-    expect(persisted).toContain("first live prompt");
-    expect(markerCount(persisted, 0)).toBe(1);
-  });
-
-  test("restores only the current same-text prompt at the later provider history", () => {
-    const first = userEntry("same prompt");
-    const reply = assistantEntry([textBlock("reply")]);
-    const earlier = chain([first, reply]);
-    const contextState = eventsAndMessages(earlier);
-    const live = userMessage("same prompt");
-    const contextScope = scope();
-    const context = project(
-      [...contextState.messages, live],
-      contextState.events,
-      restore(contextState.events, []),
-      [],
-      earlier,
-      contextScope,
-    );
-    const contextText = context.map(messageText).join("\n");
-    expect(markerCount(contextText, 0)).toBe(1);
-    expect(markerCount(contextText, 1)).toBe(1);
-    expect(markerCount(contextText, 2)).toBe(1);
-
-    const unpersisted = payloadText(
-      projectPayload(
-        splitPrompt("same prompt", markedPrior()),
-        contextState.events,
-        restore(contextState.events, []),
-        earlier,
-        contextScope,
-      ),
-    );
-    expect(markerCount(unpersisted, 0)).toBe(1);
-    expect(markerCount(unpersisted, 1)).toBe(1);
-    expect(markerCount(unpersisted, 2)).toBe(1);
-
-    const persistedScope = scope();
-    project(
-      [...contextState.messages, userMessage("same prompt")],
-      contextState.events,
-      restore(contextState.events, []),
-      [],
-      earlier,
-      persistedScope,
-    );
-    const later = userEntry("same prompt");
-    const full = chain([first, reply, later]);
-    const { events } = eventsAndMessages(full);
-    expect(events).toHaveLength(3);
-    const persisted = payloadText(
-      projectPayload(splitPrompt("same prompt", markedPrior()), events, restore(events, []), full, persistedScope),
-    );
-    expect(markerCount(persisted, 0)).toBe(1);
-    expect(markerCount(persisted, 1)).toBe(1);
-    expect(markerCount(persisted, 2)).toBe(1);
-  });
-
-  test("keeps identical live prompts in independent request scopes", () => {
-    const liveFirst = userMessage("same prompt");
-    const firstScope = scope();
-    const firstContext = project([liveFirst], [], restore([], []), [], [], firstScope);
-    expect(markerCount(firstContext.map(messageText).join("\n"), 0)).toBe(1);
-
-    const first = userEntry("same prompt");
-    const reply = assistantEntry([textBlock("reply")]);
-    const earlier = chain([first, reply]);
-    const contextState = eventsAndMessages(earlier);
-    const secondScope = scope();
-    project(
-      [...contextState.messages, userMessage("same prompt")],
-      contextState.events,
-      restore(contextState.events, []),
-      [],
-      earlier,
-      secondScope,
     );
 
-    const second = payloadText(
-      projectPayload(
-        splitPrompt("same prompt", markedPrior()),
-        contextState.events,
-        restore(contextState.events, []),
-        earlier,
-        secondScope,
-      ),
-    );
-    const firstPayload = payloadText(
-      projectPayload(splitPrompt("same prompt"), [], restore([], []), [], firstScope),
-    );
-
-    expect(markerCount(firstPayload, 0)).toBe(1);
-    expect(markerCount(firstPayload, 1)).toBe(0);
-    expect(markerCount(firstPayload, 2)).toBe(0);
-    expect(markerCount(second, 0)).toBe(1);
-    expect(markerCount(second, 1)).toBe(1);
-    expect(markerCount(second, 2)).toBe(1);
-  });
-});
-
-describe("outbound payload projection", () => {
-  test("marks a late control reminder and keeps the user's literal reminder text", () => {
-    const reminder = "Today: 2026-12-25; cwd: /tmp/work";
-    const user = userEntry("literal <system-reminder> text");
-    const reply = assistantEntry([textBlock("answer")]);
-    const userKey = `user:${(user.message as { timestamp: number }).timestamp}:`;
-    const prefix = customEntry("date-cwd-reminder", {
-      conversation: userKey,
-      turn: userKey,
-      reminder,
-      placement: "prefix",
-    });
-    const control = customEntry("date-cwd-reminder", {
-      conversation: userKey,
-      turn: `assistant:${(reply.message as { timestamp: number }).timestamp}`,
-      reminder,
-      placement: "control",
-    });
-    const entries = chain([prefix, user, reply, control]);
-    const { events, messages } = eventsAndMessages(entries);
-    const state = restore(events, []);
-    const marked = project(messages, events, state, [], entries);
-    const payload = {
-      messages: [
-        ...marked.map((message) => ({ role: message.role, content: messageText(message) })),
-        { role: "developer", content: reminder },
-      ],
-    };
-
-    const projected = projectPayload(payload, events, state, entries) as {
-      messages: { role: string; content: unknown }[];
-    };
-    const userPart = projected.messages.find((message) => message.role === "user");
-    const controlPart = projected.messages.at(-1);
-
-    expect(String(userPart?.content)).toContain("literal <system-reminder>");
-    expect(String(userPart?.content)).toContain("[E0]");
-    expect(String(controlPart?.content)).toContain("[E2]");
+    expect(projected[0]).toEqual(user.message);
+    expect(projected[1]).toEqual(note.message);
+    expect(projectedText(projected)).not.toContain("<step-end");
+    expect(projectedText(projected)).not.toContain("[E");
   });
 });

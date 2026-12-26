@@ -1,6 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { Database } from "bun:sqlite";
-import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import {
@@ -13,11 +12,13 @@ import {
 import type { ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { lookup as lookupSetting } from "@oh-my-pi/pi-coding-agent/config/registry";
 import { findScopedSettings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { history } from "../src/omp/history.ts";
+import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
+import { prompts } from "../src/prompts.ts";
 import {
   ScriptedResponsesServer,
   scriptedCodexModel,
   scriptedModel,
+  scriptedVariantModel,
   type ScriptedReply,
 } from "./fixtures/responses-server.ts";
 
@@ -30,6 +31,7 @@ afterEach(async () => {
   while (cleanups.length > 0) await cleanups.pop()?.();
 });
 
+type HarnessModel = "base" | "codex";
 type Harness = {
   session: HarnessSession;
   manager: SessionManager;
@@ -38,9 +40,13 @@ type Harness = {
   dispose: () => Promise<void>;
 };
 
+function modelFor(kind: HarnessModel, url: string) {
+  return kind === "codex" ? scriptedCodexModel(url) : scriptedModel(url);
+}
+
 async function startHarness(
   replies: ScriptedReply[],
-  options: { codex?: boolean; dir?: string; sessionFile?: string } = {},
+  options: { model?: HarnessModel; dir?: string; sessionFile?: string } = {},
 ): Promise<Harness> {
   const server = new ScriptedResponsesServer(replies);
   server.start();
@@ -83,7 +89,7 @@ async function startHarness(
       sessionManager: manager,
       authStorage,
       bindProcessState: false,
-      model: options.codex === true ? scriptedCodexModel(server.url) : scriptedModel(server.url),
+      model: modelFor(options.model ?? "base", server.url),
       getApiKey: async () => "test-key",
       customSystemPrompt: "You are a test harness.",
       skills: [],
@@ -94,6 +100,15 @@ async function startHarness(
       enableLsp: false,
       disableExtensionDiscovery: true,
       additionalExtensionPaths: [join(REPO, "src/omp/index.ts")],
+    });
+    await initializeExtensions(created.session, {
+      mode: "print",
+      reportSendError: (action, error) => {
+        console.error(`extension ${action} failed: ${error.message}`);
+      },
+      reportRuntimeError: (error) => {
+        console.error(`extension error (${error.extensionPath}): ${error.error}`);
+      },
     });
     session = created.session;
     return { session, manager, server, dir, dispose };
@@ -136,232 +151,513 @@ function messageText(message: HarnessSession["messages"][number]): string {
   return "";
 }
 
+
+function findResult(
+  session: HarnessSession,
+  name: string,
+  predicate: (result: ToolResultMessage) => boolean = () => true,
+): ToolResultMessage {
+  const matches = toolResults(session).filter(
+    (result) => result.toolName === name && predicate(result),
+  );
+  const found = matches.at(-1);
+  if (found === undefined) throw new Error(`missing ${name} tool result`);
+  return found;
+}
+
 function count(haystack: string, needle: string): number {
   return haystack.split(needle).length - 1;
 }
 
-function inputRecords(server: ScriptedResponsesServer, index: number): Record<string, unknown>[] {
+
+function inputItems(server: ScriptedResponsesServer, index: number): Record<string, unknown>[] {
   const input = server.bodies()[index]?.input;
   return Array.isArray(input)
     ? input.filter(
-        (item): item is Record<string, unknown> =>
-          typeof item === "object" && item !== null,
+        (item): item is Record<string, unknown> => typeof item === "object" && item !== null,
       )
     : [];
 }
 
-function countInput(server: ScriptedResponsesServer, index: number, needle: string): number {
-  return count(JSON.stringify(inputRecords(server, index)), needle);
+function itemTexts(item: Record<string, unknown>): string[] {
+  const content = item.content;
+  if (typeof content === "string") return [content];
+  if (!Array.isArray(content)) return [];
+  return content
+    .map((block) => {
+      if (typeof block !== "object" || block === null || !("text" in block)) return undefined;
+      return typeof block.text === "string" ? block.text : undefined;
+    })
+    .filter((text): text is string => text !== undefined);
 }
 
 function userInput(server: ScriptedResponsesServer, index: number): string {
-  return JSON.stringify(inputRecords(server, index).filter((item) => item.role === "user"));
+  return JSON.stringify(inputItems(server, index).filter((item) => item.role === "user"));
 }
 
-function compressCalls(
+function stepMarkers(
   server: ScriptedResponsesServer,
   index: number,
-): { source: unknown; summary: unknown }[] {
-  return inputRecords(server, index)
-    .filter((item) => item.type === "function_call" && item.name === "compress")
-    .map((item) => {
-      let args: Record<string, unknown> = {};
-      if (typeof item.arguments === "string") {
-        try {
-          const parsed: unknown = JSON.parse(item.arguments);
-          if (typeof parsed === "object" && parsed !== null) args = parsed as Record<string, unknown>;
-        } catch {
-          args = {};
-        }
-      }
-      return { source: args.source, summary: args.summary };
-    });
+): { id: number; position: number }[] {
+  const found: { id: number; position: number }[] = [];
+  inputItems(server, index).forEach((item, position) => {
+    for (const text of itemTexts(item)) {
+      const match = /^<step-end id="s(\d+)" \/>$/.exec(text);
+      if (match !== null) found.push({ id: Number(match[1]), position });
+    }
+  });
+  return found;
 }
 
-const testOneReplies: ScriptedReply[] = [
-  { items: [{ type: "reasoning", encrypted: "enc-a" }, { type: "text", text: "reply zero" }] },
-  { items: [{ type: "reasoning", encrypted: "enc-b" }, { type: "text", text: "reply one" }] },
-  {
-    items: [
-      { type: "toolCall", name: "context_status", arguments: {} },
-      { type: "toolCall", name: "search_context", arguments: { keyword: "alpha" } },
-      { type: "toolCall", name: "decompress", arguments: { target: "E0-1" } },
-      { type: "toolCall", name: "compress", arguments: { source: "E0-1", summary: "sum first" } },
-    ],
-  },
-  { items: [{ type: "text", text: "done" }] },
-];
+function markerIds(server: ScriptedResponsesServer, index: number): number[] {
+  return stepMarkers(server, index).map((marker) => marker.id);
+}
+
+function strippedItems(server: ScriptedResponsesServer, index: number): string[] {
+  return inputItems(server, index).map((item) =>
+    JSON.stringify(item, (key, value) => (key === "prompt_cache_breakpoint" ? undefined : value)),
+  );
+}
+
+function expectAppendOnly(server: ScriptedResponsesServer, earlier: number, later: number): void {
+  const prefix = strippedItems(server, earlier);
+  const whole = strippedItems(server, later);
+  expect(whole.slice(0, prefix.length)).toEqual(prefix);
+}
+
+function functionCallArguments(item: Record<string, unknown>): Record<string, unknown> {
+  if (typeof item.arguments !== "string") return {};
+  try {
+    const parsed: unknown = JSON.parse(item.arguments);
+    return typeof parsed === "object" && parsed !== null
+      ? (parsed as Record<string, unknown>)
+      : {};
+  } catch {
+    return {};
+  }
+}
+
+const reply = (text: string, input?: number): ScriptedReply => ({
+  items: [{ type: "text", text }],
+  ...(input === undefined ? {} : { usage: { input } }),
+});
+
+const calls = (
+  ...invocations: { name: string; arguments?: Record<string, unknown> }[]
+): ScriptedReply => ({
+  items: invocations.map((invocation) => ({
+    type: "toolCall" as const,
+    name: invocation.name,
+    arguments: invocation.arguments ?? {},
+  })),
+});
 
 describe("omp extension", () => {
   test(
-    "maps outbound history, status, duplicate ids and post-hook reminders",
+    "appends step markers and keeps the request prefix stable",
     async () => {
-      const { session, manager, server } = await startHarness(testOneReplies);
+      const { session, server } = await startHarness([
+        reply("reply zero"),
+        reply("reply one"),
+        reply("reply two"),
+      ]);
 
       await session.prompt("alpha");
-      await session.prompt("alpha");
-      await session.prompt("gamma");
+      await session.prompt("bravo");
+      await session.prompt("charlie");
 
-      expect(server.requestCount).toBe(4);
-      expect(count(userInput(server, 0), "[E0]"), userInput(server, 0)).toBe(1);
-      const beforeTools = serializedBody(server, 2);
-      expect(beforeTools).toContain("[E0]");
-      expect(beforeTools).toContain("[E1]");
-      expect(beforeTools).toContain("[E2]");
-      expect(beforeTools).toContain("[E3]");
-      expect(count(beforeTools, "[E0]")).toBe(1);
-      expect(count(beforeTools, "[E2]")).toBe(1);
-      expect(beforeTools).toContain("Today:");
-      expect(beforeTools).toContain("current working directory");
+      expect(server.requestCount).toBe(3);
+      expect(markerIds(server, 0)).toEqual([]);
+      expect(markerIds(server, 1)).toEqual([0]);
+      expect(markerIds(server, 2)).toEqual([0, 1]);
 
-      const afterTools = serializedBody(server, 3);
-      expect(afterTools).toContain("[N0 | E0-1]");
-      expect(countInput(server, 3, "sum first")).toBe(1);
-      const compressedArgs = compressCalls(server, 3);
-      expect(compressedArgs).toHaveLength(1);
-      expect(compressedArgs[0]?.source).toBe("E0-1");
-      expect(afterTools).not.toContain("enc-a");
-      expect(afterTools).toContain("enc-b");
-      expect(count(afterTools, "[E0]")).toBe(0);
+      expectAppendOnly(server, 0, 1);
+      expectAppendOnly(server, 1, 2);
 
-      const results = toolResults(session);
-      const status = results.find((result) => result.toolName === "context_status");
-      const searched = results.find((result) => result.toolName === "search_context");
-      const decompressed = results.find((result) => result.toolName === "decompress");
-      const compressed = results.find((result) => result.toolName === "compress");
-      expect(status).toBeDefined();
-      expect(searched).toBeDefined();
-      expect(decompressed).toBeDefined();
-      expect(compressed).toBeDefined();
-      if (status === undefined || searched === undefined || decompressed === undefined || compressed === undefined) {
-        throw new Error("missing tool results");
-      }
-      expect(messageText(status)).toContain("<context-reminder>");
-      expect(messageText(status)).toContain("E0");
-      expect(messageText(searched)).toContain("alpha");
-      expect(messageText(searched)).not.toContain("sum first");
-      expect(messageText(decompressed)).toContain("reply zero");
-      expect(messageText(decompressed)).toContain("Today:");
-      expect(messageText(decompressed)).toContain("alpha");
-      expect(compressed.isError).toBe(false);
-      expect(details(compressed).node).toBe("N0");
+      const users = JSON.stringify(
+        inputItems(server, 2).filter((item) => item.role === "user"),
+      );
+      expect(users).toContain("alpha");
+      expect(users).toContain("bravo");
+      expect(users).toContain("charlie");
+      expect(users.indexOf("alpha")).toBeLessThan(users.indexOf("bravo"));
+      expect(users.indexOf("bravo")).toBeLessThan(users.indexOf("charlie"));
 
-      const entries = manager.getBranch();
-      const events = history(entries);
-      expect(events.length).toBeGreaterThanOrEqual(7);
-      const userEvents = events.filter((event) => event.read().includes("alpha"));
-      expect(userEvents.length).toBeGreaterThanOrEqual(2);
-      expect(userEvents[0].ids[0]).not.toBe(userEvents[1].ids[0]);
-
-      const sessionFile = manager.getSessionFile();
-      if (sessionFile === undefined) throw new Error("session file missing");
-      await session.dispose();
-      expect(existsSync(sessionFile)).toBe(true);
-      const databasePath = `${sessionFile.slice(0, -".jsonl".length)}/context.sqlite`;
-      expect(existsSync(databasePath)).toBe(true);
-      const database = new Database(databasePath, { readonly: true });
-      try {
-        const rows = database.query("SELECT summary FROM operations").all() as { summary: string }[];
-        expect(rows.map((row) => row.summary)).toContain("sum first");
-      } finally {
-        database.close();
-      }
+      const serialized = serializedBody(server, 2);
+      expect(serialized).not.toMatch(/\[E\d/);
+      expect(serialized).not.toContain("Summarized");
+      expect(serialized).toContain("reply zero");
+      expect(serialized).toContain("reply one");
     },
     30_000,
   );
 
   test(
-    "applies an out-of-order assistant batch without hiding a read snapshot",
+    "drives ctx_note, merge, ctx_revise, ctx_zoom, ctx_search and ctx_status",
     async () => {
-      const replies: ScriptedReply[] = [
-        { items: [{ type: "text", text: "reply zero" }] },
-        { items: [{ type: "text", text: "reply one" }] },
-        { items: [{ type: "text", text: "reply two" }] },
-        { items: [{ type: "text", text: "reply three" }] },
-        {
-          items: [
-            { type: "toolCall", name: "compress", arguments: { source: "E0-1", summary: "sum A" } },
-            { type: "toolCall", name: "compress", arguments: { source: "E4-5", summary: "sum B" } },
-          ],
-        },
-        { items: [{ type: "text", text: "batch A done" }] },
-        {
-          items: [
-            { type: "toolCall", name: "decompress", arguments: { target: "E2-3" } },
-            { type: "toolCall", name: "search_context", arguments: { keyword: "charlie" } },
-            { type: "toolCall", name: "compress", arguments: { source: "E4-5", summary: "sum C" } },
-            { type: "toolCall", name: "compress", arguments: { source: "E2-3", summary: "sum B2" } },
-          ],
-        },
-        { items: [{ type: "text", text: "batch B done" }] },
-        {
-          items: [
-            { type: "toolCall", name: "compress", arguments: { source: ["N0", "N2"], summary: "bad merge" } },
-            { type: "toolCall", name: "compress", arguments: { source: "E6-7", summary: "sum D" } },
-            { type: "toolCall", name: "compress", arguments: { source: "E2-3", summary: "overlap" } },
-          ],
-        },
-        { items: [{ type: "text", text: "batch C done" }] },
-      ];
-      const { session, server } = await startHarness(replies);
+      const { session, server } = await startHarness([
+        calls({ name: "ctx_status" }),
+        reply("alpha done"),
+        calls({ name: "ctx_zoom", arguments: { target: "g0" } }),
+        reply("bravo done"),
+        calls(
+          { name: "ctx_note", arguments: { source: "s0-1", summary: "leaf zero" } },
+          { name: "ctx_note", arguments: { source: "s2-3", summary: "leaf one" } },
+        ),
+        calls({
+          name: "ctx_note",
+          arguments: { source: ["n0", "n1"], summary: "merged zero-one" },
+        }),
+        calls({
+          name: "ctx_revise",
+          arguments: { node: "n0", summary: "leaf zero revised" },
+        }),
+        calls(
+          { name: "ctx_status" },
+          { name: "ctx_zoom", arguments: { target: "n0-1" } },
+          { name: "ctx_search", arguments: { keyword: "boundary" } },
+        ),
+        reply("done"),
+      ]);
+
+      await session.prompt("alpha");
+      await session.prompt("boundary bravo");
+      await session.prompt("charlie");
+
+      expect(server.requestCount).toBe(9);
+
+      expect(markerIds(server, 4)).toEqual([0, 1, 2, 3]);
+      expect(markerIds(server, 6)).toEqual([0, 1, 2, 3, 4, 5]);
+      expect(markerIds(server, 8)).toEqual([0, 1, 2, 3, 4, 5, 6, 7]);
+
+      const replayedCalls = inputItems(server, 6).filter(
+        (item) => item.type === "function_call" && item.name === "ctx_note",
+      );
+      expect(replayedCalls).toHaveLength(3);
+      expect(replayedCalls.map((item) => functionCallArguments(item))).toEqual([
+        { source: "s0-1", summary: "leaf zero" },
+        { source: "s2-3", summary: "leaf one" },
+        { source: ["n0", "n1"], summary: "merged zero-one" },
+      ]);
+      expect(JSON.stringify(replayedCalls)).not.toContain("<step-end");
+      const replayedOutputs = inputItems(server, 6).filter(
+        (item) => item.type === "function_call_output",
+      );
+      expect(replayedOutputs.length).toBeGreaterThan(0);
+      expect(JSON.stringify(replayedOutputs)).not.toContain("<step-end");
+
+      const [firstLeaf, secondLeaf] = toolResults(session).filter(
+        (result) => result.toolName === "ctx_note" && details(result).node !== "n0-1",
+      );
+      if (firstLeaf === undefined || secondLeaf === undefined) {
+        throw new Error("leaf ctx_note results missing");
+      }
+      expect(firstLeaf.isError).not.toBe(true);
+      expect(details(firstLeaf).node).toBe("n0");
+      expect(messageText(firstLeaf)).toContain(prompts.success("n0"));
+      expect(messageText(firstLeaf)).not.toContain("n0-1");
+      expect(secondLeaf.isError).not.toBe(true);
+      expect(details(secondLeaf).node).toBe("n1");
+      expect(messageText(secondLeaf)).toContain(prompts.success("n1"));
+      expect(messageText(secondLeaf)).toContain("n0-1");
+
+      const merge = findResult(session, "ctx_note", (result) => details(result).node === "n0-1");
+      expect(merge.isError).not.toBe(true);
+      expect(messageText(merge)).toContain(prompts.success("n0-1"));
+      expect(details(merge).node).toBe("n0-1");
+
+      const revision = findResult(session, "ctx_revise");
+      expect(revision.isError).not.toBe(true);
+      expect(messageText(revision)).toContain(prompts.revised("n0"));
+      expect(messageText(revision)).toContain("n0-1");
+      expect(messageText(revision)).toContain("merged zero-one");
+
+      const expanded = findResult(
+        session,
+        "ctx_zoom",
+        (result) => messageText(result).includes("leaf zero revised"),
+      );
+      const expandedText = messageText(expanded);
+      const revisedAt = expandedText.indexOf("leaf zero revised");
+      const boundaryAt = expandedText.indexOf("boundary bravo");
+      const secondAt = expandedText.indexOf("leaf one");
+      expect(expandedText).toContain("[n0 | s0-1]");
+      expect(expandedText).toContain("[n1 | s2-3]");
+      expect(revisedAt).toBeGreaterThanOrEqual(0);
+      expect(boundaryAt).toBeGreaterThan(revisedAt);
+      expect(secondAt).toBeGreaterThan(boundaryAt);
+      expect(count(expandedText, "boundary bravo")).toBe(1);
+
+      const originalGap = findResult(
+        session,
+        "ctx_zoom",
+        (result) => messageText(result).includes("alpha"),
+      );
+      expect(messageText(originalGap)).not.toContain("boundary bravo");
+
+      const searched = findResult(session, "ctx_search");
+      expect(searched.isError).not.toBe(true);
+      expect(messageText(searched)).toMatch(/\bg2\b/);
+
+      const status = findResult(session, "ctx_status");
+      expect(messageText(status)).toContain(prompts.nextLeafLabel);
+      expect(messageText(status)).toContain("n2");
+
+      const final = serializedBody(server, 8);
+      expect(final).toContain("alpha done");
+      expect(final).toContain("bravo done");
+      expect(final).not.toContain("[n0-1 | s0-3]");
+    },
+    30_000,
+  );
+
+  test(
+    "reports invalid ranges, duplicates, gaps and still applies valid calls",
+    async () => {
+      const { session, server } = await startHarness([
+        reply("alpha reply"),
+        reply("bravo reply"),
+        calls(
+          { name: "ctx_note", arguments: { source: "s0-1", summary: "crosses user" } },
+          { name: "ctx_note", arguments: { source: ["n6", "n7"], summary: "orphan merge" } },
+        ),
+        calls(
+          { name: "ctx_note", arguments: { source: "s0", summary: "first leaf" } },
+          { name: "ctx_note", arguments: { source: "s0", summary: "first leaf again" } },
+        ),
+        calls({ name: "ctx_note", arguments: { source: "s2", summary: "out of order" } }),
+        calls({ name: "ctx_note", arguments: { source: "s1", summary: "second leaf" } }),
+        reply("done"),
+      ]);
+
+      await session.prompt("alpha");
+      await session.prompt("bravo");
+      await session.prompt("charlie");
+
+      expect(server.requestCount).toBe(7);
+      expect(markerIds(server, 2)).toEqual([0, 1]);
+      expect(markerIds(server, 6)).toEqual([0, 1, 2, 3, 4, 5]);
+
+      const crossing = findResult(
+        session,
+        "ctx_note",
+        (result) => messageText(result).includes(prompts.errors.userBoundary),
+      );
+      expect(crossing.isError).toBe(true);
+      const orphan = findResult(
+        session,
+        "ctx_note",
+        (result) => messageText(result).includes(prompts.errors.missingChildren),
+      );
+      expect(orphan.isError).toBe(true);
+
+      const duplicate = findResult(
+        session,
+        "ctx_note",
+        (result) => messageText(result).includes(prompts.errors.overlap),
+      );
+      expect(duplicate.isError).toBe(true);
+
+      const first = findResult(session, "ctx_note", (result) => details(result).node === "n0");
+      expect(first.isError).not.toBe(true);
+      expect(messageText(first)).toContain(prompts.success("n0"));
+
+      const gap = findResult(
+        session,
+        "ctx_note",
+        (result) => messageText(result).includes(prompts.errors.gap),
+      );
+      expect(gap.isError).toBe(true);
+
+      const second = findResult(session, "ctx_note", (result) => details(result).node === "n1");
+      expect(second.isError).not.toBe(true);
+      expect(messageText(second)).toContain(prompts.success("n1"));
+      expect(messageText(second)).toContain("n0-1");
+
+      const final = serializedBody(server, 6);
+      expect(final).toContain("alpha reply");
+      expect(final).toContain("bravo reply");
+      expect(final).toContain("charlie");
+      expect(count(final, "crosses user")).toBe(1);
+    },
+    30_000,
+  );
+
+  test(
+    "snapshots reads before same-response writes",
+    async () => {
+      const { session, server } = await startHarness([
+        reply("reply zero"),
+        reply("reply one"),
+        reply("reply two"),
+        reply("reply three"),
+        calls(
+          { name: "ctx_note", arguments: { source: "s0", summary: "left leaf" } },
+          { name: "ctx_note", arguments: { source: "s1", summary: "right leaf" } },
+          { name: "ctx_zoom", arguments: { target: "n0" } },
+        ),
+        calls(
+          { name: "ctx_zoom", arguments: { target: "n0" } },
+          { name: "ctx_zoom", arguments: { target: "n1" } },
+        ),
+        reply("done"),
+      ]);
 
       await session.prompt("alpha");
       await session.prompt("bravo");
       await session.prompt("charlie");
       await session.prompt("delta");
       await session.prompt("echo");
-      await session.prompt("foxtrot");
-      await session.prompt("golf");
 
-      expect(server.requestCount).toBe(10);
-      const afterA = serializedBody(server, 5);
-      expect(afterA).toContain("[N0 | E0-1]");
-      expect(afterA).not.toContain("[N1 | E4-5]");
-      expect(countInput(server, 5, "sum B"), JSON.stringify(compressCalls(server, 5))).toBe(1);
-      expect(compressCalls(server, 5).find((call) => call.source === "E4-5")?.summary).toBe("sum B");
+      expect(server.requestCount).toBe(7);
+      expect(markerIds(server, 5)).toEqual([0, 1, 2, 3, 4]);
 
-      const afterB = serializedBody(server, 7);
-      const firstSummary = afterB.indexOf("[N0 | E0-1]");
-      const secondSummary = afterB.indexOf("[N1 | E2-3]");
-      const thirdSummary = afterB.indexOf("[N2 | E4-5]");
-      expect(firstSummary).toBeGreaterThanOrEqual(0);
-      expect(secondSummary).toBeGreaterThan(firstSummary);
-      expect(thirdSummary).toBeGreaterThan(secondSummary);
-      expect(afterB).toContain("sum B2");
-      expect(afterB).toContain("sum C");
-
-      const results = toolResults(session);
-      const decompressed = results.find((result) => result.toolName === "decompress");
-      const searched = results.find(
-        (result) => result.toolName === "search_context" && messageText(result).includes("charlie"),
+      const writes = toolResults(session).filter(
+        (result) => result.toolName === "ctx_note" && result.isError !== true,
       );
-      if (decompressed === undefined || searched === undefined) throw new Error("missing read results");
-      expect(messageText(decompressed)).toContain("bravo");
-      expect(messageText(decompressed)).toContain("reply one");
-      expect(messageText(decompressed)).not.toContain("sum B2");
-      expect(messageText(searched)).not.toContain("sum C");
+      expect(writes.map((result) => details(result).node)).toEqual(["n0", "n1"]);
 
-      const nodes = results
-        .filter((result) => result.toolName === "compress")
-        .map((result) => details(result).node)
-        .filter((node): node is string => typeof node === "string");
-      expect(nodes).toEqual(["N0", "N2", "N1", "N3"]);
+      const earlyRead = findResult(session, "ctx_zoom", (result) => result.isError === true);
+      expect(messageText(earlyRead)).toContain(prompts.errors.unknownNode);
 
-      const errors = results
-        .filter((result) => result.toolName === "compress" && result.isError)
-        .map((result) => details(result).error);
-      expect(errors.length).toBeGreaterThanOrEqual(3);
-
-      const afterC = serializedBody(server, 9);
-      expect(afterC).toContain("[N3 | E6-7]");
-      expect(afterC).toContain("sum D");
-      expect(afterC).not.toContain("[N0-2");
-      expect(countInput(server, 9, "bad merge"), JSON.stringify(compressCalls(server, 9))).toBe(1);
-      const failedMerge = compressCalls(server, 9).find((call) => Array.isArray(call.source));
-      expect(failedMerge?.source).toEqual(["N0", "N2"]);
-      expect(failedMerge?.summary).toBe("bad merge");
+      const lateReads = toolResults(session)
+        .filter((result) => result.toolName === "ctx_zoom" && result.isError !== true)
+        .map((result) => messageText(result))
+        .join("\n");
+      expect(lateReads).toContain("reply zero");
+      expect(lateReads).toContain("reply one");
     },
     30_000,
+  );
+
+  test(
+    "rebuilds only after a successful compression under usage pressure",
+    async () => {
+      const previousSteps = process.env.OMP_CONTEXT_RECENT_STEPS;
+      const previousTokens = process.env.OMP_CONTEXT_THRESHOLD_TOKENS;
+      process.env.OMP_CONTEXT_RECENT_STEPS = "0";
+      process.env.OMP_CONTEXT_THRESHOLD_TOKENS = "1";
+      try {
+        const { session, server } = await startHarness([
+          reply("reply zero", 200_000),
+          reply("reply one", 200_000),
+          calls({ name: "ctx_note", arguments: { source: "s99", summary: "bad" } }),
+          calls({ name: "ctx_note", arguments: { source: "s0", summary: "leaf zero" } }),
+          reply("done", 200_000),
+        ]);
+
+        await session.prompt("alpha");
+        await session.prompt("beta");
+        await session.prompt("gamma");
+
+        expect(server.requestCount).toBe(5);
+        expect(markerIds(server, 0)).toEqual([]);
+        expect(markerIds(server, 1)).toEqual([0]);
+        expect(markerIds(server, 2)).toEqual([0, 1]);
+
+        const pressureDelivered =
+          serializedBody(server, 1).includes(prompts.pressureHint) ||
+          serializedBody(server, 2).includes(prompts.pressureHint);
+        expect(pressureDelivered).toBe(true);
+
+        const failedBatch = serializedBody(server, 3);
+        expect(failedBatch).toContain("reply zero");
+        expect(markerIds(server, 3)).toEqual([0, 1, 2]);
+        const invalid = findResult(session, "ctx_note", (result) => result.isError === true);
+        expect(messageText(invalid)).toContain("s99");
+
+        const rebuilt = serializedBody(server, 4);
+        expect(rebuilt).not.toContain("reply zero");
+        expect(rebuilt).toContain("reply one");
+        expect(rebuilt).toContain("leaf zero");
+        expect(count(rebuilt, "[n0 | s0]")).toBe(1);
+        expect(count(rebuilt, "reply one")).toBe(1);
+        expect(markerIds(server, 4)).toEqual([1, 2, 3]);
+        expect(markerIds(server, 4)).not.toContain(0);
+        expect(rebuilt).toContain("[n0 | s0]");
+      } finally {
+        if (previousSteps === undefined) delete process.env.OMP_CONTEXT_RECENT_STEPS;
+        else process.env.OMP_CONTEXT_RECENT_STEPS = previousSteps;
+        if (previousTokens === undefined) delete process.env.OMP_CONTEXT_THRESHOLD_TOKENS;
+        else process.env.OMP_CONTEXT_THRESHOLD_TOKENS = previousTokens;
+      }
+    },
+    30_000,
+  );
+
+  test(
+    "rebuilds on a model switch but not on a same-model resume",
+    async () => {
+      const previousSteps = process.env.OMP_CONTEXT_RECENT_STEPS;
+      process.env.OMP_CONTEXT_RECENT_STEPS = "0";
+      try {
+        const first = await startHarness([
+          {
+            items: [
+              { type: "reasoning", encrypted: "enc-switch" },
+              { type: "text", text: "alpha reply" },
+            ],
+          },
+          calls({ name: "ctx_note", arguments: { source: "s0", summary: "switch summary" } }),
+          reply("bravo reply"),
+        ]);
+
+        await first.session.prompt("alpha");
+        await first.session.prompt("bravo");
+        expect(first.server.requestCount).toBe(3);
+        expect(markerIds(first.server, 2)).toEqual([0, 1]);
+
+        const sessionFile = first.manager.getSessionFile();
+        if (sessionFile === undefined) throw new Error("session file missing");
+        await first.dispose();
+
+        const sameModel = await startHarness(
+          [
+            calls({
+              name: "ctx_revise",
+              arguments: { node: "n0", summary: "switch summary revised" },
+            }),
+            reply("charlie reply"),
+          ],
+          { dir: first.dir, sessionFile },
+        );
+        await sameModel.session.prompt("charlie");
+        expect(sameModel.server.requestCount).toBe(2);
+
+        const sameFirst = serializedBody(sameModel.server, 0);
+        expect(sameFirst).toContain("alpha reply");
+        expect(sameFirst).toContain("enc-switch");
+        expect(markerIds(sameModel.server, 0)).toEqual([0, 1, 2]);
+        expect(sameFirst).not.toContain("[n0 | s0]");
+        const revised = findResult(sameModel.session, "ctx_revise");
+        expect(revised.isError).not.toBe(true);
+        expect(messageText(revised)).toContain(prompts.revised("n0"));
+        await sameModel.dispose();
+
+        const switched = await startHarness([reply("delta reply")], {
+          dir: first.dir,
+          sessionFile,
+        });
+        await switched.session.setModel(scriptedVariantModel(switched.server.url));
+        await switched.session.prompt("delta");
+        expect(switched.server.requestCount).toBe(1);
+
+        const switchedFirst = serializedBody(switched.server, 0);
+        expect(switchedFirst).not.toContain("alpha reply");
+        expect(switchedFirst).not.toContain("enc-switch");
+        expect(switchedFirst).toContain("bravo reply");
+        expect(switchedFirst).toContain("[n0 | s0]\\n\\nswitch summary revised");
+        expect(count(switchedFirst, "[n0 | s0]")).toBe(1);
+        expect(count(switchedFirst, "bravo reply")).toBe(1);
+        expect(count(switchedFirst, "charlie reply")).toBe(1);
+        expect(markerIds(switched.server, 0)).toEqual([1, 2, 3, 4]);
+        await switched.dispose();
+      } finally {
+        if (previousSteps === undefined) delete process.env.OMP_CONTEXT_RECENT_STEPS;
+        else process.env.OMP_CONTEXT_RECENT_STEPS = previousSteps;
+      }
+    },
+    60_000,
   );
 });
 
@@ -369,17 +665,10 @@ describe("omp extension session lifecycle", () => {
   test(
     "leaves native compaction disabled in session settings",
     async () => {
-      const { session, dir } = await startHarness([{ items: [{ type: "text", text: "ready" }] }]);
+      const { session, dir } = await startHarness([reply("ready")]);
       await session.prompt("ready");
       const rerun = findScopedSettings(dir);
       const scope = rerun ?? session.settings;
-      const trace = {
-        rerunIsSessionSettings: rerun === session.settings,
-        rerunIsScope: rerun !== undefined && rerun === scope,
-        rerunCwd: rerun?.getCwd(),
-        sessionCwd: session.settings.getCwd(),
-        cwd: dir,
-      };
       const ids = [
         "compaction.enabled",
         "compaction.idleEnabled",
@@ -393,30 +682,30 @@ describe("omp extension session lifecycle", () => {
       ];
 
       const enabled = ids.filter((id) => lookupSetting(id)?.get(scope) !== false);
-      expect(enabled, `settings trace ${JSON.stringify({ ...trace, enabled })}`).toEqual([]);
+      expect(enabled).toEqual([]);
     },
     30_000,
   );
+
   test(
     "a reset boundary hides the old branch from the next request",
     async () => {
-      const replies: ScriptedReply[] = [
-        { items: [{ type: "text", text: "reply zero" }] },
-        { items: [{ type: "text", text: "reply one" }] },
-      ];
-      const { session, manager, server } = await startHarness(replies);
+      const { session, server } = await startHarness([
+        reply("reply zero"),
+        reply("reply one"),
+      ]);
 
       await session.prompt("alpha before clear");
-      manager.appendResetBoundary();
+      await session.resetSessionContext();
       await session.prompt("bravo after clear");
 
       expect(server.requestCount).toBe(2);
-      expect(count(userInput(server, 0), "[E0]"), userInput(server, 0)).toBe(1);
       expect(userInput(server, 0)).toContain("alpha before clear");
       const second = serializedBody(server, 1);
       expect(second).toContain("bravo after clear");
-      expect(count(userInput(server, 1), "[E0]"), userInput(server, 1)).toBe(1);
       expect(second).not.toContain("alpha before clear");
+      expect(second).not.toContain("reply zero");
+      expect(markerIds(server, 1)).toEqual([]);
     },
     30_000,
   );
@@ -424,21 +713,19 @@ describe("omp extension session lifecycle", () => {
 
 describe("omp extension artifacts", () => {
   test(
-    "a large decompress spills to a local artifact",
+    "a large ctx_zoom spills to a local artifact",
     async () => {
-      const replies: ScriptedReply[] = [
-        { items: [{ type: "text", text: "stored" }] },
-        { items: [{ type: "toolCall", name: "decompress", arguments: { target: "E0" } }] },
-        { items: [{ type: "text", text: "done" }] },
-      ];
-      const { session, server } = await startHarness(replies);
+      const { session, server } = await startHarness([
+        reply("stored"),
+        calls({ name: "ctx_zoom", arguments: { target: "g0" } }),
+        reply("done"),
+      ]);
 
       await session.prompt("z".repeat(70_000));
       await session.prompt("spill it");
 
       expect(server.requestCount).toBe(3);
-      const result = toolResults(session).find((tool) => tool.toolName === "decompress");
-      if (result === undefined) throw new Error("decompress result missing");
+      const result = findResult(session, "ctx_zoom");
       expect(messageText(result)).toContain("local://");
       expect(messageText(result).length).toBeLessThan(70_000);
     },
@@ -446,119 +733,65 @@ describe("omp extension artifacts", () => {
   );
 });
 
-describe("omp extension resume", () => {
-  test(
-    "retains summaries, compressed sources and encrypted reasoning",
-    async () => {
-      for (const codex of [false, true]) {
-        const first = await startHarness(
-          [
-            { items: [{ type: "text", text: "reply zero" }] },
-            {
-              items: [
-                { type: "reasoning", encrypted: "enc-resume-a" },
-                {
-                  type: "toolCall",
-                  name: "compress",
-                  arguments: { source: "E0-1", summary: "resume sum" },
-                },
-              ],
-            },
-            { items: [{ type: "text", text: "compressed" }] },
-            { items: [{ type: "text", text: "reply three" }] },
-          ],
-          { codex },
-        );
-
-        await first.session.prompt("alpha");
-        await first.session.prompt("beta");
-        await first.session.prompt("gamma");
-        expect(first.server.requestCount).toBe(4);
-        const beforeResume = serializedBody(first.server, 3);
-        expect(beforeResume).toContain("[N0 | E0-1]");
-        expect(beforeResume).toContain("resume sum");
-        expect(beforeResume).toContain("enc-resume-a");
-
-        const sessionFile = first.manager.getSessionFile();
-        if (sessionFile === undefined) throw new Error("session file missing");
-        await first.dispose();
-
-        const resumed = await startHarness(
-          [
-            {
-              items: [
-                { type: "reasoning", encrypted: "enc-resume-b" },
-                {
-                  type: "toolCall",
-                  name: "compress",
-                  arguments: { source: "E2-3", summary: "resume next" },
-                },
-              ],
-            },
-            { items: [{ type: "text", text: "resumed" }] },
-            { items: [{ type: "text", text: "resumed again" }] },
-          ],
-          { codex, dir: first.dir, sessionFile },
-        );
-
-        await resumed.session.prompt("delta");
-        await resumed.session.prompt("epsilon");
-        expect(resumed.server.requestCount).toBe(3);
-
-        const afterResume = serializedBody(resumed.server, 0);
-        expect(afterResume).toContain("[N0 | E0-1]");
-        expect(afterResume).toContain("resume sum");
-        expect(afterResume).toContain("enc-resume-a");
-        expect(afterResume).not.toContain("[E0]");
-
-        const afterNext = serializedBody(resumed.server, 2);
-        expect(afterNext).toContain("[N1 | E2-3]");
-        expect(afterNext).toContain("resume next");
-
-        const results = toolResults(resumed.session).filter((result) => result.toolName === "compress");
-        const leaf = results.find((result) => details(result).node === "N1");
-        if (leaf === undefined) throw new Error("resumed compress missing");
-        expect(leaf.isError).toBe(false);
-        const call = resumed.session.messages
-          .filter((message) => message.role === "assistant")
-          .flatMap((message) => message.content)
-          .find(
-            (block) =>
-              block.type === "toolCall" &&
-              block.name === "compress" &&
-              block.arguments["source"] === "E2-3",
-          );
-        expect(call).toBeDefined();
-        await resumed.dispose();
-      }
-    },
-    60_000,
-  );
-});
-
 describe("omp extension codex transport", () => {
   test(
-    "replays encrypted Codex reasoning and registered tools",
+    "emits one marker after a parallel tool batch and replays it on resume",
     async () => {
-      const replies: ScriptedReply[] = [
-        { items: [{ type: "reasoning", encrypted: "enc-codex-a" }, { type: "text", text: "codex zero" }] },
-        { items: [{ type: "toolCall", name: "context_status", arguments: {} }] },
-        { items: [{ type: "reasoning", encrypted: "enc-codex-b" }, { type: "text", text: "codex done" }] },
-      ];
-      const { session, server } = await startHarness(replies, { codex: true });
+      const { session, server, manager, dir } = await startHarness(
+        [
+          {
+            items: [
+              { type: "reasoning", encrypted: "enc-a" },
+              { type: "toolCall", name: "ctx_status", arguments: {} },
+              { type: "toolCall", name: "ctx_search", arguments: { keyword: "alpha" } },
+            ],
+          },
+          reply("alpha done"),
+          reply("beta done"),
+        ],
+        { model: "codex" },
+      );
 
-      await session.prompt("codex alpha");
-      await session.prompt("codex beta");
+      await session.prompt("alpha");
+      await session.prompt("beta");
 
       expect(server.requestCount).toBe(3);
-      const second = serializedBody(server, 1);
-      expect(second).toContain("enc-codex-a");
-      expect(second).toContain("[E0]");
-      expect(serializedBody(server, 2)).toContain("<context-reminder>");
-      const results = toolResults(session).filter((result) => result.toolName === "context_status");
-      expect(results).toHaveLength(1);
-      expect(results[0]?.isError).not.toBe(true);
+      expect(markerIds(server, 1)).toEqual([0]);
+      expect(markerIds(server, 2)).toEqual([0, 1]);
+
+      const items = inputItems(server, 1);
+      const outputs = items
+        .map((item, position) => ({ item, position }))
+        .filter(({ item }) => item.type === "function_call_output");
+      expect(outputs).toHaveLength(2);
+      const marker = stepMarkers(server, 1)[0];
+      if (marker === undefined) throw new Error("step marker missing");
+      expect(marker.position).toBeGreaterThan(outputs[0]?.position ?? -1);
+      expect(marker.position).toBeGreaterThan(outputs[1]?.position ?? -1);
+      expect(serializedBody(server, 1)).toContain("enc-a");
+      expect(toolResults(session).filter((result) => result.isError === true)).toEqual([]);
+
+      const sessionFile = manager.getSessionFile();
+      if (sessionFile === undefined) throw new Error("session file missing");
+      await session.dispose();
+
+      const resumed = await startHarness([reply("gamma done")], {
+        model: "codex",
+        dir,
+        sessionFile,
+      });
+      await resumed.session.prompt("gamma");
+      expect(resumed.server.requestCount).toBe(1);
+      expect(markerIds(resumed.server, 0)).toEqual([0, 1, 2]);
+      const resumedBody = serializedBody(resumed.server, 0);
+      expect(resumedBody).toContain("enc-a");
+      expect(resumedBody).toContain("alpha done");
+      expect(resumedBody).toContain("beta done");
+      expect(
+        inputItems(resumed.server, 0).filter((item) => item.type === "function_call_output"),
+      ).toHaveLength(2);
+      await resumed.dispose();
     },
-    30_000,
+    60_000,
   );
 });

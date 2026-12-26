@@ -1,6 +1,7 @@
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 import { findScopedSettings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { lookup } from "@oh-my-pi/pi-coding-agent/config/registry";
+import { defaultConfig, type ViewConfig } from "../view.ts";
 
 const NATIVE_COMPACTION_SETTINGS = [
   "compaction.enabled",
@@ -47,6 +48,43 @@ export function applySessionSettings(pi: ExtensionAPI, cwd?: string): void {
   } catch (error) {
     pi.logger.error(`memory: native compaction settings not applied: ${String(error)}`);
   }
+}
+
+const INTEGER = /^\d+$/;
+const RATIO = /^(?:\d+(?:\.\d+)?|\.\d+)$/;
+
+function readInteger(value: string | undefined, fallback: number, minimum: number): number {
+  if (value === undefined || value.length === 0 || !INTEGER.test(value)) return fallback;
+  const parsed = Number(value);
+  return Number.isSafeInteger(parsed) && parsed >= minimum ? parsed : fallback;
+}
+
+function readRatio(value: string | undefined, fallback: number): number {
+  if (value === undefined || value.length === 0 || !RATIO.test(value)) return fallback;
+  const parsed = Number(value);
+  return Number.isFinite(parsed) && parsed > 0 && parsed <= 1 ? parsed : fallback;
+}
+
+/**
+ * Environment overrides for the view policy. Every field falls back on its
+ * own: a missing or malformed value never disables the other overrides.
+ */
+export function readViewConfig(env: Record<string, string | undefined> = process.env): ViewConfig {
+  return {
+    recentSteps: readInteger(env.OMP_CONTEXT_RECENT_STEPS, defaultConfig.recentSteps, 0),
+    visibleSummaries: readInteger(
+      env.OMP_CONTEXT_VISIBLE_SUMMARIES,
+      defaultConfig.visibleSummaries,
+      1,
+    ),
+    reminderSteps: readInteger(env.OMP_CONTEXT_REMINDER_STEPS, defaultConfig.reminderSteps, 1),
+    thresholdRatio: readRatio(env.OMP_CONTEXT_THRESHOLD_RATIO, defaultConfig.thresholdRatio),
+    thresholdTokens: readInteger(
+      env.OMP_CONTEXT_THRESHOLD_TOKENS,
+      defaultConfig.thresholdTokens,
+      1,
+    ),
+  };
 }
 
 const COMMAND = /^\/([A-Za-z][\w-]*)(?=$|[\s:])(.*)$/s;

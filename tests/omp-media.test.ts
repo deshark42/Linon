@@ -9,6 +9,8 @@ import { registerTools, type QuerySnapshot, type ToolHost } from "../src/omp/too
 import {
   assistantEntry,
   chain,
+  customEntry as journalEntry,
+  hookEntry,
   messageEntry,
   textBlock,
   toolCall,
@@ -96,7 +98,7 @@ function tool(snapshot: QuerySnapshot): DecompressDefinition {
     },
   } as unknown as ExtensionAPI;
   registerTools(pi, host);
-  return tools.get("decompress") as DecompressDefinition;
+  return tools.get("ctx_zoom") as DecompressDefinition;
 }
 
 function images(result: AgentToolResult<unknown>): ImageContent[] {
@@ -107,50 +109,116 @@ function text(result: AgentToolResult<unknown>): string {
   return result.content.map((block) => (block.type === "text" ? block.text : "")).join("");
 }
 
-async function decompress(target: string, snapshot: QuerySnapshot): Promise<AgentToolResult<unknown>> {
+function decompress(target: string, snapshot: QuerySnapshot): Promise<AgentToolResult<unknown>> {
   return tool(snapshot).execute("call", { target }, undefined, undefined, {} as ExtensionContext);
 }
 
 function snapshotOf(entries: SessionEntry[]): QuerySnapshot {
   const events = history(entries);
-  return { entries, events, ops: [], state: restore(events, []) };
+  return { entries, events, ops: [], state: restore(events, []), pressure: false };
 }
 
-describe("decompress media", () => {
-  test("returns persisted images beside unchanged event text", async () => {
+describe("ctx_zoom media", () => {
+  test("returns persisted images beside unchanged step text", async () => {
     const entries = fixtureEntries();
-    const result = await decompress("E0-4", snapshotOf(entries));
+    const events = history(entries);
+    expect(events.map((event) => event.kind)).toEqual(["user", "step", "user", "other", "other"]);
+
+    const result = await decompress("s0-0", snapshotOf(entries));
 
     expect(result.content[0]?.type).toBe("text");
     const body = text(result);
-    expect(body).toContain("look at this");
+    expect(body).toContain("calling");
     expect(body).toContain("file body");
-    expect(body).toContain("custom note");
-    expect(body).toContain('<file path="pic.png">');
-    expect(body).not.toContain("USER_IMAGE");
+    expect(body).not.toContain("look at this");
+    expect(body).not.toContain("ASSISTANT_IMAGE");
     expect(body).not.toContain("TOOL_IMAGE");
-    expect(body).not.toContain("CUSTOM_IMAGE");
-    expect(body).not.toContain("MENTION_IMAGE");
 
-    expect(images(result).map((image) => image.data)).toEqual([
-      "USER_IMAGE",
-      "ASSISTANT_IMAGE",
-      "TOOL_IMAGE",
-      "CUSTOM_IMAGE",
-      "MENTION_IMAGE",
-    ]);
+    expect(images(result).map((image) => image.data)).toEqual(["ASSISTANT_IMAGE", "TOOL_IMAGE"]);
     expect(images(result).every((image) => image.mimeType === "image/png")).toBe(true);
   });
 
-  test("keeps text-only decompression a single text block", async () => {
-    const result = await decompress("E2", snapshotOf(fixtureEntries()));
+  test("a step range includes a user message between its steps", async () => {
+    const first = assistantEntry([textBlock("first"), imageBlock("FIRST_IMAGE")]);
+    const between = userEntry("user between");
+    const second = assistantEntry([textBlock("second"), imageBlock("SECOND_IMAGE")]);
+    const entries = chain([first, between, second]);
+    const events = history(entries);
+    expect(events.map((event) => [event.kind, event.step])).toEqual([
+      ["step", 0],
+      ["user", 1],
+      ["step", 1],
+    ]);
 
-    expect(result.content).toHaveLength(1);
-    expect(result.content[0]).toEqual({ type: "text", text: "second text only" });
+    const result = await decompress("s0-1", snapshotOf(entries));
+
+    expect(text(result)).toContain("first");
+    expect(text(result)).toContain("[user]\nuser between");
+    expect(text(result)).toContain("second");
+    expect(images(result).map((image) => image.data)).toEqual(["FIRST_IMAGE", "SECOND_IMAGE"]);
   });
 
-  test("returns only the selected event's image", async () => {
-    const result = await decompress("E1", snapshotOf(fixtureEntries()));
+  test("a multi-step range includes messages between the steps", async () => {
+    const first = assistantEntry([textBlock("first"), toolCall("call_a", "read", {})]);
+    const result = messageEntry({
+      role: "toolResult",
+      toolCallId: "call_a",
+      toolName: "read",
+      content: [textBlock("a body"), imageBlock("A_IMAGE")],
+      isError: false,
+      timestamp: 1,
+    });
+    const between = hookEntry("background-task", "background done");
+    const second = assistantEntry([textBlock("second"), toolCall("call_b", "read", {})]);
+    const last = messageEntry({
+      role: "toolResult",
+      toolCallId: "call_b",
+      toolName: "read",
+      content: [textBlock("b body"), imageBlock("B_IMAGE")],
+      isError: false,
+      timestamp: 1,
+    });
+    const entries = chain([first, result, between, second, last]);
+    const snapshot = snapshotOf(entries);
+
+    const decompressed = await decompress("s0-1", snapshot);
+    expect(text(decompressed)).toContain("first");
+    expect(text(decompressed)).toContain("background done");
+    expect(text(decompressed)).toContain("second");
+    expect(images(decompressed).map((image) => image.data)).toEqual(["A_IMAGE", "B_IMAGE"]);
+  });
+
+  test("keeps text-only decompression a single text block", async () => {
+    const entries = chain([userEntry("second text only")]);
+    const result = await decompress("g0", snapshotOf(entries));
+
+    expect(result.content).toHaveLength(1);
+    expect(result.content[0]).toEqual({ type: "text", text: "[user]\nsecond text only" });
+  });
+
+  test("a gap returns every message in it in order without steps", async () => {
+    const entries = fixtureEntries();
+    const result = await decompress("g1", snapshotOf(entries));
+
+    expect(text(result)).toContain("[user]\nsecond text only");
+    expect(text(result)).toContain("[custom]\ncustom note");
+    expect(text(result)).toContain('[fileMention]\n<file path="pic.png">');
+    expect(text(result)).not.toContain("file body");
+    expect(images(result).map((image) => image.data)).toEqual(["CUSTOM_IMAGE", "MENTION_IMAGE"]);
+  });
+
+  test("returns only the selected step's image", async () => {
+    const entries = fixtureEntries();
+    const events = history(entries);
+    expect(events.map((event) => [event.kind, event.step])).toEqual([
+      ["user", 0],
+      ["step", 0],
+      ["user", 1],
+      ["other", 1],
+      ["other", 1],
+    ]);
+
+    const result = await decompress("s0", snapshotOf(entries));
 
     expect(text(result)).toContain("file body");
     expect(images(result).map((image) => image.data)).toEqual(["ASSISTANT_IMAGE", "TOOL_IMAGE"]);
@@ -158,56 +226,93 @@ describe("decompress media", () => {
 
   test("returns a bash execution's captured images", async () => {
     const entries = chain([bashEntry([imageBlock("BASH_IMAGE")])]);
-    const result = await decompress("E0", snapshotOf(entries));
+    const result = await decompress("g0", snapshotOf(entries));
 
-    expect(text(result)).toContain("$ capture");
+    expect(text(result)).toContain("[bashExecution]\n$ capture");
     expect(images(result).map((image) => image.data)).toEqual(["BASH_IMAGE"]);
   });
 
   test("returns file mention text and image together", async () => {
-    const result = await decompress("E4", snapshotOf(fixtureEntries()));
+    const mention = messageEntry({
+      role: "fileMention",
+      files: [{ path: "pic.png", content: "<binary data>", image: imageBlock("MENTION_IMAGE") }],
+      timestamp: 1,
+    });
+    const entries = chain([userEntry("go"), assistantEntry([textBlock("done")]), mention]);
 
-    expect(text(result)).toContain('<file path="pic.png">');
+    const result = await decompress("g1", snapshotOf(entries));
+
+    expect(text(result)).toContain('[fileMention]\n<file path="pic.png">');
     expect(text(result)).toContain("<binary data>");
     expect(images(result).map((image) => image.data)).toEqual(["MENTION_IMAGE"]);
   });
 
-  test("returns no images for child summaries of a merged node", async () => {
-    const entries = fixtureEntries();
+  test("includes a gap user's image but not child step images in a merged node", async () => {
+    const first = assistantEntry([textBlock("left raw"), imageBlock("CHILD_LEFT")]);
+    const between = messageEntry({
+      role: "user",
+      content: [textBlock("gap words"), imageBlock("GAP_IMAGE")],
+      timestamp: 1,
+    });
+    const second = assistantEntry([textBlock("right raw"), imageBlock("CHILD_RIGHT")]);
+    const entries = chain([first, between, second]);
     const snapshot = snapshotOf(entries);
-    const left: SummaryNode = { id: "N0", start: 0, end: 1, level: 1, summary: "left summary" };
-    const right: SummaryNode = { id: "N1", start: 2, end: 3, level: 1, summary: "right summary" };
+    const left: SummaryNode = { id: "n0", start: 0, end: 0, level: 1, summary: "left summary" };
+    const right: SummaryNode = { id: "n1", start: 1, end: 1, level: 1, summary: "right summary" };
     const merged: SummaryNode = {
-      id: "N0-1",
+      id: "n0-1",
       start: 0,
-      end: 3,
+      end: 1,
       level: 2,
       summary: "merged",
-      children: ["N0", "N1"],
+      children: ["n0", "n1"],
     };
-    snapshot.state.nodes.set("N0", left);
-    snapshot.state.nodes.set("N1", right);
-    snapshot.state.nodes.set("N0-1", merged);
+    snapshot.state.nodes.set("n0", left);
+    snapshot.state.nodes.set("n1", right);
+    snapshot.state.nodes.set("n0-1", merged);
     snapshot.state.visible = [merged];
 
-    const result = await decompress("N0-1", snapshot);
-    expect(result.content).toHaveLength(1);
+    const result = await decompress("n0-1", snapshot);
+    expect(result.content).toHaveLength(2);
+    expect(result.content.filter((block) => block.type === "text")).toHaveLength(1);
     expect(text(result)).toContain("left summary");
+    expect(text(result)).toContain("[user]\ngap words");
     expect(text(result)).toContain("right summary");
-    expect(images(result)).toEqual([]);
+    expect(images(result).map((image) => image.data)).toEqual(["GAP_IMAGE"]);
   });
 
-  test("returns a leaf's images by its event range only", async () => {
+  test("keeps each original role in a mixed user and Harness gap", async () => {
+    const user = userEntry("real words");
+    const stamp = (user as { message: { timestamp: number } }).message.timestamp;
+    const harness = messageEntry({ role: "developer", content: "harness words", timestamp: 2 });
+    const control = journalEntry("date-cwd-reminder", {
+      conversation: `user:${stamp}:`,
+      turn: `user:${stamp}:`,
+      reminder: "date reminder",
+      placement: "control",
+    });
+    const entries = chain([user, harness, control]);
+
+    const result = await decompress("g0", snapshotOf(entries));
+    const body = text(result);
+
+    expect(body.startsWith("[user]\nreal words")).toBe(true);
+    expect(body).toContain("[developer]\ndate reminder");
+    expect(body).toContain("[developer]\nharness words");
+    expect(body.indexOf("date reminder")).toBeLessThan(body.indexOf("harness words"));
+  });
+
+  test("returns a leaf's images by its step range only", async () => {
     const entries = fixtureEntries();
     const snapshot = snapshotOf(entries);
-    const leaf: SummaryNode = { id: "N0", start: 0, end: 1, level: 1, summary: "leaf" };
-    snapshot.state.nodes.set("N0", leaf);
+    const leaf: SummaryNode = { id: "n0", start: 0, end: 0, level: 1, summary: "leaf" };
+    snapshot.state.nodes.set("n0", leaf);
     snapshot.state.visible = [leaf];
 
-    const result = await decompress("N0", snapshot);
-    expect(text(result)).toContain("look at this");
+    const result = await decompress("n0", snapshot);
+    expect(text(result)).toContain("calling");
     expect(text(result)).not.toContain("second text only");
-    expect(images(result).map((image) => image.data)).toEqual(["USER_IMAGE", "ASSISTANT_IMAGE", "TOOL_IMAGE"]);
+    expect(images(result).map((image) => image.data)).toEqual(["ASSISTANT_IMAGE", "TOOL_IMAGE"]);
   });
 
   test("ignores branch entries no decompressed event references", async () => {
@@ -222,10 +327,11 @@ describe("decompress media", () => {
       events: history(entries),
       ops: [],
       state: restore(history(entries), []),
+      pressure: false,
     };
 
-    const result = await decompress("E0-1", snapshot);
+    const result = await decompress("s0", snapshot);
     expect(text(result)).not.toContain("elsewhere");
-    expect(images(result).map((image) => image.data)).toEqual(["USER_IMAGE", "ASSISTANT_IMAGE", "TOOL_IMAGE"]);
+    expect(images(result).map((image) => image.data)).toEqual(["ASSISTANT_IMAGE", "TOOL_IMAGE"]);
   });
 });
