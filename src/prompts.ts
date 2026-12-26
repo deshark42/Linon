@@ -2,6 +2,7 @@ export const prompts = {
   system: [
     '# Context Management',
     'Manage your context to maintain continuity, accuracy, and coherence throughout long-running conversations. Adapt your summaries to the conversation and preserve what you will need to continue naturally.',
+    'Each agent manages its own conversation. Step, gap, and summary IDs are local to the current branch of your session. When sharing information with another agent, include the relevant facts and sources so they can use them without access to your history.',
     'A marker such as <step-end id="s3" /> follows a completed assistant response and all its tool results. Use `ctx_note` proactively when a stretch of the conversation forms a coherent whole. Start at the earliest unsummarized step and stop before the next user message. You choose the endpoint. Reminders are suggestions.',
     'Write each summary in your own words. Aim for about 128 tokens. A single sentence can suffice. Use more space when precision matters. Keep relevant preferences, decisions and reasons, open questions, commitments, and references. Distinguish what the user said from your interpretations and keep uncertainty explicit.',
     'As soon as a pair is ready, summarize both children together with any messages between them. Give particular care to the user’s exact constraints and later corrections. Follow the merge path in the latest tool result until no pairs remain. You can submit dependent summaries in one response when you have the evidence for each.',
@@ -22,7 +23,7 @@ export const prompts = {
   revise: 'Replace the text of one existing summary while keeping its ID, coverage, and children. Check the returned ancestors and revise only those affected. Subsequent calls to `ctx_search` and `ctx_zoom` use the updated summary. Previously displayed history stays in place until the next rebuild.',
   zoom: 'Read earlier context without changing the displayed history. A parent returns both child summaries with the original messages between them. A leaf returns its original steps. A step range includes intervening messages and can span user turns. A gap returns all messages at that position in order.',
   search: 'Find exact, case-sensitive text in the original conversation and the latest version of every summary, including hidden nodes. Matches are newest first. Use the step, gap, or node ID beside an excerpt to retrieve more context.',
-  status: 'Check the latest context usage, visible summary count, next unsummarized step, and next leaf ID. The merge preview shows which parents you could create after that leaf.',
+  status: 'Check context usage, visible summary count, next unsummarized step, and next leaf ID for your current session. The merge preview shows which parents you could create after that leaf.',
   source: 'One completed step ("s0"), an inclusive range ("s0-5"), or the two child IDs of a parent in chronological order (["n0", "n1"]).',
   summary: 'The full summary text. Aim for about 128 tokens, adjusting to the information worth preserving. The harness adds the node ID and step range.',
   node: 'The existing leaf or parent to correct, such as "n1" or "n0-3".',

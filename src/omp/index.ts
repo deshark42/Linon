@@ -20,7 +20,7 @@ import { estimateContext } from "./estimate.ts";
 import { collectHistory, history, project, type HistorySnapshot } from "./history.ts";
 import { ManualMeter } from "./meter.ts";
 import { createRetentionMeter } from "./retention.ts";
-import { applySessionSettings, nativeCompactionCommand, readViewConfig } from "./settings.ts";
+import { NativeCompactionPolicy, nativeCompactionCommand, readViewConfig } from "./settings.ts";
 import { registerTools, type QuerySnapshot, type ToolHost } from "./tools.ts";
 
 const CONTEXT_TOOLS: Record<string, true> = {
@@ -30,6 +30,24 @@ const CONTEXT_TOOLS: Record<string, true> = {
   ctx_search: true,
   ctx_status: true,
 };
+
+/**
+ * A host can bind these hooks without admitting any extension-contributed
+ * tool. `ctx_note` is the base capability: without it this extension cannot
+ * write a summary or repair one, so it must leave the host's compaction path
+ * alone rather than advertise commands it cannot serve.
+ */
+function contextToolsAvailable(pi: ExtensionAPI): boolean {
+  try {
+    return pi.getActiveTools().includes("ctx_note");
+  } catch {
+    return false;
+  }
+}
+
+function hasSystemGuidance(parts: readonly string[]): boolean {
+  return parts.some((part) => part.includes(prompts.system));
+}
 
 interface CompressArguments {
   source: unknown;
@@ -226,6 +244,7 @@ function inputBudget(ctx: ExtensionContext, config: ViewConfig, window = modelWi
 
 class ContextRuntime implements ToolHost {
   readonly #pi: ExtensionAPI;
+  readonly #native: NativeCompactionPolicy;
   readonly #meter = new ManualMeter();
   /**
    * Retention costs use one SDK tokenizer per model, built with the tokenizer's
@@ -251,11 +270,16 @@ class ContextRuntime implements ToolHost {
    * until the first completed response attaches it to a real branch prefix.
    */
   #pendingView: ViewCheckpoint | undefined;
-  /** Set between agent_start and agent_end for the main agent only. */
+  /** Set between agent_start and agent_end for the main interactive agent. */
   #mainRun = false;
+  /** Set between agent_start and agent_end for this session's own agent. */
+  #activeRun = false;
+  /** Whether this session's host admitted `ctx_note`; checked per session. */
+  #managed = false;
 
   constructor(pi: ExtensionAPI) {
     this.#pi = pi;
+    this.#native = new NativeCompactionPolicy(pi);
   }
 
   async snapshot(callId: string, ctx: ExtensionContext): Promise<QuerySnapshot> {
@@ -339,6 +363,7 @@ class ContextRuntime implements ToolHost {
   }
 
   onAgentStart(ctx: ExtensionContext): void {
+    this.#activeRun = true;
     this.#mainRun = ctx.agent.kind === "main";
   }
 
@@ -355,11 +380,15 @@ class ContextRuntime implements ToolHost {
     this.#meter.clear();
   }
 
-  onAgentEnd(): void {
+  onAgentEnd(willContinue: boolean): void {
+    // A paused loop is not a run end: automatic continuation and background
+    // work resume under the same agent_start.
+    if (willContinue) return;
     // Also covers a main run that ended without any assistant message (an
     // abort or a failure before the response started); clear() is idempotent.
     if (this.#mainRun) this.#meter.clear();
     this.#mainRun = false;
+    this.#activeRun = false;
   }
 
   onTurnEnd(ctx: ExtensionContext): void {
@@ -368,10 +397,11 @@ class ContextRuntime implements ToolHost {
 
   activate(ctx: ExtensionContext, previousSessionFile: string | undefined): void {
     this.#mainRun = false;
+    this.#activeRun = false;
+    this.#refreshNative(ctx);
     this.#meter.clear();
     const file = ctx.sessionManager.getSessionFile();
     if (previousSessionFile === undefined && this.#hasStore && file === this.#storeFile) {
-      applySessionSettings(this.#pi, ctx.cwd);
       return;
     }
     this.#pendingView = undefined;
@@ -394,7 +424,6 @@ class ContextRuntime implements ToolHost {
     } catch (error) {
       this.#store = undefined;
       this.#pi.logger.error(`memory: session database unavailable: ${String(error)}`);
-      applySessionSettings(this.#pi, ctx.cwd);
       return;
     }
     if (previousSessionFile !== undefined) {
@@ -410,7 +439,28 @@ class ContextRuntime implements ToolHost {
         this.#pi.logger.error(`memory: branch database inheritance failed: ${String(error)}`);
       }
     }
-    applySessionSettings(this.#pi, ctx.cwd);
+  }
+
+  #refreshNative(ctx: ExtensionContext): boolean {
+    this.#managed = contextToolsAvailable(this.#pi);
+    if (this.#managed) this.#native.apply(ctx.cwd);
+    else this.#native.release();
+    return this.#managed;
+  }
+
+  /** Recheck the host's tool admission once per run and refresh native policy. */
+  prepare(ctx: ExtensionContext): boolean {
+    return this.#refreshNative(ctx);
+  }
+
+  needsProjectedGuidance(ctx: ExtensionContext, sideRequest: boolean): boolean {
+    return (
+      !sideRequest &&
+      this.#managed &&
+      this.#activeRun &&
+      ctx.agent.kind === "sub" &&
+      !hasSystemGuidance(ctx.getSystemPrompt())
+    );
   }
 
   cleanup(ctx: ExtensionContext): void {
@@ -428,6 +478,7 @@ class ContextRuntime implements ToolHost {
     this.#settlePendingBatches();
     this.#generation += 1;
     this.#mainRun = false;
+    this.#activeRun = false;
     this.#pendingView = undefined;
     this.#current = undefined;
     this.#byCall.clear();
@@ -440,11 +491,13 @@ class ContextRuntime implements ToolHost {
     this.#settlePendingBatches();
     this.#generation += 1;
     this.#mainRun = false;
+    this.#activeRun = false;
     this.#pendingView = undefined;
     this.#current = undefined;
     this.#byCall.clear();
     this.#byParent.clear();
     this.#batchChain = Promise.resolve();
+    this.#native.release();
     this.#closeStore();
   }
 
@@ -508,9 +561,9 @@ class ContextRuntime implements ToolHost {
     const state = restore(events, ops);
     let view = this.#viewFor();
     const sideRequest = messages?.some((message) => isSideRequestStart(message)) === true;
-    // `context` runs before the turn_start hook for its request; gate on the
-    // main agent run instead, and exclude marked side requests.
-    if (this.#mainRun && ctx.agent.kind === "main" && !sideRequest) {
+    // `context` runs before the turn_start hook for its request; gate on this
+    // session's own active run and exclude marked side requests.
+    if (this.#activeRun && !sideRequest) {
       try {
         const config = readViewConfig();
         const meter = this.#retentionMeter(ctx, snapshot);
@@ -839,16 +892,18 @@ export default function memoryContextExtension(pi: ExtensionAPI): void {
     runtime.shutdown();
   });
 
-  pi.on("session_before_compact", () => ({ cancel: true }));
+  pi.on("session_before_compact", (_event, ctx) =>
+    runtime.prepare(ctx) ? { cancel: true } : undefined,
+  );
 
   pi.on("input", (event, ctx) => {
     // `interactive` is only emitted by the TUI input controller; subagent and
-    // headless runs keep the host path (native compaction stays cancelled).
+    // headless runs keep the host path.
     if (event.source !== "interactive" || !ctx.hasUI || ctx.agent.kind !== "main") {
       return undefined;
     }
     const command = nativeCompactionCommand(event.text);
-    if (command === undefined) return undefined;
+    if (command === undefined || !runtime.prepare(ctx)) return undefined;
     if (command === "compact" && event.text.trim() === "/compact") {
       runtime.rebuild(ctx);
     } else {
@@ -861,8 +916,8 @@ export default function memoryContextExtension(pi: ExtensionAPI): void {
     runtime.onAgentStart(ctx);
   });
 
-  pi.on("agent_end", () => {
-    runtime.onAgentEnd();
+  pi.on("agent_end", (event) => {
+    runtime.onAgentEnd(event.willContinue === true);
   });
 
   pi.on("message_end", (event) => {
@@ -886,16 +941,26 @@ export default function memoryContextExtension(pi: ExtensionAPI): void {
   });
 
   pi.on("before_agent_start", (event, ctx) => {
-    if (event.reason !== "prompt") return undefined;
-    applySessionSettings(pi, ctx.cwd);
-    if (event.systemPrompt.includes(prompts.system)) return undefined;
+    if (!runtime.prepare(ctx) || event.reason !== "prompt") return undefined;
+    if (hasSystemGuidance(event.systemPrompt)) return undefined;
     return { systemPrompt: [...event.systemPrompt, prompts.system] };
   });
 
   pi.on("context", (event, ctx) => {
+    const sideRequest = event.messages.some((message) => isSideRequestStart(message));
+    if (sideRequest || !runtime.prepare(ctx)) return undefined;
     try {
       const { entries, events, state, snapshot } = runtime.projection(ctx, event.messages);
-      return { messages: project(event.messages, events, state, entries, snapshot) };
+      const messages = project(event.messages, events, state, entries, snapshot);
+      if (runtime.needsProjectedGuidance(ctx, false)) {
+        messages.unshift({
+          role: "developer",
+          content: prompts.system,
+          attribution: "agent",
+          timestamp: 0,
+        });
+      }
+      return { messages };
     } catch (error) {
       pi.logger.error(`memory: context projection failed: ${String(error)}`);
       return undefined;

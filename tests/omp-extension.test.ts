@@ -10,6 +10,8 @@ import {
   type AuthStorage,
   type ExtensionMode,
   type ExtensionUIContext,
+  type PreparedExtension,
+  type SessionBeforeCompactEvent,
 } from "@oh-my-pi/pi-coding-agent";
 import type { ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { lookup as lookupSetting } from "@oh-my-pi/pi-coding-agent/config/registry";
@@ -40,6 +42,12 @@ type HarnessOptions = {
   sessionFile?: string;
   mode?: ExtensionMode;
   ui?: ExtensionUIContext;
+  preparedExtensions?: readonly PreparedExtension[];
+  taskDepth?: number;
+  parentTaskPrefix?: string;
+  agentId?: string;
+  parentAgentId?: string;
+  agentName?: string;
 };
 type Harness = {
   session: HarnessSession;
@@ -91,7 +99,9 @@ async function startHarness(
     const manager =
       options.sessionFile === undefined
         ? SessionManager.create(dir, join(dir, "sessions"))
-        : await SessionManager.open(options.sessionFile);
+        : await SessionManager.open(options.sessionFile, undefined, undefined, {
+            initialCwd: dir,
+          });
     const created = await createAgentSession({
       cwd: dir,
       agentDir: join(dir, "agent"),
@@ -108,7 +118,18 @@ async function startHarness(
       enableMCP: false,
       enableLsp: false,
       disableExtensionDiscovery: true,
-      additionalExtensionPaths: [join(REPO, "src/omp/index.ts")],
+      ...(options.preparedExtensions === undefined
+        ? { additionalExtensionPaths: [join(REPO, "src/omp/index.ts")] }
+        : { preloadedPreparedExtensions: options.preparedExtensions }),
+      ...(options.taskDepth === undefined ? {} : { taskDepth: options.taskDepth }),
+      ...(options.parentTaskPrefix === undefined
+        ? {}
+        : { parentTaskPrefix: options.parentTaskPrefix }),
+      ...(options.agentId === undefined ? {} : { agentId: options.agentId }),
+      ...(options.parentAgentId === undefined
+        ? {}
+        : { parentAgentId: options.parentAgentId }),
+      ...(options.agentName === undefined ? {} : { agentName: options.agentName }),
     });
     await initializeExtensions(created.session, {
       mode: options.mode ?? "print",
@@ -280,6 +301,50 @@ const calls = (
     arguments: invocation.arguments ?? {},
   })),
 });
+
+function systemPayload(server: ScriptedResponsesServer, index: number): string {
+  const instructions = server.bodies()[index]?.instructions;
+  const input = inputItems(server, index)
+    .filter((item) => item.role === "developer" || item.role === "system")
+    .flatMap(itemTexts);
+  return [typeof instructions === "string" ? instructions : "", ...input].join("\n\n");
+}
+
+function reminderTexts(server: ScriptedResponsesServer, index: number): string[] {
+  return inputItems(server, index)
+    .filter((item) => item.role !== "developer" && item.role !== "system")
+    .flatMap(itemTexts)
+    .filter((text) => text.includes("<context-reminder>"));
+}
+
+function childFile(parent: Harness, name: string): string {
+  const file = parent.manager.getSessionFile();
+  if (file === undefined) throw new Error("parent session file missing");
+  if (!file.endsWith(".jsonl")) throw new Error(`unexpected session file: ${file}`);
+  const artifacts = file.slice(0, -".jsonl".length);
+  mkdirSync(artifacts, { recursive: true });
+  return join(artifacts, `${name}.jsonl`);
+}
+
+function childOptions(
+  parent: Harness,
+  name: string,
+  overrides: Partial<HarnessOptions> = {},
+): HarnessOptions {
+  const prepared = parent.session.preparedExtensions;
+  if (prepared === undefined) throw new Error("prepared extensions missing");
+  return {
+    dir: join(parent.dir, `child-${name}`),
+    sessionFile: childFile(parent, name),
+    preparedExtensions: prepared,
+    taskDepth: 1,
+    parentTaskPrefix: name,
+    agentId: name,
+    parentAgentId: "main",
+    agentName: name,
+    ...overrides,
+  };
+}
 
 const withEnv = async <T>(
   values: Record<string, string | undefined>,
@@ -1038,6 +1103,332 @@ describe("omp extension manual compaction", () => {
   );
 });
 
+describe("omp extension subagents", () => {
+  test(
+    "shares the parent extension with a subagent and includes the context prompt once",
+    async () => {
+      const parent = await startHarness([reply("PARENT_REPLY"), reply("PARENT_LATER")]);
+      await parent.session.prompt("parent alpha");
+      const child = await startHarness(
+        [reply("CHILD_REPLY"), reply("CHILD_LATER")],
+        childOptions(parent, "Scout"),
+      );
+      await child.session.prompt("child alpha");
+      await child.session.prompt("child bravo");
+
+      expect(parent.server.requestCount).toBe(1);
+      expect(child.server.requestCount).toBe(2);
+      expect(count(systemPayload(parent.server, 0), prompts.system)).toBe(1);
+      expect(count(systemPayload(child.server, 0), prompts.system)).toBe(1);
+      expect(count(systemPayload(child.server, 1), prompts.system)).toBe(1);
+      expect(serializedBody(child.server, 0)).not.toContain("parent alpha");
+      expect(serializedBody(child.server, 1)).not.toContain("PARENT_REPLY");
+      expect(serializedBody(parent.server, 0)).not.toContain("child alpha");
+      expect(serializedBody(parent.server, 0)).not.toContain("CHILD_REPLY");
+    },
+    30_000,
+  );
+
+  test(
+    "keeps periodic reminders and step markers scoped to each subagent",
+    async () => {
+      await withEnv({ OMP_CONTEXT_REMINDER_STEPS: "2" }, async () => {
+        const parent = await startHarness([reply("PARENT_ZERO"), reply("PARENT_ONE")]);
+        await parent.session.prompt("parent alpha");
+        const child = await startHarness(
+          [reply("CHILD_ZERO"), reply("CHILD_ONE"), reply("CHILD_TWO")],
+          childOptions(parent, "Scout"),
+        );
+        await child.session.prompt("child alpha");
+        await child.session.prompt("child bravo");
+        await child.session.prompt("child charlie");
+        await parent.session.prompt("parent bravo");
+
+        expect(child.server.requestCount).toBe(3);
+        expect(markerIds(child.server, 1)).toEqual([0]);
+        expect(reminderTexts(child.server, 1)).toEqual([]);
+        expect(markerIds(child.server, 2)).toEqual([0, 1]);
+        const reminders = reminderTexts(child.server, 2);
+        expect(reminders).toHaveLength(1);
+        expect(reminders[0]).toContain("s0");
+
+        expect(parent.server.requestCount).toBe(2);
+        expect(markerIds(parent.server, 1)).toEqual([0]);
+        expect(reminderTexts(parent.server, 1)).toEqual([]);
+      });
+    },
+    30_000,
+  );
+
+  test(
+    "automatically rebuilds a pressured subagent and restores an original with ctx_zoom",
+    async () => {
+      await withEnv(
+        {
+          OMP_CONTEXT_EXTRA_ORIGINAL_TOKENS: "0",
+          OMP_CONTEXT_THRESHOLD_TOKENS: "1",
+        },
+        async () => {
+          const parent = await startHarness([reply("PARENT_BASELINE")]);
+          await parent.session.prompt("parent baseline");
+          const child = await startHarness(
+            [
+              {
+                items: [
+                  { type: "text", text: "CHILD_ORIGINAL_MARK" },
+                  { type: "toolCall", name: "ctx_search", arguments: { keyword: "original" } },
+                ],
+                usage: { input: 200_000, output: 1 },
+              },
+              {
+                items: [
+                  { type: "text", text: "CHILD_SECOND_MARK" },
+                  { type: "toolCall", name: "ctx_search", arguments: { keyword: "second" } },
+                ],
+                usage: { input: 100, output: 1 },
+              },
+              calls({ name: "ctx_note", arguments: { source: "s0-1", summary: "child steps summary" } }),
+              reply("CHILD_COMPRESSED", { input: 100, output: 1 }),
+              calls({ name: "ctx_zoom", arguments: { target: "s0" } }),
+              reply("CHILD_RECOVERED", { input: 100, output: 1 }),
+            ],
+            childOptions(parent, "Scout"),
+          );
+
+          await child.session.prompt("child alpha");
+          await child.session.prompt("child beta");
+
+          expect(child.server.requestCount).toBe(6);
+          expect(serializedBody(child.server, 2)).toContain(prompts.pressureHint);
+
+          const compressed = serializedBody(child.server, 3);
+          expect(compressed).not.toContain("CHILD_ORIGINAL_MARK");
+          expect(compressed).not.toContain("CHILD_SECOND_MARK");
+          expect(compressed).toContain("child steps summary");
+          expect(markerIds(child.server, 3)).not.toContain(0);
+          expect(markerIds(child.server, 3)).not.toContain(1);
+          expect(serializedBody(parent.server, 0)).not.toContain("child steps summary");
+
+          const notes = toolResults(child.session).filter((result) => result.toolName === "ctx_note");
+          expect(notes.map((result) => details(result).node)).toEqual(["n0"]);
+          expect(serializedBody(child.server, 4)).not.toContain("CHILD_ORIGINAL_MARK");
+
+          const zoom = findResult(child.session, "ctx_zoom");
+          expect(zoom.isError).not.toBe(true);
+          expect(messageText(zoom)).toContain("CHILD_ORIGINAL_MARK");
+          expect(serializedBody(child.server, 5)).toContain("CHILD_ORIGINAL_MARK");
+        },
+      );
+    },
+    30_000,
+  );
+
+  test(
+    "interleaves parent, sibling and nested children with independent state",
+    async () => {
+      await withEnv({ OMP_CONTEXT_EXTRA_ORIGINAL_TOKENS: "0", OMP_CONTEXT_THRESHOLD_TOKENS: "1" }, async () => {
+        const replies = (
+          original: string,
+          summary: string,
+          noted: string,
+          switched: string,
+          usage: number,
+        ): ScriptedReply[] => [
+          reply(original),
+          calls({ name: "ctx_note", arguments: { source: "s0", summary } }),
+          reply(noted),
+          reply(switched, { input: usage, output: 1 }),
+        ];
+        const tokens = (harness: Harness): number => {
+          const usage = harness.session.getContextUsage();
+          if (usage === undefined) throw new Error("usage missing");
+          return usage.tokens;
+        };
+        const flow = async (
+          harness: Harness,
+          original: string,
+          summary: string,
+          noted: string,
+          usage: number,
+        ): Promise<string> => {
+          await harness.session.prompt(`${summary} alpha`);
+          await harness.session.prompt(`${summary} note`);
+          await harness.session.setModel(scriptedVariantModel(harness.server.url));
+          await harness.session.prompt(`${summary} switch`);
+          expect(harness.server.requestCount).toBe(4);
+          expect(details(findResult(harness.session, "ctx_note")).node).toBe("n0");
+          expect(tokens(harness)).toBe(usage);
+          const body = serializedBody(harness.server, 3);
+          expect(body).toContain(`[n0 | s0]\\n\\n${summary}`);
+          expect(count(body, "[n0 | s0]")).toBe(1);
+          expect(body).not.toContain(original);
+          expect(body).toContain(noted);
+          expect(count(systemPayload(harness.server, 3), prompts.system)).toBe(1);
+          return body;
+        };
+
+        const parent = await startHarness([
+          ...replies(
+            "PARENT_ORIGINAL",
+            "parent leaf",
+            "PARENT_NOTED",
+            "PARENT_SWITCH",
+            120_000,
+          ),
+          reply("PARENT_LATER", { input: 125_000, output: 1 }),
+        ]);
+        const scout = await startHarness(
+          replies("SCOUT_ORIGINAL", "scout leaf", "SCOUT_NOTED", "SCOUT_SWITCH", 130_000),
+          childOptions(parent, "Scout"),
+        );
+        const explore = await startHarness(
+          replies("EXPLORE_ORIGINAL", "explore leaf", "EXPLORE_NOTED", "EXPLORE_SWITCH", 140_000),
+          childOptions(parent, "Explore"),
+        );
+        const detail = await startHarness(
+          replies("DETAIL_ORIGINAL", "detail leaf", "DETAIL_NOTED", "DETAIL_SWITCH", 150_000),
+          childOptions(scout, "Detail", {
+            taskDepth: 2,
+            parentAgentId: "Scout",
+            agentName: "Detail",
+          }),
+        );
+
+        // All four sessions rebuild under pressure at the same time; each must
+        // select and persist only its own tree.
+        const [parentBody, scoutBody, exploreBody, detailBody] = await Promise.all([
+          flow(parent, "PARENT_ORIGINAL", "parent leaf", "PARENT_NOTED", 120_000),
+          flow(scout, "SCOUT_ORIGINAL", "scout leaf", "SCOUT_NOTED", 130_000),
+          flow(explore, "EXPLORE_ORIGINAL", "explore leaf", "EXPLORE_NOTED", 140_000),
+          flow(detail, "DETAIL_ORIGINAL", "detail leaf", "DETAIL_NOTED", 150_000),
+        ]);
+
+        for (const [body, own, others] of [
+          [parentBody, "parent leaf", ["scout leaf", "explore leaf", "detail leaf"]],
+          [scoutBody, "scout leaf", ["parent leaf", "explore leaf", "detail leaf"]],
+          [exploreBody, "explore leaf", ["parent leaf", "scout leaf", "detail leaf"]],
+          [detailBody, "detail leaf", ["parent leaf", "scout leaf", "explore leaf"]],
+        ] as const) {
+          expect(body).toContain(own);
+          for (const other of others) expect(body).not.toContain(other);
+        }
+
+        await scout.dispose();
+        const reopened = await startHarness(
+          [reply("SCOUT_REOPENED", { input: 135_000, output: 1 })],
+          childOptions(parent, "Scout", { dir: join(parent.dir, "child-Scout-reopened") }),
+        );
+        await reopened.session.prompt("scout reopened");
+        expect(reopened.server.requestCount).toBe(1);
+        const reopenedBody = serializedBody(reopened.server, 0);
+        expect(reopenedBody).toContain("scout leaf");
+        expect(reopenedBody).not.toContain("SCOUT_ORIGINAL");
+        expect(reopenedBody).not.toContain("parent leaf");
+        expect(reopenedBody).not.toContain("explore leaf");
+        expect(reopenedBody).not.toContain("detail leaf");
+        expect(count(reopenedBody, "[n0 | s0]")).toBe(1);
+        expect(count(systemPayload(reopened.server, 0), prompts.system)).toBe(1);
+        expect(tokens(reopened)).toBe(135_000);
+
+        await parent.session.prompt("parent later");
+        expect(parent.server.requestCount).toBe(5);
+        const laterBody = serializedBody(parent.server, 4);
+        expect(laterBody).toContain("parent leaf");
+        expect(laterBody).not.toContain("PARENT_ORIGINAL");
+        expect(laterBody).not.toContain("scout leaf");
+        expect(laterBody).not.toContain("detail leaf");
+        expect(tokens(parent)).toBe(125_000);
+      });
+    },
+    60_000,
+  );
+
+  test(
+    "does not intercept /compact in a non-main session",
+    async () => {
+      const parent = await startHarness([reply("PARENT_READY")]);
+      await parent.session.prompt("parent ready");
+      const notices: { message: string; type?: "info" | "warning" | "error" }[] = [];
+      const interactive = await startHarness([], {
+        ...childOptions(parent, "ScoutUi"),
+        mode: "tui",
+        ui: recordingUi(notices),
+      });
+      const headless = await startHarness([], childOptions(parent, "ScoutHeadless"));
+
+      for (const child of [interactive, headless]) {
+        const runner = child.session.extensionRunner;
+        if (runner === undefined) throw new Error("extension runner missing");
+        const branch = JSON.stringify(child.manager.getBranch());
+        const result = await runner.emitInput("/compact", undefined, "interactive");
+        expect(result.handled).not.toBe(true);
+        expect(result.text).toBeUndefined();
+        expect(child.server.requestCount).toBe(0);
+        expect(JSON.stringify(child.manager.getBranch())).toBe(branch);
+      }
+      expect(notices).toEqual([]);
+    },
+    30_000,
+  );
+
+  test(
+    "side turns do not advance a subagent's reminders or pressure",
+    async () => {
+      await withEnv(
+        {
+          OMP_CONTEXT_REMINDER_STEPS: "3",
+          OMP_CONTEXT_THRESHOLD_TOKENS: "1000000",
+          OMP_CONTEXT_EXTRA_ORIGINAL_TOKENS: "0",
+        },
+        async () => {
+          const parent = await startHarness([reply("PARENT_READY")]);
+          await parent.session.prompt("parent ready");
+          const child = await startHarness(
+            [
+              reply("CHILD_FIRST", { input: 100, output: 1 }),
+              calls({ name: "ctx_note", arguments: { source: "s0", summary: "side leaf" } }),
+              reply("CHILD_NOTE", { input: 100, output: 1 }),
+              reply("SIDE_REPLY", { input: 2_000_000, output: 1 }),
+              reply("CHILD_SECOND", { input: 100, output: 1 }),
+              reply("CHILD_THIRD", { input: 100, output: 1 }),
+              reply("CHILD_FOURTH", { input: 100, output: 1 }),
+            ],
+            childOptions(parent, "Scout"),
+          );
+
+          await child.session.prompt("child alpha");
+          await child.session.prompt("child note");
+          await child.session.runEphemeralTurn({ promptText: "CHILD_SIDE_PROMPT" });
+          await child.session.prompt("child bravo");
+          await child.session.prompt("child charlie");
+          await child.session.prompt("child delta");
+
+          expect(child.server.requestCount).toBe(7);
+          const side = serializedBody(child.server, 3);
+          expect(side).toContain("CHILD_SIDE_PROMPT");
+          expect(side).toContain("CHILD_FIRST");
+          expect(side).not.toContain(prompts.pressureHint);
+          expect(reminderTexts(child.server, 3)).toEqual([]);
+
+          const next = serializedBody(child.server, 4);
+          expect(next).toContain("CHILD_FIRST");
+          expect(next).not.toContain("CHILD_SIDE_PROMPT");
+          expect(reminderTexts(child.server, 4)).toEqual([]);
+          expect(markerIds(child.server, 4)).toEqual([0, 1, 2]);
+          expect(reminderTexts(child.server, 5)).toEqual([]);
+          expect(markerIds(child.server, 5)).toEqual([0, 1, 2, 3]);
+
+          const due = reminderTexts(child.server, 6);
+          expect(due).toHaveLength(1);
+          expect(due[0]).toContain("s1");
+          expect(markerIds(child.server, 6)).toEqual([0, 1, 2, 3, 4]);
+        },
+      );
+    },
+    30_000,
+  );
+});
+
 describe("omp extension original selections", () => {
   test(
     "keeps a noncontiguous set of cheap originals under the extra-token budget",
@@ -1391,6 +1782,61 @@ describe("omp extension session lifecycle", () => {
 
       const enabled = ids.filter((id) => lookupSetting(id)?.get(scope) !== false);
       expect(enabled).toEqual([]);
+    },
+    30_000,
+  );
+
+  test(
+    "releases and restores native compaction when ctx_note is toggled",
+    async () => {
+      const { session, manager, server, dir } = await startHarness([reply("ready")], {
+        mode: "tui",
+        ui: recordingUi([]),
+      });
+      await session.prompt("ready");
+
+      const runner = session.extensionRunner;
+      if (runner === undefined) throw new Error("extension runner missing");
+      const scope = findScopedSettings(dir) ?? session.settings;
+      const ids = [
+        "compaction.enabled",
+        "compaction.idleEnabled",
+        "compaction.asyncEnabled",
+        "compaction.midTurnEnabled",
+        "compaction.supersedeReads",
+        "compaction.dropUseless",
+        "compaction.remoteStreamingV2Enabled",
+        "compaction.experimentalContextManagement",
+        "branchSummary.enabled",
+      ];
+      const restorable = ids.filter(
+        (id) => id !== "compaction.experimentalContextManagement" && id !== "branchSummary.enabled",
+      );
+      const enabledSettings = () =>
+        ids.filter((id) => lookupSetting(id)?.get(scope) !== false);
+
+      expect(enabledSettings()).toEqual([]);
+      const tools = session.getEnabledToolNames();
+      await session.setActiveToolsByName(tools.filter((name) => name !== "ctx_note"));
+
+      const requests = server.requestCount;
+      expect((await runner.emitInput("/compact", undefined, "interactive")).handled).not.toBe(true);
+      expect(server.requestCount).toBe(requests);
+      const compactEvent = {
+        type: "session_before_compact",
+        preparation: {},
+        branchEntries: manager.getBranch(),
+        signal: new AbortController().signal,
+      } as SessionBeforeCompactEvent;
+      expect(await runner.emit(compactEvent)).toBeUndefined();
+      expect(enabledSettings()).toEqual(restorable);
+
+      await session.setActiveToolsByName([...new Set([...session.getEnabledToolNames(), "ctx_note"])]);
+      expect((await runner.emitInput("/compact", undefined, "interactive")).handled).toBe(true);
+      expect(server.requestCount).toBe(requests);
+      const canceled = await runner.emit(compactEvent);
+      expect(canceled?.cancel).toBe(true);
+      expect(enabledSettings()).toEqual([]);
     },
     30_000,
   );

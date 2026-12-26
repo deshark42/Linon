@@ -1,6 +1,6 @@
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
-import { findScopedSettings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { lookup } from "@oh-my-pi/pi-coding-agent/config/registry";
+import { findScopedSettings, type Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { lookup, type AnySetting } from "@oh-my-pi/pi-coding-agent/config/registry";
 import { defaultConfig, type ViewConfig } from "../view.ts";
 
 const NATIVE_COMPACTION_SETTINGS = [
@@ -14,39 +14,85 @@ const NATIVE_COMPACTION_SETTINGS = [
   "compaction.experimentalContextManagement",
   "branchSummary.enabled",
 ] as const;
-const MISSING = new Set<string>();
-let warnedFallback = false;
 
-export function applySessionSettings(pi: ExtensionAPI, cwd?: string): void {
-  try {
-    const scoped = (() => {
-      try {
-        return findScopedSettings(cwd);
-      } catch (error) {
-        pi.logger.warn(`memory: scoped settings unavailable: ${String(error)}`);
-        return undefined;
-      }
-    })();
-    if (scoped === undefined && !warnedFallback) {
-      warnedFallback = true;
-      pi.logger.warn("memory: no scoped session settings; using global settings fallback");
-    }
-    // The global proxy is only a host fallback for contexts without a scoped
-    // session Settings instance; overrides there still never touch disk.
-    const scope = scoped ?? pi.pi.settings;
-    for (const id of NATIVE_COMPACTION_SETTINGS) {
-      const setting = lookup(id);
-      if (setting === undefined) {
-        if (!MISSING.has(id)) {
-          MISSING.add(id);
-          pi.logger.warn(`memory: setting ${id} is not registered`);
+/**
+ * One per extension instance. Native compaction is disabled only while this
+ * session admits `ctx_note`, and only overrides this instance wrote are
+ * restored; an inherited or already-disabled value is left alone.
+ */
+export class NativeCompactionPolicy {
+  readonly #pi: ExtensionAPI;
+  readonly #applied = new Map<string, { setting: AnySetting; previous: unknown }>();
+  readonly #missing = new Set<string>();
+  #scope: Settings | undefined;
+  #warnedFallback = false;
+
+  constructor(pi: ExtensionAPI) {
+    this.#pi = pi;
+  }
+
+  apply(cwd?: string): void {
+    try {
+      const scoped = (() => {
+        try {
+          return findScopedSettings(cwd);
+        } catch (error) {
+          this.#pi.logger.warn(`memory: scoped settings unavailable: ${String(error)}`);
+          return undefined;
         }
-        continue;
+      })();
+      if (scoped === undefined && !this.#warnedFallback) {
+        this.#warnedFallback = true;
+        this.#pi.logger.warn("memory: no scoped session settings; using global settings fallback");
       }
-      if (setting.get(scope) !== false) setting.override(scope, false);
+      // The global proxy is only a host fallback for contexts without a scoped
+      // session Settings instance; overrides there still never touch disk.
+      const scope = scoped ?? this.#pi.pi.settings;
+      if (this.#scope !== undefined && this.#scope !== scope) this.release();
+      this.#scope = scope;
+      for (const id of NATIVE_COMPACTION_SETTINGS) {
+        const setting = lookup(id);
+        if (setting === undefined) {
+          if (!this.#missing.has(id)) {
+            this.#missing.add(id);
+            this.#pi.logger.warn(`memory: setting ${id} is not registered`);
+          }
+          continue;
+        }
+        const own = scope.ownOverrideValue(setting);
+        if (setting.get(scope) === false) {
+          // An inherited false, or a later writer's own false, is not ours to
+          // restore; same-value writes by another writer are indistinguishable.
+          if (own !== false) this.#applied.delete(id);
+          continue;
+        }
+        // Refresh on every actual write: a later writer may have changed the
+        // previous value while the setting was still effectively enabled.
+        this.#applied.set(id, { setting, previous: own });
+        setting.override(scope, false);
+      }
+    } catch (error) {
+      this.#pi.logger.error(`memory: native compaction settings not applied: ${String(error)}`);
     }
-  } catch (error) {
-    pi.logger.error(`memory: native compaction settings not applied: ${String(error)}`);
+  }
+
+  release(): void {
+    const scope = this.#scope;
+    this.#scope = undefined;
+    if (scope === undefined) {
+      this.#applied.clear();
+      return;
+    }
+    for (const { setting, previous } of this.#applied.values()) {
+      try {
+        // A later writer owns the setting now; leave its value untouched.
+        if (scope.ownOverrideValue(setting) !== false) continue;
+        setting.override(scope, previous);
+      } catch (error) {
+        this.#pi.logger.error(`memory: native compaction setting not restored: ${String(error)}`);
+      }
+    }
+    this.#applied.clear();
   }
 }
 
