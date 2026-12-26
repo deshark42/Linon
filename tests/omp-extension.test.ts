@@ -8,6 +8,8 @@ import {
   discoverAuthStorage,
   type AgentSession,
   type AuthStorage,
+  type ExtensionMode,
+  type ExtensionUIContext,
 } from "@oh-my-pi/pi-coding-agent";
 import type { ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { lookup as lookupSetting } from "@oh-my-pi/pi-coding-agent/config/registry";
@@ -32,6 +34,13 @@ afterEach(async () => {
 });
 
 type HarnessModel = "base" | "codex";
+type HarnessOptions = {
+  model?: HarnessModel;
+  dir?: string;
+  sessionFile?: string;
+  mode?: ExtensionMode;
+  ui?: ExtensionUIContext;
+};
 type Harness = {
   session: HarnessSession;
   manager: SessionManager;
@@ -46,7 +55,7 @@ function modelFor(kind: HarnessModel, url: string) {
 
 async function startHarness(
   replies: ScriptedReply[],
-  options: { model?: HarnessModel; dir?: string; sessionFile?: string } = {},
+  options: HarnessOptions = {},
 ): Promise<Harness> {
   const server = new ScriptedResponsesServer(replies);
   server.start();
@@ -102,7 +111,8 @@ async function startHarness(
       additionalExtensionPaths: [join(REPO, "src/omp/index.ts")],
     });
     await initializeExtensions(created.session, {
-      mode: "print",
+      mode: options.mode ?? "print",
+      uiContext: options.ui,
       reportSendError: (action, error) => {
         console.error(`extension ${action} failed: ${error.message}`);
       },
@@ -235,6 +245,20 @@ function functionCallArguments(item: Record<string, unknown>): Record<string, un
   } catch {
     return {};
   }
+}
+
+function recordingUi(notices: { message: string; type?: "info" | "warning" | "error" }[]) {
+  return {
+    select: async () => undefined,
+    confirm: async () => false,
+    input: async () => undefined,
+    notify: (message: string, type?: "info" | "warning" | "error") => {
+      notices.push({ message, type });
+    },
+    onTerminalInput: () => () => {},
+    rerenderMessage: () => {},
+    setWidget: () => {},
+  } as unknown as ExtensionUIContext;
 }
 
 const reply = (text: string, input?: number): ScriptedReply => ({
@@ -652,6 +676,306 @@ describe("omp extension", () => {
         expect(count(switchedFirst, "charlie reply")).toBe(1);
         expect(markerIds(switched.server, 0)).toEqual([1, 2, 3, 4]);
         await switched.dispose();
+      } finally {
+        if (previousSteps === undefined) delete process.env.OMP_CONTEXT_RECENT_STEPS;
+        else process.env.OMP_CONTEXT_RECENT_STEPS = previousSteps;
+      }
+    },
+    60_000,
+  );
+});
+
+describe("omp extension manual compaction", () => {
+  test(
+    "bare /compact rebuilds once and the next request follows it",
+    async () => {
+      const previousSteps = process.env.OMP_CONTEXT_RECENT_STEPS;
+      process.env.OMP_CONTEXT_RECENT_STEPS = "0";
+      try {
+        const ui: { message: string; type?: "info" | "warning" | "error" }[] = [];
+        const notices: { level: "info" | "warning" | "error"; message: string }[] = [];
+        const { session, manager, server } = await startHarness(
+          [
+            calls({ name: "ctx_status" }),
+            reply("alpha done", 180_000),
+            calls({
+              name: "ctx_note",
+              arguments: { source: "s0-1", summary: "manual leaf" },
+            }),
+            reply("manual done", 180_000),
+            reply("delta done", 120_000),
+          ],
+          { mode: "tui", ui: recordingUi(ui) },
+        );
+        session.subscribe((event) => {
+          if (event.type === "notice") notices.push({ level: event.level, message: event.message });
+        });
+
+        await session.prompt("alpha");
+        await session.prompt("beta");
+        expect(server.requestCount).toBe(4);
+
+        const note = findResult(session, "ctx_note");
+        expect(note.isError).not.toBe(true);
+        expect(details(note).node).toBe("n0");
+
+        const runner = session.extensionRunner;
+        if (runner === undefined) throw new Error("extension runner missing");
+
+        const statusOutput = messageText(findResult(session, "ctx_status"));
+        expect(statusOutput.length).toBeGreaterThan(0);
+        const branch = JSON.stringify(manager.getBranch());
+        const usageBefore = session.getContextUsage();
+        if (usageBefore === undefined) throw new Error("usage missing");
+        const requests = server.requestCount;
+        const uiBefore = ui.length;
+        const noticesBefore = notices.length;
+
+        const transition = await runner.emitInput("/compact", undefined, "interactive");
+        expect(transition.handled).toBe(true);
+        expect(server.requestCount).toBe(requests);
+        expect(JSON.stringify(manager.getBranch())).toBe(branch);
+        expect(JSON.stringify(manager.getBranch())).toContain("ctx_status");
+        expect(JSON.stringify(manager.getBranch())).toContain("alpha done");
+        expect(JSON.stringify(manager.getBranch())).toContain(
+          JSON.stringify(statusOutput).slice(1, -1),
+        );
+        expect(ui.length).toBe(uiBefore);
+
+        const rebuiltUsage = session.getContextUsage();
+        if (rebuiltUsage === undefined) throw new Error("usage missing");
+        const rebuiltBreakdown = await session.getContextBreakdown();
+        if (rebuiltBreakdown === undefined) throw new Error("breakdown missing");
+        expect(rebuiltUsage.tokens).toBeLessThan(usageBefore.tokens);
+        expect(rebuiltBreakdown.usedTokens).toBe(rebuiltUsage.tokens);
+        const expectedNotice = prompts.rebuilt(rebuiltUsage.tokens, rebuiltUsage.contextWindow);
+        expect(
+          notices.slice(noticesBefore).filter((notice) => notice.message === expectedNotice),
+        ).toHaveLength(1);
+
+        // The saved selection wins over the changed policy on the next request.
+        process.env.OMP_CONTEXT_RECENT_STEPS = "50";
+        await session.prompt("delta");
+        expect(server.requestCount).toBe(requests + 1);
+        const next = serializedBody(server, requests);
+        expect(next).toContain("[n0 | s0-1]");
+        expect(next).toContain("manual leaf");
+        expect(next).toContain("manual done");
+        expect(next).not.toContain("alpha done");
+        const nextItems = inputItems(server, requests);
+        expect(JSON.stringify(nextItems)).not.toContain(JSON.stringify(statusOutput).slice(1, -1));
+        expect(
+          nextItems.filter(
+            (item) => item.type === "function_call" && item.name === "ctx_status",
+          ),
+        ).toHaveLength(0);
+        expect(count(next, "[n0 | s0-1]")).toBe(1);
+        expect(markerIds(server, requests).filter((id) => id <= 1)).toEqual([]);
+
+        // Real usage replaces the rebuild estimate without selecting again.
+        const restoredUsage = session.getContextUsage();
+        if (restoredUsage === undefined) throw new Error("usage missing");
+        const restoredBreakdown = await session.getContextBreakdown();
+        if (restoredBreakdown === undefined) throw new Error("breakdown missing");
+        expect(restoredUsage.tokens).toBe(120_000);
+        expect(restoredBreakdown.usedTokens).toBe(120_000);
+
+        process.env.OMP_CONTEXT_RECENT_STEPS = "0";
+        const reissue = await runner.emitInput("/compact", undefined, "interactive");
+        expect(reissue.handled).toBe(true);
+        expect(server.requestCount).toBe(requests + 1);
+        const reissuedUsage = session.getContextUsage();
+        if (reissuedUsage === undefined) throw new Error("usage missing");
+        const reissuedBreakdown = await session.getContextBreakdown();
+        if (reissuedBreakdown === undefined) throw new Error("breakdown missing");
+        expect(reissuedUsage.tokens).toBeLessThan(restoredUsage.tokens);
+        expect(reissuedBreakdown.usedTokens).toBe(reissuedUsage.tokens);
+      } finally {
+        if (previousSteps === undefined) delete process.env.OMP_CONTEXT_RECENT_STEPS;
+        else process.env.OMP_CONTEXT_RECENT_STEPS = previousSteps;
+      }
+    },
+    60_000,
+  );
+
+  test(
+    "only interactive bare /compact with a UI is intercepted",
+    async () => {
+      const ui: { message: string; type?: "info" | "warning" | "error" }[] = [];
+      const { session, manager, server } = await startHarness([], {
+        mode: "tui",
+        ui: recordingUi(ui),
+      });
+      const runner = session.extensionRunner;
+      if (runner === undefined) throw new Error("extension runner missing");
+      const branch = JSON.stringify(manager.getBranch());
+
+      const passthrough = await runner.emitInput("/status", undefined, "interactive");
+      expect(passthrough.handled).not.toBe(true);
+      expect(passthrough.text).toBeUndefined();
+      expect(server.requestCount).toBe(0);
+
+      expect(runner.getCommand("compress")).toBeUndefined();
+      expect(runner.getRegisteredCommands().filter((command) => command.name === "compress")).toEqual([]);
+      const uiBeforeCompress = ui.length;
+      const compress = await runner.emitInput("/compress", undefined, "interactive");
+      expect(compress.handled).not.toBe(true);
+      expect(ui.length).toBe(uiBeforeCompress);
+      expect(server.requestCount).toBe(0);
+
+      const localHandoff = await runner.emitInput("/handoff --local", undefined, "interactive");
+      expect(localHandoff.handled).not.toBe(true);
+      expect(server.requestCount).toBe(0);
+
+      const handoff = await runner.emitInput("/handoff", undefined, "interactive");
+      expect(handoff.handled).toBe(true);
+      expect(ui.at(-1)).toEqual({ message: prompts.blocked, type: "warning" });
+
+      const shake = await runner.emitInput("/shake", undefined, "interactive");
+      expect(shake.handled).toBe(true);
+      expect(ui.at(-1)).toEqual({ message: prompts.blocked, type: "warning" });
+
+      const withArgs = await runner.emitInput("/compact focus", undefined, "interactive");
+      expect(withArgs.handled).toBe(true);
+      expect(ui.at(-1)).toEqual({ message: prompts.blocked, type: "warning" });
+
+      const compactMode = await runner.emitInput("/compact:deep", undefined, "interactive");
+      expect(compactMode.handled).toBe(true);
+      expect(ui.at(-1)).toEqual({ message: prompts.blocked, type: "warning" });
+      expect(server.requestCount).toBe(0);
+      expect(JSON.stringify(manager.getBranch())).toBe(branch);
+
+      const rpc = await runner.emitInput("/compact", undefined, "rpc");
+      expect(rpc.handled).not.toBe(true);
+      expect(server.requestCount).toBe(0);
+
+      const headless = await startHarness([]);
+      const headlessRunner = headless.session.extensionRunner;
+      if (headlessRunner === undefined) throw new Error("extension runner missing");
+      const withoutUi = await headlessRunner.emitInput("/compact", undefined, "interactive");
+      expect(withoutUi.handled).not.toBe(true);
+      expect(headless.server.requestCount).toBe(0);
+    },
+    30_000,
+  );
+
+  test(
+    "busy /compact only warns and adds no request",
+    async () => {
+      const ui: { message: string; type?: "info" | "warning" | "error" }[] = [];
+      const notices: { level: "info" | "warning" | "error" }[] = [];
+      const { session, server } = await startHarness([reply("alpha reply")], {
+        mode: "tui",
+        ui: recordingUi(ui),
+      });
+      const runner = session.extensionRunner;
+      if (runner === undefined) throw new Error("extension runner missing");
+
+      const started = Promise.withResolvers<void>();
+      const unsubscribe = session.subscribe((event) => {
+        if (event.type === "agent_start") started.resolve();
+        if (event.type === "notice") notices.push({ level: event.level });
+      });
+      const active = session.prompt("alpha");
+      try {
+        await started.promise;
+        const busy = await runner.emitInput("/compact", undefined, "interactive");
+        expect(busy.handled).toBe(true);
+        expect(ui.at(-1)).toEqual({ message: prompts.compactBusy, type: "warning" });
+        expect(notices).toEqual([]);
+      } finally {
+        await active;
+        unsubscribe();
+      }
+      expect(server.requestCount).toBe(1);
+    },
+    30_000,
+  );
+
+  test(
+    "a response without usage still restores the native context methods",
+    async () => {
+      const { session, server } = await startHarness(
+        [
+          reply("alpha reply", 180_000),
+          { items: [{ type: "text", text: "no usage" }], usage: { input: 0, output: 0 } },
+        ],
+        { mode: "tui", ui: recordingUi([]) },
+      );
+      await session.prompt("alpha");
+      const nativeUsage = session.getContextUsage;
+      const nativeBreakdown = session.getContextBreakdown;
+      const before = session.getContextUsage();
+      if (before === undefined) throw new Error("usage missing");
+      const runner = session.extensionRunner;
+      if (runner === undefined) throw new Error("extension runner missing");
+
+      expect((await runner.emitInput("/compact", undefined, "interactive")).handled).toBe(true);
+      expect(session.getContextUsage).not.toBe(nativeUsage);
+      const projected = session.getContextUsage();
+      if (projected === undefined) throw new Error("usage missing");
+      expect(projected.tokens).toBeLessThan(before.tokens);
+
+      await session.prompt("after");
+      expect(server.requestCount).toBe(2);
+      expect(session.getContextUsage).toBe(nativeUsage);
+      expect(session.getContextBreakdown).toBe(nativeBreakdown);
+    },
+    30_000,
+  );
+
+  test(
+    "a rebuilt selection survives a session restart",
+    async () => {
+      const previousSteps = process.env.OMP_CONTEXT_RECENT_STEPS;
+      process.env.OMP_CONTEXT_RECENT_STEPS = "0";
+      try {
+        const first = await startHarness(
+          [
+            calls({ name: "ctx_status" }),
+            reply("alpha done"),
+            calls({
+              name: "ctx_note",
+              arguments: { source: "s0-1", summary: "restart leaf" },
+            }),
+            reply("manual done"),
+          ],
+          { mode: "tui", ui: recordingUi([]) },
+        );
+        await first.session.prompt("alpha");
+        await first.session.prompt("beta");
+        expect(findResult(first.session, "ctx_note").isError).not.toBe(true);
+        const statusOutput = messageText(findResult(first.session, "ctx_status"));
+        expect(statusOutput.length).toBeGreaterThan(0);
+        const runner = first.session.extensionRunner;
+        if (runner === undefined) throw new Error("extension runner missing");
+        expect((await runner.emitInput("/compact", undefined, "interactive")).handled).toBe(true);
+        expect(first.server.requestCount).toBe(4);
+
+        const sessionFile = first.manager.getSessionFile();
+        if (sessionFile === undefined) throw new Error("session file missing");
+        await first.session.dispose();
+
+        const resumed = await startHarness([reply("resume done")], {
+          dir: first.dir,
+          sessionFile,
+          mode: "tui",
+          ui: recordingUi([]),
+        });
+        await resumed.session.prompt("resume");
+        expect(resumed.server.requestCount).toBe(1);
+        const body = serializedBody(resumed.server, 0);
+        expect(body).toContain("[n0 | s0-1]");
+        expect(body).toContain("restart leaf");
+        expect(body).toContain("manual done");
+        expect(body).not.toContain("alpha done");
+        const resumedItems = inputItems(resumed.server, 0);
+        const resumedInput = JSON.stringify(resumedItems);
+        expect(resumedInput).not.toContain("ctx_status");
+        expect(resumedInput).not.toContain(JSON.stringify(statusOutput).slice(1, -1));
+        expect(count(body, "[n0 | s0-1]")).toBe(1);
+        expect(markerIds(resumed.server, 0).filter((id) => id <= 1)).toEqual([]);
+        await resumed.session.dispose();
       } finally {
         if (previousSteps === undefined) delete process.env.OMP_CONTEXT_RECENT_STEPS;
         else process.env.OMP_CONTEXT_RECENT_STEPS = previousSteps;

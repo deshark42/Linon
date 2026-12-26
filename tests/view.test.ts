@@ -81,7 +81,13 @@ const config = (overrides: Partial<ViewConfig> = {}): ViewConfig => ({ ...defaul
 
 const totalSteps = (widths: readonly number[]): number => widths.reduce((sum, width) => sum + width, 0);
 
-type Request = { model: string; now: number; inputBudget: number; estimatedTokens: number };
+type Request = {
+  model: string;
+  now: number;
+  inputBudget: number;
+  estimatedTokens: number;
+  manual?: boolean;
+};
 
 const request = (overrides: Partial<Request> = {}): Request => ({
   model: 'provider/model',
@@ -704,5 +710,123 @@ describe('prepareView', () => {
     });
     expect(reminderSteps(observed.view)).toEqual([10]);
     expect(observed.view.waiting).toBe(true);
+  });
+});
+
+describe('prepareView manual rebuild', () => {
+  test('refreshes existing summaries below the threshold and keeps the real request timestamp', () => {
+    const events = timeline(10);
+    const base = leafOp('n0', 0, 9);
+    const first = run([base], events, undefined, { now: 1_000_000 });
+    const ops = [base, revisionOp(base.node, 'r9', 'revised text')];
+    const manual = run(ops, events, first.view, {
+      now: 2_000_000,
+      estimatedTokens: 1_000,
+      manual: true,
+    });
+    expect(manual.view.rebuiltBy).toBe('manual');
+    expect(manual.view.timestamp).toBe(first.view.timestamp);
+    expect(ids(manual.state.visible)).toEqual(['n0']);
+    expect(manual.state.visible[0]!.summary).toBe('revised text');
+    expect(manual.view.consumedSteps).toBe(10);
+    expect(manual.view.pressure).toBe(false);
+    expect(manual.view.waiting).toBe(false);
+    expect(manual.view.awaitingUsage).toBe(true);
+    expect(manual.view.usageFloor).toBe(10);
+  });
+
+  test('freezes the manual selection until the next rebuild', () => {
+    const events = timeline(10);
+    const base = leafOp('n0', 0, 9);
+    const first = run([base], events, undefined);
+    const revised = [base, revisionOp(base.node, 'r9', 'revised text')];
+    const manual = run(revised, events, first.view, { now: 1_000, manual: true });
+    expect(manual.state.visible[0]!.summary).toBe('revised text');
+    const later = [...revised, revisionOp(base.node, 'r9', 'later text')];
+    const reused = run(later, events, manual.view, { now: 2_000 });
+    expect(reused.view.rebuiltBy).toBe('manual');
+    expect(reused.state.visible[0]!.summary).toBe('revised text');
+    const again = run(later, events, reused.view, { now: 3_000, manual: true });
+    expect(again.view.rebuiltBy).toBe('manual');
+    expect(again.state.visible[0]!.summary).toBe('later text');
+  });
+
+  test('does not turn saved usage into duplicate pressure after a manual rebuild', () => {
+    const base = leafOp('n0', 0, 9);
+    const first = run([base], timeline(10), undefined);
+    const events = timeline(11, { 10: 132_000 });
+    const pressured = run([base], events, first.view, { now: 1_000, estimatedTokens: 132_000 });
+    expect(pressured.view.waiting).toBe(true);
+    const manual = run([base], events, pressured.view, {
+      now: 2_000,
+      estimatedTokens: 132_000,
+      manual: true,
+    });
+    expect(manual.view.rebuiltBy).toBe('manual');
+    expect(manual.view.waiting).toBe(false);
+    expect(manual.view.pressure).toBe(false);
+    expect(manual.view.awaitingUsage).toBe(true);
+    expect(manual.view.usageFloor).toBe(11);
+    expect(manual.state.reminders).toEqual([]);
+    const stale = run([base], events, manual.view, { now: 3_000, estimatedTokens: 132_000 });
+    expect(stale.view.rebuiltBy).toBe('manual');
+    expect(stale.view.pressure).toBe(false);
+    expect(stale.view.waiting).toBe(false);
+    expect(stale.view.awaitingUsage).toBe(true);
+    expect(stale.state.reminders).toEqual([]);
+  });
+
+  test('applies fresh usage after a manual rebuild', () => {
+    const base = leafOp('n0', 0, 9);
+    const first = run([base], timeline(10), undefined);
+    const events = timeline(11, { 10: 60_000 });
+    const seen = run([base], events, first.view, { now: 1_000 });
+    expect(seen.view.awaitingUsage).toBe(false);
+    const manual = run([base], events, seen.view, {
+      now: 2_000,
+      estimatedTokens: 132_000,
+      manual: true,
+    });
+    expect(manual.view.rebuiltBy).toBe('manual');
+    expect(manual.view.awaitingUsage).toBe(true);
+    expect(manual.view.usageFloor).toBe(11);
+    const high = timeline(12, { 10: 60_000, 11: 132_000 });
+    const pressured = run([base], high, manual.view, { now: 3_000, estimatedTokens: 132_000 });
+    expect(pressured.view.rebuiltBy).toBe('manual');
+    expect(pressured.view.pressure).toBe(true);
+    expect(pressured.view.waiting).toBe(true);
+    expect(reminderSteps(pressured.view)).toEqual([11]);
+    const low = timeline(12, { 10: 60_000, 11: 60_000 });
+    const quiet = run([base], low, manual.view, { now: 3_000, estimatedTokens: 60_000 });
+    expect(quiet.view.pressure).toBe(false);
+    expect(quiet.view.waiting).toBe(false);
+    expect(quiet.view.awaitingUsage).toBe(false);
+    expect(quiet.state.reminders).toEqual([]);
+  });
+
+  test('measures idle time from the last real request after a manual rebuild', () => {
+    const events = timeline(10);
+    const base = leafOp('n0', 0, 9);
+    const first = run([base], events, undefined, { now: 0 });
+    const manual = run([base], events, first.view, { now: 71 * HOUR, manual: true });
+    expect(manual.view.rebuiltBy).toBe('manual');
+    expect(manual.view.timestamp).toBe(0);
+    const boundary = run([base], events, manual.view, { now: 72 * HOUR });
+    expect(boundary.view.rebuiltBy).toBe('manual');
+    const past = run([base], events, manual.view, { now: 72 * HOUR + 1 });
+    expect(past.view.rebuiltBy).toBe('resume');
+    const expired = run([base], events, first.view, { now: 80 * HOUR, manual: true });
+    expect(expired.view.rebuiltBy).toBe('manual');
+    expect(expired.view.timestamp).toBe(80 * HOUR);
+    const reused = run([base], events, expired.view, { now: 152 * HOUR });
+    expect(reused.view.rebuiltBy).toBe('manual');
+  });
+
+  test('applies the periodic reminder policy on a manual rebuild', () => {
+    const first = run([], timeline(30), undefined);
+    const manual = run([], timeline(55), first.view, { now: 1_000, manual: true });
+    expect(manual.view.rebuiltBy).toBe('manual');
+    expect(reminderSteps(manual.view)).toEqual([54]);
+    expect(manual.view.reminderAnchor).toBe(55);
   });
 });

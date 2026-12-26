@@ -28,7 +28,8 @@ export type ViewRebuildReason =
   | 'model'
   | 'resume'
   | 'threshold'
-  | 'compression';
+  | 'compression'
+  | 'manual';
 
 /**
  * Serializable snapshot of the displayed history plus the policy state needed to
@@ -347,6 +348,11 @@ export function applyView(state: State, view: ViewCheckpoint | undefined): void 
  *
  * `estimatedTokens` is the projected size of the next request; `inputBudget` is
  * the model's available input capacity. Both are supplied by the caller.
+ *
+ * `manual` marks a user-triggered rebuild, which happens outside a request: it
+ * skips the pressure wait and always rebuilds, but keeps the previous real
+ * request's timestamp while that timestamp can still be reused, so the idle
+ * rule is not reset by the command itself.
  */
 export function prepareView(
   state: State,
@@ -358,6 +364,7 @@ export function prepareView(
     now: number;
     inputBudget: number;
     estimatedTokens: number;
+    manual?: boolean;
   },
   config: ViewConfig,
 ): ViewCheckpoint {
@@ -414,8 +421,11 @@ export function prepareView(
   }
 
   const waitingBefore = reusable ? previous.waiting : false;
+  const manual = request.manual === true;
   let reason: ViewRebuildReason | undefined;
-  if (!reusable) {
+  if (manual) {
+    reason = 'manual';
+  } else if (!reusable) {
     reason = request.estimatedTokens >= threshold ? 'threshold' : 'initial';
   } else if (previous.model !== request.model) {
     reason = 'model';
@@ -459,10 +469,21 @@ export function prepareView(
     }
     state.reminders = [...reminders];
 
+    // A manual rebuild is not a real request. Keep the last request's timestamp
+    // so the idle rule still measures real requests, unless that timestamp is
+    // already past the limit: then the command itself is the freshest activity
+    // and the next prompt must not immediately rebuild again.
+    const timestamp =
+      manual &&
+      previous !== undefined &&
+      request.now - previous.timestamp <= IDLE_LIMIT_MS
+        ? previous.timestamp
+        : request.now;
+
     return {
       version: 1,
       model: request.model,
-      timestamp: request.now,
+      timestamp,
       consumedSteps: completedSteps,
       threshold,
       visible,

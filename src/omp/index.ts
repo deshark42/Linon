@@ -15,7 +15,9 @@ import {
 import { prompts } from "../prompts.ts";
 import { cleanupSessions, Store } from "../store.ts";
 import { applyView, prepareView, type ViewCheckpoint, type ViewConfig } from "../view.ts";
+import { estimateContext } from "./estimate.ts";
 import { history, project } from "./history.ts";
+import { ManualMeter } from "./meter.ts";
 import { applySessionSettings, nativeCompactionCommand, readViewConfig } from "./settings.ts";
 import { registerTools, type QuerySnapshot, type ToolHost } from "./tools.ts";
 
@@ -195,6 +197,12 @@ function estimateTokens(
   return total;
 }
 
+/** The model's context window, or 0 when the host cannot report one. */
+function modelWindow(ctx: ExtensionContext): number {
+  const window = ctx.getContextUsage()?.contextWindow ?? ctx.model?.contextWindow ?? 0;
+  return Number.isFinite(window) && window > 0 ? window : 0;
+}
+
 /**
  * omp does not publish a per-request output reservation. Its request fitting
  * keeps `model.maxTokens` only when it fits and otherwise shrinks output down
@@ -204,9 +212,8 @@ function estimateTokens(
  * Reserve the headway the host actually enforces. Unknown windows fall back to
  * the absolute cap, expressed as a budget.
  */
-function inputBudget(ctx: ExtensionContext, config: ViewConfig): number {
-  const window = ctx.getContextUsage()?.contextWindow ?? ctx.model?.contextWindow ?? 0;
-  if (!Number.isFinite(window) || window <= 0) {
+function inputBudget(ctx: ExtensionContext, config: ViewConfig, window = modelWindow(ctx)): number {
+  if (window === 0) {
     return config.thresholdTokens / config.thresholdRatio;
   }
   const model = ctx.model;
@@ -217,6 +224,7 @@ function inputBudget(ctx: ExtensionContext, config: ViewConfig): number {
 
 class ContextRuntime implements ToolHost {
   readonly #pi: ExtensionAPI;
+  readonly #meter = new ManualMeter();
   #store: Store | undefined;
   #storeFile: string | undefined;
   #hasStore = false;
@@ -325,7 +333,23 @@ class ContextRuntime implements ToolHost {
     this.#mainRun = ctx.agent.kind === "main";
   }
 
+  /**
+   * Drop the manual display on the first assistant message of a main run,
+   * before its tool calls execute, and let native estimation resume. An
+   * aborted, failed, or usage-free response still ends the projection: keeping
+   * it would misattribute later estimates to the frozen manual number.
+   * Subagent and side requests never append an assistant message to this
+   * session's main run.
+   */
+  onMessageEnd(message: AgentMessage): void {
+    if (!this.#mainRun || message.role !== "assistant") return;
+    this.#meter.clear();
+  }
+
   onAgentEnd(): void {
+    // Also covers a main run that ended without any assistant message (an
+    // abort or a failure before the response started); clear() is idempotent.
+    if (this.#mainRun) this.#meter.clear();
     this.#mainRun = false;
   }
 
@@ -335,6 +359,7 @@ class ContextRuntime implements ToolHost {
 
   activate(ctx: ExtensionContext, previousSessionFile: string | undefined): void {
     this.#mainRun = false;
+    this.#meter.clear();
     const file = ctx.sessionManager.getSessionFile();
     if (previousSessionFile === undefined && this.#hasStore && file === this.#storeFile) {
       applySessionSettings(this.#pi, ctx.cwd);
@@ -390,6 +415,7 @@ class ContextRuntime implements ToolHost {
   }
 
   invalidate(): void {
+    this.#meter.clear();
     this.#settlePendingBatches();
     this.#generation += 1;
     this.#mainRun = false;
@@ -401,6 +427,7 @@ class ContextRuntime implements ToolHost {
   }
 
   shutdown(): void {
+    this.#meter.clear();
     this.#settlePendingBatches();
     this.#generation += 1;
     this.#mainRun = false;
@@ -465,6 +492,53 @@ class ContextRuntime implements ToolHost {
       applyView(state, view);
     }
     return { entries, events, ops, state };
+  }
+
+  /**
+   * Rebuild the displayed context once from saved summaries and persist the
+   * selection for the next real request. Nothing is sent and nothing is
+   * compacted: the host keeps the raw branch, and the next prompt projects
+   * through it. The input hook only routes the interactive main session here,
+   * and only while idle, because a checkpoint describes one live request.
+   */
+  rebuild(ctx: ExtensionContext): void {
+    if (!ctx.isIdle()) {
+      ctx.ui?.notify?.(prompts.compactBusy, "warning");
+      return;
+    }
+    try {
+      const entries = readableBranch(ctx);
+      const events = history(entries);
+      const ops = this.#load(ctx, events);
+      const state = restore(events, ops);
+      const config = readViewConfig();
+      const model = modelIdentity(ctx);
+      const window = modelWindow(ctx);
+      const session = this.#meter.session(this.#pi, ctx);
+      const view = prepareView(
+        state,
+        events,
+        ops,
+        this.#viewFor(),
+        {
+          model,
+          now: Date.now(),
+          inputBudget: inputBudget(ctx, config, window),
+          // Manual selection ignores this; `state.tokens` is the last real
+          // provider usage from the branch, never the displayed projection.
+          estimatedTokens: state.tokens,
+          manual: true,
+        },
+        config,
+      );
+      const estimated = estimateContext(session, entries, events, state);
+      this.#saveView(view, events);
+      this.#meter.show(session, estimated, prompts.rebuilt(estimated, window));
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      this.#pi.logger.error(`memory: context rebuild failed: ${detail}`);
+      ctx.ui?.notify?.(prompts.rebuildFailed(detail), "error");
+    }
   }
 
   #viewFor(): ViewCheckpoint | undefined {
@@ -718,9 +792,18 @@ export default function memoryContextExtension(pi: ExtensionAPI): void {
   pi.on("session_before_compact", () => ({ cancel: true }));
 
   pi.on("input", (event, ctx) => {
-    if (event.source !== "interactive" || !ctx.hasUI) return undefined;
-    if (nativeCompactionCommand(event.text) === undefined) return undefined;
-    ctx.ui?.notify?.(prompts.blocked, "warning");
+    // `interactive` is only emitted by the TUI input controller; subagent and
+    // headless runs keep the host path (native compaction stays cancelled).
+    if (event.source !== "interactive" || !ctx.hasUI || ctx.agent.kind !== "main") {
+      return undefined;
+    }
+    const command = nativeCompactionCommand(event.text);
+    if (command === undefined) return undefined;
+    if (command === "compact" && event.text.trim() === "/compact") {
+      runtime.rebuild(ctx);
+    } else {
+      ctx.ui?.notify?.(prompts.blocked, "warning");
+    }
     return { handled: true };
   });
 
@@ -730,6 +813,10 @@ export default function memoryContextExtension(pi: ExtensionAPI): void {
 
   pi.on("agent_end", () => {
     runtime.onAgentEnd();
+  });
+
+  pi.on("message_end", (event) => {
+    runtime.onMessageEnd(event.message);
   });
 
   pi.on("turn_end", (_event, ctx) => {

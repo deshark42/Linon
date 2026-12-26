@@ -29,7 +29,14 @@ export const prompts = {
   target: 'A node ("n0-1"), step ("s5"), inclusive range ("s5-9"), or gap ("g5" follows s4, "g0" precedes s0).',
   keyword: 'The exact text to find. Matching is case-sensitive.',
   page: 'Page number, starting at 1. Each page contains up to 10 matches.',
-  blocked: 'Native context compaction is disabled. Use ctx_note to save summaries.',
+  compactBusy: 'Wait for the current response to finish, then run /compact again.',
+  rebuilt: (tokens: number, window: number): string => {
+    const used = tokens.toLocaleString('en-US');
+    const total = window > 0 ? ` of ${window.toLocaleString('en-US')}` : '';
+    return `Context rebuilt. Estimated usage is ${used}${total} tokens.`;
+  },
+  rebuildFailed: (detail: string): string => `Could not rebuild context. ${detail}`,
+  blocked: 'Native context compaction is disabled. Run /compact without arguments to rebuild from saved summaries, or /handoff --local to export the session.',
   success: (id: string): string => `Saved summary ${id}.`,
   revised: (id: string): string => `Updated summary ${id}.`,
   error: (detail: string): string => `Context error: ${detail}`,
