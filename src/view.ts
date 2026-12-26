@@ -1,10 +1,13 @@
 import { pendingMerges, status } from './core.ts';
 import type { HistoryEvent, Operation, Reminder, State, SummaryNode } from './core.ts';
+import { selectOriginals, type RetentionMeter } from './retention.ts';
 
 /** How much raw history and how many summary nodes to display. */
 export type ViewConfig = {
-  /** Completed Steps to keep verbatim, shared by uncovered and recently summarized Steps. */
-  recentSteps: number;
+  /** Extra tokens allowed for replacing visible leaf summaries with originals. */
+  extraOriginalTokens: number;
+  /** Completed Steps after which a leaf original expires from selection. */
+  retentionHorizon: number;
   /** Soft budget for visible leaf and parent summaries. */
   visibleSummaries: number;
   /** Completed Steps between leaf-summary reminders. */
@@ -16,7 +19,8 @@ export type ViewConfig = {
 };
 
 export const defaultConfig: ViewConfig = {
-  recentSteps: 50,
+  extraOriginalTokens: 8_000,
+  retentionHorizon: 100,
   visibleSummaries: 96,
   reminderSteps: 25,
   thresholdRatio: 0.75,
@@ -154,6 +158,14 @@ function materialize(
 
 function cover(state: State, rangeEnd: number, budget: number): SummaryNode[] {
   if (rangeEnd <= 0 || budget <= 0) return [];
+  // Every leaf fits the soft budget, so no parent can improve the cover.
+  if (rangeEnd <= budget) {
+    const visible: SummaryNode[] = [];
+    for (let index = 0; index < rangeEnd; index += 1) {
+      visible.push(state.nodes.get(`n${index}`)!);
+    }
+    return visible;
+  }
   const roots = coverRoots(rangeEnd);
   const choose = (alpha: number): CoverNode[] => {
     const selected: CoverNode[] = [];
@@ -194,46 +206,25 @@ function cover(state: State, rangeEnd: number, budget: number): SummaryNode[] {
 }
 
 /**
- * Choose summary nodes for Steps before the raw-retention boundary.
+ * Choose summary nodes to display.
  *
- * Steps `0..completedSteps-1` are considered. All uncovered Steps stay raw even
- * over budget; then whole leaves are kept raw backwards while the remaining
- * budget allows. The earlier leaves are covered with OptMem's cover.
+ * The cover spans every generated leaf and leaves uncovered Steps raw. The
+ * retention policy then chooses which visible leaf originals stay raw, and
+ * those leaf summaries are removed from the same cover once.
  */
 export function selectVisible(
   state: State,
   completedSteps: number,
   config: ViewConfig,
+  meter: RetentionMeter,
+  previous?: ViewCheckpoint,
 ): SummaryNode[] {
   if (completedSteps <= 0 || state.nextLeaf <= 0) return [];
 
-  const last = state.nodes.get(`n${state.nextLeaf - 1}`)!;
-  const coveredEnd = last.end + 1;
-  const uncovered = Math.max(0, completedSteps - coveredEnd);
-  let remaining = Math.max(0, config.recentSteps - uncovered);
-
-  // Cut is the first leaf whose summary is displayed; leaves at and after it
-  // stay raw. A leaf that does not fit is summarized whole, never truncated.
-  let cut = state.nextLeaf;
-  for (let index = state.nextLeaf - 1; index >= 0; index -= 1) {
-    const leaf = state.nodes.get(`n${index}`)!;
-    const width = leaf.end - leaf.start + 1;
-    if (width > remaining) break;
-    remaining -= width;
-    cut = index;
-  }
-  if (cut === 0) return [];
-
-  const budget = config.visibleSummaries;
-  if (cut <= budget) {
-    const visible: SummaryNode[] = [];
-    for (let index = 0; index < cut; index += 1) {
-      visible.push(state.nodes.get(`n${index}`)!);
-    }
-    return visible;
-  }
-
-  return cover(state, cut, budget);
+  const base = cover(state, state.nextLeaf, config.visibleSummaries);
+  const originals = selectOriginals(base, completedSteps, config, meter, previous);
+  if (originals.size === 0) return base;
+  return base.filter((node) => !originals.has(node.id));
 }
 
 function completedStepCount(events: readonly HistoryEvent[]): number {
@@ -367,6 +358,7 @@ export function prepareView(
     manual?: boolean;
   },
   config: ViewConfig,
+  meter: RetentionMeter,
 ): ViewCheckpoint {
   const completedSteps = completedStepCount(events);
   const threshold = adjustmentThreshold(request.inputBudget, config);
@@ -447,7 +439,13 @@ export function prepareView(
   }
 
   if (reason !== undefined) {
-    const selected = selectVisible(state, completedSteps, config);
+    const selected = selectVisible(
+      state,
+      completedSteps,
+      config,
+      meter,
+      reusable ? previous : undefined,
+    );
     const visible = displayedNodes(selected, reusable ? previous : undefined);
 
     awaitingUsage = true;

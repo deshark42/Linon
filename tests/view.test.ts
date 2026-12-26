@@ -9,9 +9,10 @@ import {
   type ViewConfig,
 } from '../src/view.ts';
 import type { HistoryEvent, Operation, State, SummaryNode } from '../src/core.ts';
+import type { RetentionMeter } from '../src/retention.ts';
 
 const HOUR = 3_600_000;
-const TIGHT = { recentSteps: 0 };
+const TIGHT = { extraOriginalTokens: 0 };
 
 function firstLeafIndex(id: string): number {
   return Number(id.slice(1).split('-')[0]);
@@ -80,6 +81,46 @@ const ids = (nodes: readonly SummaryNode[]): string[] => nodes.map((node) => nod
 const config = (overrides: Partial<ViewConfig> = {}): ViewConfig => ({ ...defaultConfig, ...overrides });
 
 const totalSteps = (widths: readonly number[]): number => widths.reduce((sum, width) => sum + width, 0);
+
+const DEFAULT_STEP_TOKENS = 100;
+
+type MeterOptions = {
+  tokens?: Readonly<Record<number, number>>;
+  summaries?: Readonly<Record<string, number>>;
+  gaps?: Readonly<Record<number, number>>;
+  defaultTokens?: number;
+  defaultSummary?: number;
+  marker?: number;
+};
+
+function createMeter(options: MeterOptions = {}): RetentionMeter & {
+  calls: { step: number; summary: number };
+} {
+  const calls = { step: 0, summary: 0 };
+  const {
+    tokens = {},
+    summaries = {},
+    gaps = {},
+    defaultTokens = DEFAULT_STEP_TOKENS,
+    defaultSummary = 0,
+    marker = 0,
+  } = options;
+  return {
+    calls,
+    step(step, includeGap) {
+      calls.step += 1;
+      return {
+        tokens: tokens[step] ?? defaultTokens,
+        marker,
+        gap: includeGap ? gaps[step] ?? 0 : 0,
+      };
+    },
+    summary(node) {
+      calls.summary += 1;
+      return summaries[node.id] ?? defaultSummary;
+    },
+  };
+}
 
 type Request = {
   model: string;
@@ -181,9 +222,10 @@ function run(
   previous: ViewCheckpoint | undefined,
   overrides: Partial<Request> = {},
   viewConfig: ViewConfig = config(TIGHT),
+  meter: RetentionMeter = createMeter(),
 ): { state: State; view: ViewCheckpoint } {
   const state = stateFrom(ops, events);
-  const view = prepareView(state, events, ops, previous, request(overrides), viewConfig);
+  const view = prepareView(state, events, ops, previous, request(overrides), viewConfig, meter);
   return { state, view };
 }
 
@@ -205,66 +247,31 @@ describe('adjustmentThreshold', () => {
 });
 
 describe('selectVisible', () => {
-  test('returns no summaries when every step is unsummarized', () => {
-    expect(selectVisible(stateOf([], 120), 120, defaultConfig)).toEqual([]);
+  test('returns nothing without generated summaries', () => {
+    const meter = createMeter();
+    expect(selectVisible(stateOf([], 5), 5, config(), meter)).toEqual([]);
+    expect(meter.calls).toEqual({ step: 0, summary: 0 });
   });
 
-  test('shows earlier leaf summaries while unsummarized steps stay over budget', () => {
-    const nodes = complete(buildLeaves([10, 10, 10, 10, 10]));
-    const state = stateOf(nodes, 110);
-    expect(ids(selectVisible(state, 110, defaultConfig))).toEqual(['n0', 'n1', 'n2', 'n3', 'n4']);
-  });
-
-  test('measures retention in Step numbers, not leaf ordinals', () => {
-    const nodes = buildLeaves([7, 11, 13]);
-    const state = stateOf(nodes, 40);
-    expect(ids(selectVisible(state, 40, config({ recentSteps: 22 })))).toEqual(['n0', 'n1']);
-  });
-
-  test('counts unsummarized steps against the recent-step budget', () => {
-    const widths = [10, 10, 10, 10, 10, 5];
-    const nodes = buildLeaves(widths);
-    const state = stateOf(nodes.slice(0, 5), totalSteps(widths));
-    expect(ids(selectVisible(state, totalSteps(widths), defaultConfig))).toEqual(['n0']);
-  });
-
-  test('keeps the most recent whole leaves that fit the remaining budget', () => {
-    const widths = [10, 10, 10, 10, 10, 5];
-    const state = stateOf(buildLeaves(widths).slice(0, 5), totalSteps(widths));
-    expect(
-      ids(selectVisible(state, totalSteps(widths), config({ recentSteps: 30 }))),
-    ).toEqual(['n0', 'n1', 'n2']);
-  });
-
-  test('does not split a leaf that no longer fits', () => {
-    const state = stateOf(buildLeaves([40]), 65);
-    expect(ids(selectVisible(state, 65, defaultConfig))).toEqual(['n0']);
-  });
-
-  test('retains exactly the recent-step budget when a leaf ends on the boundary', () => {
-    const widths = [10, 10, 10, 30];
-    const state = stateOf(buildLeaves(widths).slice(0, 3), totalSteps(widths));
-    expect(ids(selectVisible(state, totalSteps(widths), defaultConfig))).toEqual(['n0']);
-  });
-
-  test('covers only leaves before the raw retention boundary', () => {
-    const widths = [10, 10, 10, 10, 10, 10, 10, 15];
-    const summaryNodes = complete(buildLeaves(widths));
-    const state = stateOf(summaryNodes, 110);
-    expect(ids(selectVisible(state, 110, defaultConfig))).toEqual([
+  test('covers every generated leaf before choosing originals', () => {
+    const nodes = complete(buildLeaves(Array(8).fill(1)));
+    const state = stateOf(nodes, 8);
+    expect(ids(selectVisible(state, 8, config(TIGHT), createMeter()))).toEqual([
       'n0',
       'n1',
       'n2',
       'n3',
       'n4',
       'n5',
+      'n6',
+      'n7',
     ]);
   });
 
-  test('shows every leaf when the leaf count fits the summary budget', () => {
-    const nodes = complete(buildLeaves([1, 1, 1, 1]));
+  test('shows every leaf as a summary when originals exceed the budget', () => {
+    const nodes = complete(buildLeaves(Array(4).fill(1)));
     const state = stateOf(nodes, 4);
-    expect(ids(selectVisible(state, 4, config({ recentSteps: 0 })))).toEqual([
+    expect(ids(selectVisible(state, 4, config(TIGHT), createMeter()))).toEqual([
       'n0',
       'n1',
       'n2',
@@ -272,37 +279,65 @@ describe('selectVisible', () => {
     ]);
   });
 
+  test('keeps every leaf raw when the budget allows it', () => {
+    const nodes = complete(buildLeaves(Array(4).fill(1)));
+    const state = stateOf(nodes, 4);
+    const meter = createMeter({ defaultSummary: 1 });
+    expect(
+      ids(selectVisible(state, 4, config({ extraOriginalTokens: 1_000 }), meter)),
+    ).toEqual([]);
+  });
+
+  test('mixes originals and summaries chronologically', () => {
+    const nodes = complete(buildLeaves([1, 1, 1, 1, 1]));
+    const state = stateOf(nodes, 5);
+    const meter = createMeter({
+      tokens: { 0: 25, 2: 25, 4: 25, 1: 1_000, 3: 1_000 },
+      summaries: { n1: 10, n3: 10 },
+    });
+    expect(
+      ids(selectVisible(state, 5, config({ extraOriginalTokens: 1_980 }), meter)),
+    ).toEqual(['n0', 'n2', 'n4']);
+  });
+
   test('picks whole subtrees for an even cover budget', () => {
     const nodes = complete(buildLeaves(Array(16).fill(1)));
     const state = stateOf(nodes, 16);
-    expect(ids(selectVisible(state, 16, config({ recentSteps: 0, visibleSummaries: 8 })))).toEqual([
-      'n0-3',
-      'n4-7',
-      'n8-9',
-      'n10-11',
-      'n12',
-      'n13',
-      'n14',
-      'n15',
-    ]);
+    expect(
+      ids(
+        selectVisible(
+          state,
+          16,
+          config({ visibleSummaries: 8, extraOriginalTokens: 0 }),
+          createMeter(),
+        ),
+      ),
+    ).toEqual(['n0-3', 'n4-7', 'n8-9', 'n10-11', 'n12', 'n13', 'n14', 'n15']);
   });
 
-  test('spends spare summary slots on the most recent parents', () => {
+  test('spends spare summary slots on the most recent logical parents', () => {
     const nodes = complete(buildLeaves(Array(32).fill(1)));
     const state = stateOf(nodes, 32);
     expect(
-      ids(selectVisible(state, 32, config({ recentSteps: 0, visibleSummaries: 4 }))),
+      ids(
+        selectVisible(
+          state,
+          32,
+          config({ visibleSummaries: 4, extraOriginalTokens: 0 }),
+          createMeter(),
+        ),
+      ),
     ).toEqual(['n0-15', 'n16-23', 'n24-27', 'n28-31']);
   });
 
-  test('covers the earlier leaves while the newest leaves stay as originals', () => {
-    const widths = [1, 2, 3, 4, 1, 2, 3, 4, 1, 2, 3, 4, 1, 2, 3, 4, 8, 10, ...Array(32).fill(1)];
-    const nodes = complete(buildLeaves(widths).slice(0, 18));
-    const steps = totalSteps(widths);
-    const state = stateOf(nodes, steps);
-    expect(
-      ids(selectVisible(state, steps, config({ recentSteps: 50, visibleSummaries: 8 }))),
-    ).toEqual(['n0-3', 'n4-7', 'n8-9', 'n10-11', 'n12', 'n13', 'n14', 'n15']);
+  test('keeps a selected parent and never its descendants', () => {
+    const nodes = complete(buildLeaves([1, 1]));
+    const state = stateOf(nodes, 2);
+    const meter = createMeter({ defaultSummary: 1 });
+    expect(ids(selectVisible(state, 2, config({ visibleSummaries: 1 }), meter))).toEqual([
+      'n0-1',
+    ]);
+    expect(meter.calls.step).toBe(0);
   });
 
   test('expands a missing selected parent after choosing the cover', () => {
@@ -313,7 +348,12 @@ describe('selectVisible', () => {
       ),
       8,
     );
-    const selected = selectVisible(state, 8, config({ recentSteps: 0, visibleSummaries: 3 }));
+    const selected = selectVisible(
+      state,
+      8,
+      config({ visibleSummaries: 3, extraOriginalTokens: 0 }),
+      createMeter(),
+    );
     expect(ids(selected)).toEqual(['n0-3', 'n4-5', 'n6', 'n7']);
   });
 
@@ -323,7 +363,12 @@ describe('selectVisible', () => {
       nodes.filter((node) => node.id !== 'n0-3' && node.id !== 'n0-7'),
       8,
     );
-    const selected = selectVisible(state, 8, config({ recentSteps: 0, visibleSummaries: 3 }));
+    const selected = selectVisible(
+      state,
+      8,
+      config({ visibleSummaries: 3, extraOriginalTokens: 0 }),
+      createMeter(),
+    );
     expect(ids(selected)).toEqual(['n0-1', 'n2-3', 'n4-5', 'n6-7']);
   });
 
@@ -339,7 +384,12 @@ describe('selectVisible', () => {
       children: ['n2', 'n3'],
     });
     const state = stateOf(partial, 4);
-    const selected = selectVisible(state, 4, config({ recentSteps: 0, visibleSummaries: 1 }));
+    const selected = selectVisible(
+      state,
+      4,
+      config({ visibleSummaries: 1, extraOriginalTokens: 0 }),
+      createMeter(),
+    );
     expect(ids(selected)).toEqual(['n0', 'n1', 'n2-3']);
   });
 
@@ -347,7 +397,14 @@ describe('selectVisible', () => {
     const nodes = complete(buildLeaves(Array(8).fill(1)));
     const state = stateOf(nodes, 8);
     expect(
-      ids(selectVisible(state, 8, config({ recentSteps: 0, visibleSummaries: 3 }))),
+      ids(
+        selectVisible(
+          state,
+          8,
+          config({ visibleSummaries: 3, extraOriginalTokens: 0 }),
+          createMeter(),
+        ),
+      ),
     ).toEqual(['n0-3', 'n4-5', 'n6-7']);
   });
 });
@@ -370,6 +427,90 @@ describe('prepareView', () => {
     expect(second.view.rebuiltBy).toBe('initial');
     expect(ids(second.state.visible)).toEqual(['n0']);
     expect(second.state.visible[0]!.summary).toBe('summary n0');
+  });
+
+  test('reuses selected originals without measuring them again', () => {
+    const events = timeline(3);
+    const ops = [leafOp('n0', 0, 0), leafOp('n1', 1, 1), leafOp('n2', 2, 2)];
+    const firstMeter = createMeter({ summaries: { n0: 10, n1: 10, n2: 10 } });
+    const first = run(
+      ops,
+      events,
+      undefined,
+      {},
+      config({ extraOriginalTokens: 90 }),
+      firstMeter,
+    );
+    expect(ids(first.state.visible)).toEqual(['n0', 'n1']);
+
+    const later = createMeter();
+    const reused = run(
+      ops,
+      events,
+      first.view,
+      {},
+      config({ extraOriginalTokens: 1_000_000, retentionHorizon: 2 }),
+      later,
+    );
+    expect(reused.view.rebuiltBy).toBe('initial');
+    expect(ids(reused.state.visible)).toEqual(['n0', 'n1']);
+    expect(later.calls).toEqual({ step: 0, summary: 0 });
+  });
+
+  test('does not reopen collapsed summaries when a manual rebuild raises the budget', () => {
+    const events = timeline(3);
+    const ops = [leafOp('n0', 0, 0), leafOp('n1', 1, 1), leafOp('n2', 2, 2)];
+    const first = run(
+      ops,
+      events,
+      undefined,
+      {},
+      config({ extraOriginalTokens: 90 }),
+      createMeter({ summaries: { n0: 10, n1: 10, n2: 10 } }),
+    );
+    const manual = run(
+      ops,
+      events,
+      first.view,
+      { now: 1_000, manual: true },
+      config({ extraOriginalTokens: 1_000_000 }),
+      createMeter(),
+    );
+    expect(manual.view.rebuiltBy).toBe('manual');
+    expect(ids(manual.state.visible)).toEqual(['n0', 'n1']);
+  });
+
+  test('chooses the same originals for a manual and an automatic rebuild', () => {
+    const events = timeline(40);
+    const first = run([], events, undefined);
+    const leaves = [
+      leafOp('n0', 0, 0),
+      leafOp('n1', 1, 1),
+      leafOp('n2', 2, 2),
+      leafOp('n3', 3, 3),
+    ];
+    const viewConfig = config({ extraOriginalTokens: 160 });
+    const summaries = { n0: 20, n1: 20, n2: 20, n3: 20 };
+    const auto = run(
+      leaves,
+      events,
+      first.view,
+      { model: 'provider/other', now: 1_000 },
+      viewConfig,
+      createMeter({ summaries }),
+    );
+    const manual = run(
+      leaves,
+      events,
+      first.view,
+      { now: 1_000, manual: true },
+      viewConfig,
+      createMeter({ summaries }),
+    );
+    expect(auto.view.rebuiltBy).toBe('model');
+    expect(manual.view.rebuiltBy).toBe('manual');
+    expect(ids(auto.state.visible)).toEqual(['n0', 'n1']);
+    expect(ids(manual.state.visible)).toEqual(ids(auto.state.visible));
   });
 
   test('keeps a previous display loadable through JSON', () => {

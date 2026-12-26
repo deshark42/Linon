@@ -261,9 +261,14 @@ function recordingUi(notices: { message: string; type?: "info" | "warning" | "er
   } as unknown as ExtensionUIContext;
 }
 
-const reply = (text: string, input?: number): ScriptedReply => ({
+const reply = (
+  text: string,
+  usage?: number | { input?: number; output?: number },
+): ScriptedReply => ({
   items: [{ type: "text", text }],
-  ...(input === undefined ? {} : { usage: { input } }),
+  ...(usage === undefined
+    ? {}
+    : { usage: typeof usage === "number" ? { input: usage } : usage }),
 });
 
 const calls = (
@@ -275,6 +280,26 @@ const calls = (
     arguments: invocation.arguments ?? {},
   })),
 });
+
+const withEnv = async <T>(
+  values: Record<string, string | undefined>,
+  run: () => Promise<T>,
+): Promise<T> => {
+  const previous = new Map<string, string | undefined>();
+  for (const [key, value] of Object.entries(values)) {
+    previous.set(key, process.env[key]);
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
+  try {
+    return await run();
+  } finally {
+    for (const [key, value] of previous) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+};
 
 describe("omp extension", () => {
   test(
@@ -557,13 +582,13 @@ describe("omp extension", () => {
   test(
     "rebuilds only after a successful compression under usage pressure",
     async () => {
-      const previousSteps = process.env.OMP_CONTEXT_RECENT_STEPS;
+      const previousOriginals = process.env.OMP_CONTEXT_EXTRA_ORIGINAL_TOKENS;
       const previousTokens = process.env.OMP_CONTEXT_THRESHOLD_TOKENS;
-      process.env.OMP_CONTEXT_RECENT_STEPS = "0";
+      process.env.OMP_CONTEXT_EXTRA_ORIGINAL_TOKENS = "0";
       process.env.OMP_CONTEXT_THRESHOLD_TOKENS = "1";
       try {
         const { session, server } = await startHarness([
-          reply("reply zero", 200_000),
+          reply("reply zero", { input: 200_000, output: 5_000 }),
           reply("reply one", 200_000),
           calls({ name: "ctx_note", arguments: { source: "s99", summary: "bad" } }),
           calls({ name: "ctx_note", arguments: { source: "s0", summary: "leaf zero" } }),
@@ -600,8 +625,11 @@ describe("omp extension", () => {
         expect(markerIds(server, 4)).not.toContain(0);
         expect(rebuilt).toContain("[n0 | s0]");
       } finally {
-        if (previousSteps === undefined) delete process.env.OMP_CONTEXT_RECENT_STEPS;
-        else process.env.OMP_CONTEXT_RECENT_STEPS = previousSteps;
+        if (previousOriginals === undefined) {
+          delete process.env.OMP_CONTEXT_EXTRA_ORIGINAL_TOKENS;
+        } else {
+          process.env.OMP_CONTEXT_EXTRA_ORIGINAL_TOKENS = previousOriginals;
+        }
         if (previousTokens === undefined) delete process.env.OMP_CONTEXT_THRESHOLD_TOKENS;
         else process.env.OMP_CONTEXT_THRESHOLD_TOKENS = previousTokens;
       }
@@ -612,15 +640,17 @@ describe("omp extension", () => {
   test(
     "rebuilds on a model switch but not on a same-model resume",
     async () => {
-      const previousSteps = process.env.OMP_CONTEXT_RECENT_STEPS;
-      process.env.OMP_CONTEXT_RECENT_STEPS = "0";
+      const previousOriginals = process.env.OMP_CONTEXT_EXTRA_ORIGINAL_TOKENS;
+      process.env.OMP_CONTEXT_EXTRA_ORIGINAL_TOKENS = "0";
       try {
+        const alpha = `alpha reply ${Array.from({ length: 300 }, (_, index) => `alpha${index}`).join(" ")}`;
         const first = await startHarness([
           {
             items: [
               { type: "reasoning", encrypted: "enc-switch" },
-              { type: "text", text: "alpha reply" },
+              { type: "text", text: alpha },
             ],
+            usage: { output: 5_000 },
           },
           calls({ name: "ctx_note", arguments: { source: "s0", summary: "switch summary" } }),
           reply("bravo reply"),
@@ -677,8 +707,11 @@ describe("omp extension", () => {
         expect(markerIds(switched.server, 0)).toEqual([1, 2, 3, 4]);
         await switched.dispose();
       } finally {
-        if (previousSteps === undefined) delete process.env.OMP_CONTEXT_RECENT_STEPS;
-        else process.env.OMP_CONTEXT_RECENT_STEPS = previousSteps;
+        if (previousOriginals === undefined) {
+          delete process.env.OMP_CONTEXT_EXTRA_ORIGINAL_TOKENS;
+        } else {
+          process.env.OMP_CONTEXT_EXTRA_ORIGINAL_TOKENS = previousOriginals;
+        }
       }
     },
     60_000,
@@ -689,15 +722,15 @@ describe("omp extension manual compaction", () => {
   test(
     "bare /compact rebuilds once and the next request follows it",
     async () => {
-      const previousSteps = process.env.OMP_CONTEXT_RECENT_STEPS;
-      process.env.OMP_CONTEXT_RECENT_STEPS = "0";
+      const previousOriginals = process.env.OMP_CONTEXT_EXTRA_ORIGINAL_TOKENS;
+      process.env.OMP_CONTEXT_EXTRA_ORIGINAL_TOKENS = "0";
       try {
         const ui: { message: string; type?: "info" | "warning" | "error" }[] = [];
         const notices: { level: "info" | "warning" | "error"; message: string }[] = [];
         const { session, manager, server } = await startHarness(
           [
             calls({ name: "ctx_status" }),
-            reply("alpha done", 180_000),
+            reply("alpha done", { input: 180_000, output: 5_000 }),
             calls({
               name: "ctx_note",
               arguments: { source: "s0-1", summary: "manual leaf" },
@@ -754,7 +787,7 @@ describe("omp extension manual compaction", () => {
         ).toHaveLength(1);
 
         // The saved selection wins over the changed policy on the next request.
-        process.env.OMP_CONTEXT_RECENT_STEPS = "50";
+        process.env.OMP_CONTEXT_EXTRA_ORIGINAL_TOKENS = "50";
         await session.prompt("delta");
         expect(server.requestCount).toBe(requests + 1);
         const next = serializedBody(server, requests);
@@ -780,7 +813,7 @@ describe("omp extension manual compaction", () => {
         expect(restoredUsage.tokens).toBe(120_000);
         expect(restoredBreakdown.usedTokens).toBe(120_000);
 
-        process.env.OMP_CONTEXT_RECENT_STEPS = "0";
+        process.env.OMP_CONTEXT_EXTRA_ORIGINAL_TOKENS = "0";
         const reissue = await runner.emitInput("/compact", undefined, "interactive");
         expect(reissue.handled).toBe(true);
         expect(server.requestCount).toBe(requests + 1);
@@ -791,8 +824,11 @@ describe("omp extension manual compaction", () => {
         expect(reissuedUsage.tokens).toBeLessThan(restoredUsage.tokens);
         expect(reissuedBreakdown.usedTokens).toBe(reissuedUsage.tokens);
       } finally {
-        if (previousSteps === undefined) delete process.env.OMP_CONTEXT_RECENT_STEPS;
-        else process.env.OMP_CONTEXT_RECENT_STEPS = previousSteps;
+        if (previousOriginals === undefined) {
+          delete process.env.OMP_CONTEXT_EXTRA_ORIGINAL_TOKENS;
+        } else {
+          process.env.OMP_CONTEXT_EXTRA_ORIGINAL_TOKENS = previousOriginals;
+        }
       }
     },
     60_000,
@@ -927,13 +963,13 @@ describe("omp extension manual compaction", () => {
   test(
     "a rebuilt selection survives a session restart",
     async () => {
-      const previousSteps = process.env.OMP_CONTEXT_RECENT_STEPS;
-      process.env.OMP_CONTEXT_RECENT_STEPS = "0";
+      const previousOriginals = process.env.OMP_CONTEXT_EXTRA_ORIGINAL_TOKENS;
+      process.env.OMP_CONTEXT_EXTRA_ORIGINAL_TOKENS = "0";
       try {
         const first = await startHarness(
           [
             calls({ name: "ctx_status" }),
-            reply("alpha done"),
+            reply("alpha done", { input: 100, output: 5_000 }),
             calls({
               name: "ctx_note",
               arguments: { source: "s0-1", summary: "restart leaf" },
@@ -956,7 +992,9 @@ describe("omp extension manual compaction", () => {
         if (sessionFile === undefined) throw new Error("session file missing");
         await first.session.dispose();
 
-        const resumed = await startHarness([reply("resume done")], {
+        // A larger budget after loading must still follow the saved selection.
+        process.env.OMP_CONTEXT_EXTRA_ORIGINAL_TOKENS = "1000000";
+        const resumed = await startHarness([reply("resume done"), reply("again done")], {
           dir: first.dir,
           sessionFile,
           mode: "tui",
@@ -975,11 +1013,357 @@ describe("omp extension manual compaction", () => {
         expect(resumedInput).not.toContain(JSON.stringify(statusOutput).slice(1, -1));
         expect(count(body, "[n0 | s0-1]")).toBe(1);
         expect(markerIds(resumed.server, 0).filter((id) => id <= 1)).toEqual([]);
+
+        // A model switch forces a rebuild from the saved summaries, but the
+        // already collapsed leaf is not restored by the larger budget.
+        await resumed.session.setModel(scriptedVariantModel(resumed.server.url));
+        await resumed.session.prompt("again");
+        expect(resumed.server.requestCount).toBe(2);
+        const rebuilt = serializedBody(resumed.server, 1);
+        expect(rebuilt).toContain("[n0 | s0-1]\\n\\nrestart leaf");
+        expect(rebuilt).toContain("manual done");
+        expect(rebuilt).not.toContain("alpha done");
+        expect(count(rebuilt, "[n0 | s0-1]")).toBe(1);
+        expect(markerIds(resumed.server, 1).filter((id) => id <= 1)).toEqual([]);
         await resumed.session.dispose();
       } finally {
-        if (previousSteps === undefined) delete process.env.OMP_CONTEXT_RECENT_STEPS;
-        else process.env.OMP_CONTEXT_RECENT_STEPS = previousSteps;
+        if (previousOriginals === undefined) {
+          delete process.env.OMP_CONTEXT_EXTRA_ORIGINAL_TOKENS;
+        } else {
+          process.env.OMP_CONTEXT_EXTRA_ORIGINAL_TOKENS = previousOriginals;
+        }
       }
+    },
+    60_000,
+  );
+});
+
+describe("omp extension original selections", () => {
+  test(
+    "keeps a noncontiguous set of cheap originals under the extra-token budget",
+    async () => {
+      await withEnv({ OMP_CONTEXT_EXTRA_ORIGINAL_TOKENS: "200" }, async () => {
+        const { session, server } = await startHarness(
+          [
+            reply("OLD_BIG_MARK", { input: 100, output: 5_000 }),
+            reply("OLD_SMALL_MARK", { input: 100, output: 1 }),
+            reply("NEW_BIG_MARK", { input: 100, output: 5_000 }),
+            reply("NEW_SMALL_MARK", { input: 100, output: 1 }),
+            calls(
+              { name: "ctx_note", arguments: { source: "s0", summary: "old big leaf" } },
+              { name: "ctx_note", arguments: { source: "s1", summary: "old small leaf" } },
+              { name: "ctx_note", arguments: { source: "s2", summary: "new big leaf" } },
+              { name: "ctx_note", arguments: { source: "s3", summary: "new small leaf" } },
+            ),
+            reply("noted"),
+            reply("final"),
+          ],
+          { mode: "tui", ui: recordingUi([]) },
+        );
+
+        await session.prompt("first");
+        await session.prompt("second");
+        await session.prompt("third");
+        await session.prompt("fourth");
+        await session.prompt("note them");
+        expect(server.requestCount).toBe(6);
+        const notes = toolResults(session).filter((result) => result.toolName === "ctx_note");
+        expect(notes.every((result) => result.isError !== true)).toBe(true);
+        expect(notes.map((result) => details(result).node)).toEqual(["n0", "n1", "n2", "n3"]);
+
+        const runner = session.extensionRunner;
+        if (runner === undefined) throw new Error("extension runner missing");
+        expect((await runner.emitInput("/compact", undefined, "interactive")).handled).toBe(true);
+        const requests = server.requestCount;
+
+        await session.prompt("after compact");
+        expect(server.requestCount).toBe(requests + 1);
+        const body = serializedBody(server, requests);
+        expect(body).not.toContain("OLD_BIG_MARK");
+        expect(body).not.toContain("NEW_BIG_MARK");
+        expect(count(body, "OLD_SMALL_MARK")).toBe(1);
+        expect(count(body, "NEW_SMALL_MARK")).toBe(1);
+        expect(body).toContain("[n0 | s0]\\n\\nold big leaf");
+        expect(body).toContain("[n2 | s2]\\n\\nnew big leaf");
+        expect(count(body, "[n0 | s0]")).toBe(1);
+        expect(count(body, "[n2 | s2]")).toBe(1);
+        const positions = [
+          body.indexOf("[n0 | s0]"),
+          body.indexOf("OLD_SMALL_MARK"),
+          body.indexOf("[n2 | s2]"),
+          body.indexOf("NEW_SMALL_MARK"),
+        ];
+        expect(positions.every((position) => position >= 0)).toBe(true);
+        expect(positions).toEqual([...positions].sort((left, right) => left - right));
+        expect(markerIds(server, requests).filter((id) => id <= 3)).toEqual([1, 3]);
+      });
+    },
+    60_000,
+  );
+
+  test(
+    "keeps a newer cheap reply when an older tool result is large",
+    async () => {
+      await withEnv({ OMP_CONTEXT_EXTRA_ORIGINAL_TOKENS: "100" }, async () => {
+        const big = `TOOL_RESULT_SECRET ${"q".repeat(20_000)}`;
+        const { session, server } = await startHarness(
+          [
+            calls({ name: "ctx_zoom", arguments: { target: "g0" } }),
+            reply("zoomed cheap", { input: 100, output: 1 }),
+            calls(
+              { name: "ctx_note", arguments: { source: "s0", summary: "large tool leaf" } },
+              { name: "ctx_note", arguments: { source: "s1", summary: "cheap reply leaf" } },
+            ),
+            reply("saved"),
+            reply("final"),
+          ],
+          { mode: "tui", ui: recordingUi([]) },
+        );
+
+        await session.prompt(big);
+        expect(server.requestCount).toBe(2);
+        await session.prompt("save them");
+        expect(server.requestCount).toBe(4);
+        expect(count(serializedBody(server, 2), "TOOL_RESULT_SECRET")).toBe(2);
+        const notes = toolResults(session).filter((result) => result.toolName === "ctx_note");
+        expect(notes.every((result) => result.isError !== true)).toBe(true);
+        expect(notes.map((result) => details(result).node)).toEqual(["n0", "n1"]);
+
+        const runner = session.extensionRunner;
+        if (runner === undefined) throw new Error("extension runner missing");
+        expect((await runner.emitInput("/compact", undefined, "interactive")).handled).toBe(true);
+        const requests = server.requestCount;
+
+        await session.prompt("after compact");
+        expect(server.requestCount).toBe(requests + 1);
+        const body = serializedBody(server, requests);
+        expect(body).toContain("[n0 | s0]\\n\\nlarge tool leaf");
+        expect(count(body, "TOOL_RESULT_SECRET")).toBe(1);
+        expect(count(body, "zoomed cheap")).toBe(1);
+        expect(count(body, "[n0 | s0]")).toBe(1);
+        expect(markerIds(server, requests).filter((id) => id <= 1)).toEqual([1]);
+      });
+    },
+    60_000,
+  );
+
+  test(
+    "prices reply originals from output usage, not their text length",
+    async () => {
+      await withEnv({ OMP_CONTEXT_EXTRA_ORIGINAL_TOKENS: "0" }, async () => {
+        const longText = `POST_USAGE_TEXT_MARK ${Array.from({ length: 400 }, (_, index) => `word${index}`).join(" ")}`;
+        const { session, server } = await startHarness(
+          [
+            reply(longText, { input: 100, output: 1 }),
+            reply("POST_USAGE_COST_MARK", { input: 100, output: 5_000 }),
+            calls(
+              { name: "ctx_note", arguments: { source: "s0", summary: "tiny cost leaf" } },
+              { name: "ctx_note", arguments: { source: "s1", summary: "large cost leaf" } },
+            ),
+            reply("saved"),
+            reply("final"),
+          ],
+          { mode: "tui", ui: recordingUi([]) },
+        );
+
+        await session.prompt("first");
+        await session.prompt("second");
+        await session.prompt("save");
+        expect(server.requestCount).toBe(4);
+        const notes = toolResults(session).filter((result) => result.toolName === "ctx_note");
+        expect(notes.every((result) => result.isError !== true)).toBe(true);
+        expect(notes.map((result) => details(result).node)).toEqual(["n0", "n1"]);
+
+        const runner = session.extensionRunner;
+        if (runner === undefined) throw new Error("extension runner missing");
+        expect((await runner.emitInput("/compact", undefined, "interactive")).handled).toBe(true);
+        const requests = server.requestCount;
+
+        await session.prompt("after compact");
+        expect(server.requestCount).toBe(requests + 1);
+        const body = serializedBody(server, requests);
+        expect(count(body, "POST_USAGE_TEXT_MARK")).toBe(1);
+        expect(body).not.toContain("POST_USAGE_COST_MARK");
+        expect(body).toContain("[n1 | s1]\\n\\nlarge cost leaf");
+        expect(body).not.toContain("[n0 | s0]");
+        expect(markerIds(server, requests).filter((id) => id <= 1)).toEqual([0]);
+      });
+    },
+    60_000,
+  );
+
+  test(
+    "a manual rebuild keeps an already collapsed original collapsed",
+    async () => {
+      await withEnv({ OMP_CONTEXT_EXTRA_ORIGINAL_TOKENS: "0" }, async () => {
+        const { session, server } = await startHarness(
+          [
+            reply("BIG_ORIGINAL_MARK", { input: 100, output: 5_000 }),
+            reply("SMALL_ORIGINAL_MARK", { input: 100, output: 1 }),
+            reply("CHEAP_ORIGINAL_MARK", { input: 100, output: 1 }),
+            reply("SECOND_CHEAP_MARK", { input: 100, output: 1 }),
+            calls(
+              { name: "ctx_note", arguments: { source: "s0", summary: "big frozen leaf" } },
+              { name: "ctx_note", arguments: { source: "s1", summary: "small frozen leaf" } },
+              { name: "ctx_note", arguments: { source: "s2", summary: "cheap frozen leaf" } },
+              { name: "ctx_note", arguments: { source: "s3", summary: "second cheap frozen leaf" } },
+            ),
+            reply("noted"),
+            reply("LATE_CHEAP_MARK", { input: 100, output: 1 }),
+            calls({ name: "ctx_note", arguments: { source: "s4", summary: "late leaf" } }),
+            reply("late saved"),
+            reply("final"),
+          ],
+          { mode: "tui", ui: recordingUi([]) },
+        );
+
+        await session.prompt("first");
+        await session.prompt("second");
+        await session.prompt("third");
+        await session.prompt("fourth");
+        await session.prompt("note them");
+        expect(server.requestCount).toBe(6);
+        const firstNotes = toolResults(session).filter(
+          (result) => result.toolName === "ctx_note",
+        );
+        expect(firstNotes.every((result) => result.isError !== true)).toBe(true);
+        expect(firstNotes).toHaveLength(4);
+        const bigId = String(details(firstNotes[0]!).node);
+        const cheapId = String(details(firstNotes[2]!).node);
+
+        const runner = session.extensionRunner;
+        if (runner === undefined) throw new Error("extension runner missing");
+        expect((await runner.emitInput("/compact", undefined, "interactive")).handled).toBe(true);
+        let requests = server.requestCount;
+
+        await session.prompt("late");
+        expect(server.requestCount).toBe(requests + 1);
+        const collapsed = serializedBody(server, requests);
+        expect(collapsed).not.toContain("BIG_ORIGINAL_MARK");
+        expect(count(collapsed, "SMALL_ORIGINAL_MARK")).toBe(1);
+        expect(count(collapsed, "CHEAP_ORIGINAL_MARK")).toBe(1);
+        expect(count(collapsed, "SECOND_CHEAP_MARK")).toBe(1);
+        expect(collapsed).toContain(`[${bigId} | s0]\\n\\nbig frozen leaf`);
+        expect(collapsed).not.toContain(`[${cheapId} | s2]`);
+        expect(markerIds(server, requests).filter((id) => id <= 3)).toEqual([1, 2, 3]);
+
+        await session.prompt("save late");
+        expect(server.requestCount).toBe(requests + 3);
+        const notes = toolResults(session).filter((result) => result.toolName === "ctx_note");
+        expect(notes.every((result) => result.isError !== true)).toBe(true);
+        expect(notes).toHaveLength(5);
+        const lateId = String(details(notes[4]!).node);
+
+        process.env.OMP_CONTEXT_EXTRA_ORIGINAL_TOKENS = "1000000";
+        expect((await runner.emitInput("/compact", undefined, "interactive")).handled).toBe(true);
+        requests = server.requestCount;
+
+        await session.prompt("after compact");
+        expect(server.requestCount).toBe(requests + 1);
+        const body = serializedBody(server, requests);
+        expect(body).not.toContain("BIG_ORIGINAL_MARK");
+        expect(count(body, "SMALL_ORIGINAL_MARK")).toBe(1);
+        expect(count(body, "CHEAP_ORIGINAL_MARK")).toBe(1);
+        expect(count(body, "SECOND_CHEAP_MARK")).toBe(1);
+        expect(count(body, "LATE_CHEAP_MARK")).toBe(1);
+        expect(body).toContain(`[${bigId} | s0]\\n\\nbig frozen leaf`);
+        expect(count(body, `[${bigId} | s0]`)).toBe(1);
+        expect(body).not.toContain(`[${cheapId} | s2]`);
+        expect(body).not.toContain(`[${lateId} | s4]`);
+        expect(markerIds(server, requests).filter((id) => id <= 4)).toEqual([1, 2, 3, 4]);
+      });
+    },
+    60_000,
+  );
+
+  test(
+    "an automatic rebuild reselects from saved summaries and keeps collapsed originals collapsed",
+    async () => {
+      await withEnv(
+        {
+          OMP_CONTEXT_EXTRA_ORIGINAL_TOKENS: "0",
+          OMP_CONTEXT_THRESHOLD_TOKENS: "1",
+        },
+        async () => {
+          const pressureText = `PRESSURE_BIG_MARK ${Array.from({ length: 300 }, (_, index) => `pressure${index}`).join(" ")}`;
+          const { session, server } = await startHarness(
+            [
+              reply("AUTO_BIG_MARK", { input: 100, output: 5_000 }),
+              reply("AUTO_SMALL_MARK", { input: 100, output: 1 }),
+              reply("AUTO_CHEAP_MARK", { input: 100, output: 1 }),
+              reply("AUTO_CHEAP_TWO_MARK", { input: 100, output: 1 }),
+              calls(
+                { name: "ctx_note", arguments: { source: "s0", summary: "auto big leaf" } },
+                { name: "ctx_note", arguments: { source: "s1", summary: "auto small leaf" } },
+                { name: "ctx_note", arguments: { source: "s2", summary: "auto cheap leaf" } },
+                { name: "ctx_note", arguments: { source: "s3", summary: "auto cheap two leaf" } },
+              ),
+              reply("noted"),
+              reply(pressureText, { input: 200_000, output: 5_000 }),
+              calls(
+                { name: "ctx_note", arguments: { source: "s4-5", summary: "auto note leaf" } },
+                { name: "ctx_note", arguments: { source: "s6", summary: "pressure leaf" } },
+                { name: "ctx_note", arguments: { source: ["n0", "n1"], summary: "auto pair zero" } },
+                { name: "ctx_note", arguments: { source: ["n2", "n3"], summary: "auto pair two" } },
+                {
+                  name: "ctx_note",
+                  arguments: { source: ["n0-1", "n2-3"], summary: "auto parent zero" },
+                },
+                {
+                  name: "ctx_note",
+                  arguments: { source: ["n4", "n5"], summary: "auto pressure pair" },
+                },
+              ),
+              reply("after pressure"),
+            ],
+            { mode: "tui", ui: recordingUi([]) },
+          );
+
+          await session.prompt("first");
+          await session.prompt("second");
+          await session.prompt("third");
+          await session.prompt("fourth");
+          await session.prompt("note them");
+          expect(server.requestCount).toBe(6);
+
+          const runner = session.extensionRunner;
+          if (runner === undefined) throw new Error("extension runner missing");
+          expect((await runner.emitInput("/compact", undefined, "interactive")).handled).toBe(true);
+
+          process.env.OMP_CONTEXT_EXTRA_ORIGINAL_TOKENS = "50";
+          await session.prompt("pressure");
+          await session.prompt("note pressure");
+          expect(server.requestCount).toBe(9);
+          const notes = toolResults(session).filter((result) => result.toolName === "ctx_note");
+          expect(notes.every((result) => result.isError !== true)).toBe(true);
+          expect(notes).toHaveLength(10);
+          const nodeId = (id: string): string => {
+            const found = notes.find((result) => String(details(result).node) === id);
+            if (found === undefined) throw new Error(`missing node ${id}`);
+            return id;
+          };
+          const bigId = nodeId("n0");
+          const cheapId = nodeId("n2");
+          const noteId = nodeId("n4");
+          const pressureId = nodeId("n5");
+          const before = serializedBody(server, 7);
+          expect(before).toContain("PRESSURE_BIG_MARK");
+          expect(before).not.toContain(`[${pressureId} | s6]`);
+
+          const body = serializedBody(server, 8);
+          expect(body).not.toContain("AUTO_BIG_MARK");
+          expect(count(body, "AUTO_SMALL_MARK")).toBe(1);
+          expect(count(body, "AUTO_CHEAP_MARK")).toBe(1);
+          expect(count(body, "AUTO_CHEAP_TWO_MARK")).toBe(1);
+          expect(body).not.toContain("PRESSURE_BIG_MARK");
+          expect(body).toContain(`[${bigId} | s0]\\n\\nauto big leaf`);
+          expect(body).toContain(`[${noteId} | s4-5]\\n\\nauto note leaf`);
+          expect(body).toContain(`[${pressureId} | s6]\\n\\npressure leaf`);
+          expect(count(body, `[${bigId} | s0]`)).toBe(1);
+          expect(body).not.toContain(`[${cheapId} | s2]`);
+          expect(markerIds(server, 8).filter((id) => id <= 6)).toEqual([1, 2, 3]);
+        },
+      );
     },
     60_000,
   );

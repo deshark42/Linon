@@ -35,7 +35,7 @@ interface OwnedPlacement extends DatePlacement {
   entryId: string;
 }
 
-interface Collected {
+export interface HistorySnapshot {
   events: HistoryEvent[];
   rawByEntry: Map<string, AgentMessage[]>;
   controlIds: Set<string>;
@@ -55,7 +55,31 @@ interface TurnInfo {
 }
 
 export function history(entries: readonly SessionEntry[]): HistoryEvent[] {
-  return collect(entries).events;
+  return collectHistory(entries).events;
+}
+
+/**
+ * The projection of a branch before any view is applied: its events plus the
+ * raw message behind every event id, date/cwd controls included. A rebuild can
+ * hand this snapshot to both the retention meter and `project` instead of
+ * replaying the branch again.
+ */
+export function collectHistory(entries: readonly SessionEntry[]): HistorySnapshot {
+  return collect(entries);
+}
+
+/**
+ * Message `project` appends after a completed step. The retention meter prices
+ * the same message, so the marker text has one definition.
+ */
+export function stepMarkerMessage(step: number, timestamp: number): AgentMessage {
+  return {
+    role: 'developer',
+    content: `<step-end id="s${step}" />`,
+    attribution: 'agent',
+    synthetic: true,
+    timestamp,
+  };
 }
 
 /**
@@ -65,14 +89,16 @@ export function history(entries: readonly SessionEntry[]): HistoryEvent[] {
  * `prepareView`) and `state.reminders` the independent reminders to append.
  * Original messages are only ever dropped whole or passed through unchanged;
  * summaries, step-end markers and reminders are appended as new messages.
+ * `snapshot`, when given, must be the one `events` came from.
  */
 export function project(
   messages: AgentMessage[],
   events: readonly HistoryEvent[],
   state: State,
   entries: readonly SessionEntry[],
+  snapshot?: HistorySnapshot,
 ): AgentMessage[] {
-  const collected = collect(entries);
+  const collected = snapshot ?? collectHistory(entries);
   const expected = expectedMessages(collected, events);
   const skipped = collected.skipped;
   const nodes = [...state.visible].sort(
@@ -132,13 +158,7 @@ export function project(
     }
   };
   const flushStep = (step: number): void => {
-    output.push({
-      role: 'developer',
-      content: `<step-end id="s${step}" />`,
-      attribution: 'agent',
-      synthetic: true,
-      timestamp: now,
-    });
+    output.push(stepMarkerMessage(step, now));
     flushReminders(step);
   };
 
@@ -243,7 +263,7 @@ function eventCoverage(
   return coverage;
 }
 
-function collect(entries: readonly SessionEntry[]): Collected {
+function collect(entries: readonly SessionEntry[]): HistorySnapshot {
   const resetIndex = findLastIndex(entries, (entry) => entry.type === 'reset_boundary');
   const start = resetIndex + 1;
   const compactionIndex = findLastIndex(entries, (entry) => entry.type === 'compaction');
@@ -533,29 +553,34 @@ function datePlacements(entries: readonly SessionEntry[], start: number): OwnedP
   const placements: OwnedPlacement[] = [];
   for (let index = start; index < entries.length; index++) {
     const entry = entries[index]!;
-    if (entry.type !== 'custom' || entry.customType !== DATE_CWD_REMINDER_CUSTOM_TYPE) continue;
-    const data = entry.data;
-    if (!isRecord(data)) continue;
-    const { conversation, turn, reminder, placement, firstTurn, movedFrom } = data;
-    if (
-      typeof conversation !== 'string' ||
-      typeof turn !== 'string' ||
-      typeof reminder !== 'string' ||
-      (placement !== 'prefix' && placement !== 'control')
-    ) {
-      continue;
-    }
-    placements.push({
-      entryId: entry.id,
-      conversation,
-      turn,
-      reminder,
-      placement,
-      ...(typeof firstTurn === 'string' ? { firstTurn } : {}),
-      ...(typeof movedFrom === 'string' ? { movedFrom } : {}),
-    });
+    const placement = dateData(entry);
+    if (placement === undefined) continue;
+    placements.push({ entryId: entry.id, ...placement });
   }
   return placements;
+}
+
+function dateData(entry: SessionEntry): DatePlacement | undefined {
+  if (entry.type !== 'custom' || entry.customType !== DATE_CWD_REMINDER_CUSTOM_TYPE) return undefined;
+  const data = entry.data;
+  if (!isRecord(data)) return undefined;
+  const { conversation, turn, reminder, placement, firstTurn, movedFrom } = data;
+  if (
+    typeof conversation !== 'string' ||
+    typeof turn !== 'string' ||
+    typeof reminder !== 'string' ||
+    (placement !== 'prefix' && placement !== 'control')
+  ) {
+    return undefined;
+  }
+  return {
+    conversation,
+    turn,
+    reminder,
+    placement,
+    ...(typeof firstTurn === 'string' ? { firstTurn } : {}),
+    ...(typeof movedFrom === 'string' ? { movedFrom } : {}),
+  };
 }
 
 function turnKeys(
@@ -620,7 +645,7 @@ function entrySource(entry: SessionEntry): AgentMessage | undefined {
 }
 
 function expectedMessages(
-  collected: Collected,
+  collected: HistorySnapshot,
   events: readonly HistoryEvent[],
 ): Expected[] {
   const expected: Expected[] = [];
@@ -637,7 +662,7 @@ function expectedMessages(
   return expected;
 }
 
-function summaryMessage(node: SummaryNode, timestamp: number): AgentMessage {
+export function summaryMessage(node: SummaryNode, timestamp: number): AgentMessage {
   return {
     role: 'assistant',
     content: [{ type: 'text', text: renderSummary(node) }],

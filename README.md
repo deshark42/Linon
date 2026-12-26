@@ -2,7 +2,7 @@
 
 omp-context-tree 帮助 Agent 在一段长会话中保留近期原文，逐层概括更早的交流。Agent 可以提前写好摘要，等到需要重建上下文时，插件再用摘要替换部分历史。这样可以继续复用已发送的请求前缀。Agent 随时可以取回原文，核对用户要求和当时的决策理由。
 
-设计依据见 [Step 与展示策略](.agents/notes/implemented/architecture/2026-12-25-step-based-context-compression.md)、[二叉摘要树](.agents/notes/implemented/architecture/2026-12-22-binary-summary-tree.md)和 [omp 上下文适配](.agents/notes/implemented/architecture/2026-12-24-omp-context-adapter.md)。
+设计依据见 [Step 与展示策略](.agents/notes/implemented/architecture/2026-12-25-step-based-context-compression.md)、[二叉摘要树](.agents/notes/implemented/architecture/2026-12-22-binary-summary-tree.md)、[额外原文预算](.agents/notes/implemented/architecture/2026-12-26-original-text-token-budget.md)、[原文选择算法](.agents/notes/implemented/architecture/2026-12-26-time-weighted-original-selection.md)和 [omp 上下文适配](.agents/notes/implemented/architecture/2026-12-24-omp-context-adapter.md)。
 
 ## 快速开始
 
@@ -51,7 +51,7 @@ omp plugin install <本仓库路径>     # 链接 checkout，之后启动的会�
 
 主会话收到下一条回复后，显示恢复使用模型返回的实际用量。若请求中断或模型没有返回用量，改由 omp 自行估算。
 
-如果还没有摘要，或近期原文预算足以容纳全部 Step，重建后用量可能没有下降。默认保留最近 50 步范围内能放下的完整叶子，未摘要的 Step 始终保留。
+手动和自动重建使用相同的选择规则。若尚无摘要，或所有候选原文都能保留，重建后用量可能没有下降。
 
 ## Agent 怎样保存和找回历史
 
@@ -82,16 +82,33 @@ omp plugin install <本仓库路径>     # 链接 checkout，之后启动的会�
 
 可用输入预算由模型窗口扣除 omp 的输出预留量得到。插件根据上次请求的用量和新增文本估算下一次请求的大小。图片、附件和分词差异都可能造成偏差，调整阈值不能保证请求一定装得下。
 
-插件优先保留全部未摘要的 Step。近期原文预算还有余量时，从最近的叶子向前保留整片原文，遇到放不下的叶子就停止。更早的历史用摘要覆盖，越近的内容通常越详细。没有可用父摘要时保留子摘要。两项预算都允许超出，以免遗漏历史。空出空间后不会自动展开旧摘要。
+## 重建时保留哪些原文
+
+未摘要的 Step 始终完整保留。插件先为全部已摘要历史选择一组摘要，较近的内容通常更详细。缺少父摘要时会展示子摘要，因此摘要数可以暂时超过预算。节点之间未被覆盖的用户原话和 Harness 消息仍在原位。
+
+**默认可额外使用 8,000 tokens 保留整片原文。** 预算只扣除原文比对应叶子摘要多占的部分。例如，原文占 1,200 tokens、摘要占 200 tokens，保留原文就扣 1,000 tokens。系统提示词、工具定义、基础摘要和未摘要历史都在这份预算之外。预算设为 0 时，比摘要短或等长的原文仍可保留。
+
+插件按原文长度和新近程度比较不同组合。一次很大的工具输出可能只留下摘要，前后较短的回复仍能保留原文。每片叶子要么展示完整原文，要么展示摘要。父摘要覆盖的历史不会同时展开。
+
+默认以最新完成的 Step 为基准，距离达到 100 步时，该步不再贡献保留价值。整片叶子的最后一步也过期后，下一次重建才会因年龄收起整片原文。暂停会话不增加步数。
+
+写好摘要后，原文仍可参与选择。只有在重建时实际用摘要替换了原文，后续重建才会在当前分支一直收起这段原文，即使提高预算也一样。Agent 可以用 `ctx_zoom` 取回细节。
 
 ## 调整预算
 
-在启动 omp 的环境中设置以下变量。例如，要减少近期原文的保留量，同时保留更多历史摘要，可以运行 `OMP_CONTEXT_RECENT_STEPS=30 OMP_CONTEXT_VISIBLE_SUMMARIES=120 omp -e ./src/omp/index.ts`。
+在启动 omp 的环境中设置以下变量。例如，想把额外原文预算减半，同时让较早的原文更久地参与选择，可以运行以下命令。
+
+```sh
+OMP_CONTEXT_EXTRA_ORIGINAL_TOKENS=4000 OMP_CONTEXT_RETENTION_HORIZON=150 omp -e ./src/omp/index.ts
+```
+
+从按步数保留原文的版本升级时，请移除 `OMP_CONTEXT_RECENT_STEPS`。插件不再读取这个变量。步数和 token 数无法固定换算，未设置新变量时使用下表默认值。已保存的展示状态沿用到下一次重建。
 
 | 环境变量 | 默认值 | 含义 |
 |---|---:|---|
-| `OMP_CONTEXT_RECENT_STEPS` | `50` | 近期原文的总步数。设为 0 仍保留全部未摘要的 Step |
-| `OMP_CONTEXT_VISIBLE_SUMMARIES` | `96` | 重建时可见的摘要节点数 |
+| `OMP_CONTEXT_EXTRA_ORIGINAL_TOKENS` | `8000` | 相对叶子摘要允许额外保留的原文 tokens，取非负整数 |
+| `OMP_CONTEXT_RETENTION_HORIZON` | `100` | 原文价值衰减至零的距离，单位为 Step，取正整数 |
+| `OMP_CONTEXT_VISIBLE_SUMMARIES` | `96` | 重建时选择摘要节点的软预算 |
 | `OMP_CONTEXT_REMINDER_STEPS` | `25` | 两次叶子摘要提醒之间的步数，与原文预算独立 |
 | `OMP_CONTEXT_THRESHOLD_RATIO` | `0.75` | 可用输入预算中用于触发重建的比例，大于 0 且不超过 1 |
 | `OMP_CONTEXT_THRESHOLD_TOKENS` | `128000` | 调整阈值的绝对上限，单位为 tokens |

@@ -71,7 +71,16 @@ function readRatio(value: string | undefined, fallback: number): number {
  */
 export function readViewConfig(env: Record<string, string | undefined> = process.env): ViewConfig {
   return {
-    recentSteps: readInteger(env.OMP_CONTEXT_RECENT_STEPS, defaultConfig.recentSteps, 0),
+    extraOriginalTokens: readInteger(
+      env.OMP_CONTEXT_EXTRA_ORIGINAL_TOKENS,
+      defaultConfig.extraOriginalTokens,
+      0,
+    ),
+    retentionHorizon: readInteger(
+      env.OMP_CONTEXT_RETENTION_HORIZON,
+      defaultConfig.retentionHorizon,
+      1,
+    ),
     visibleSummaries: readInteger(
       env.OMP_CONTEXT_VISIBLE_SUMMARIES,
       defaultConfig.visibleSummaries,

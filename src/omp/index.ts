@@ -1,4 +1,4 @@
-import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import { Tokenizer, type AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { getReadableCompactionEntry } from "@oh-my-pi/pi-coding-agent/session/session-context";
@@ -12,12 +12,14 @@ import {
   type Operation,
   type State,
 } from "../core.ts";
+import type { RetentionMeter } from "../retention.ts";
 import { prompts } from "../prompts.ts";
 import { cleanupSessions, Store } from "../store.ts";
 import { applyView, prepareView, type ViewCheckpoint, type ViewConfig } from "../view.ts";
 import { estimateContext } from "./estimate.ts";
-import { history, project } from "./history.ts";
+import { collectHistory, history, project, type HistorySnapshot } from "./history.ts";
 import { ManualMeter } from "./meter.ts";
+import { createRetentionMeter } from "./retention.ts";
 import { applySessionSettings, nativeCompactionCommand, readViewConfig } from "./settings.ts";
 import { registerTools, type QuerySnapshot, type ToolHost } from "./tools.ts";
 
@@ -225,6 +227,13 @@ function inputBudget(ctx: ExtensionContext, config: ViewConfig, window = modelWi
 class ContextRuntime implements ToolHost {
   readonly #pi: ExtensionAPI;
   readonly #meter = new ManualMeter();
+  /**
+   * Retention costs use one SDK tokenizer per model, built with the tokenizer's
+   * own defaults rather than the live session's replay state. Automatic and
+   * manual rebuilds of the same view then measure identically, and a repeated
+   * rebuild reuses the counts its predecessor already memoized.
+   */
+  #retention: { key: string; tokenizer: Tokenizer } | undefined;
   #store: Store | undefined;
   #storeFile: string | undefined;
   #hasStore = false;
@@ -453,14 +462,48 @@ class ContextRuntime implements ToolHost {
     }
   }
 
+  /**
+   * Selection costs are deferred until the policy actually measures a
+   * candidate: on a non-rebuilding request this only allocates two closures,
+   * and the tokenizer is created on the first `step`/`summary` call.
+   */
+  #retentionMeter(ctx: ExtensionContext, snapshot: HistorySnapshot): RetentionMeter {
+    let meter: RetentionMeter | undefined;
+    const measured = (): RetentionMeter => {
+      meter ??= createRetentionMeter(
+        snapshot,
+        ctx.model,
+        this.#retentionTokenizer(ctx),
+      );
+      return meter;
+    };
+    return {
+      step: (step, includeGap) => measured().step(step, includeGap),
+      summary: (node) => measured().summary(node),
+    };
+  }
+
+  #retentionTokenizer(ctx: ExtensionContext): Tokenizer {
+    const key = modelIdentity(ctx);
+    const cached = this.#retention;
+    if (cached !== undefined && cached.key === key && cached.tokenizer.countsAlike(ctx.model)) {
+      return cached.tokenizer;
+    }
+    const tokenizer = new Tokenizer(ctx.model);
+    this.#retention = { key, tokenizer };
+    return tokenizer;
+  }
+
   projection(ctx: ExtensionContext, messages?: readonly AgentMessage[]): {
     entries: SessionEntry[];
     events: HistoryEvent[];
     ops: Operation[];
     state: State;
+    snapshot: HistorySnapshot;
   } {
     const entries = readableBranch(ctx);
-    const events = history(entries);
+    const snapshot = collectHistory(entries);
+    const events = snapshot.events;
     const ops = this.#load(ctx, events);
     const state = restore(events, ops);
     let view = this.#viewFor();
@@ -470,6 +513,7 @@ class ContextRuntime implements ToolHost {
     if (this.#mainRun && ctx.agent.kind === "main" && !sideRequest) {
       try {
         const config = readViewConfig();
+        const meter = this.#retentionMeter(ctx, snapshot);
         view = prepareView(
           state,
           events,
@@ -482,6 +526,7 @@ class ContextRuntime implements ToolHost {
             estimatedTokens: estimateTokens(events, ctx, messages),
           },
           config,
+          meter,
         );
         this.#saveView(view, events);
       } catch (error) {
@@ -491,7 +536,7 @@ class ContextRuntime implements ToolHost {
     } else {
       applyView(state, view);
     }
-    return { entries, events, ops, state };
+    return { entries, events, ops, state, snapshot };
   }
 
   /**
@@ -508,13 +553,17 @@ class ContextRuntime implements ToolHost {
     }
     try {
       const entries = readableBranch(ctx);
-      const events = history(entries);
+      const snapshot = collectHistory(entries);
+      const events = snapshot.events;
       const ops = this.#load(ctx, events);
       const state = restore(events, ops);
       const config = readViewConfig();
       const model = modelIdentity(ctx);
       const window = modelWindow(ctx);
       const session = this.#meter.session(this.#pi, ctx);
+      // Selection shares the automatic path's model tokenizer so the same view
+      // keeps the same originals; the live tokenizer below only reports cost.
+      const meter = this.#retentionMeter(ctx, snapshot);
       const view = prepareView(
         state,
         events,
@@ -530,8 +579,9 @@ class ContextRuntime implements ToolHost {
           manual: true,
         },
         config,
+        meter,
       );
-      const estimated = estimateContext(session, entries, events, state);
+      const estimated = estimateContext(session, entries, snapshot, state);
       this.#saveView(view, events);
       this.#meter.show(session, estimated, prompts.rebuilt(estimated, window));
     } catch (error) {
@@ -844,8 +894,8 @@ export default function memoryContextExtension(pi: ExtensionAPI): void {
 
   pi.on("context", (event, ctx) => {
     try {
-      const { entries, events, state } = runtime.projection(ctx, event.messages);
-      return { messages: project(event.messages, events, state, entries) };
+      const { entries, events, state, snapshot } = runtime.projection(ctx, event.messages);
+      return { messages: project(event.messages, events, state, entries, snapshot) };
     } catch (error) {
       pi.logger.error(`memory: context projection failed: ${String(error)}`);
       return undefined;

@@ -7,17 +7,19 @@ describe('readViewConfig', () => {
     expect(readViewConfig({})).toEqual(defaultConfig);
   });
 
-  test('reads all five settings at once', () => {
+  test('reads all six settings at once', () => {
     expect(
       readViewConfig({
-        OMP_CONTEXT_RECENT_STEPS: '0',
+        OMP_CONTEXT_EXTRA_ORIGINAL_TOKENS: '0',
+        OMP_CONTEXT_RETENTION_HORIZON: '1',
         OMP_CONTEXT_VISIBLE_SUMMARIES: '5',
         OMP_CONTEXT_REMINDER_STEPS: '7',
         OMP_CONTEXT_THRESHOLD_RATIO: '0.5',
         OMP_CONTEXT_THRESHOLD_TOKENS: '1000',
       }),
     ).toEqual({
-      recentSteps: 0,
+      extraOriginalTokens: 0,
+      retentionHorizon: 1,
       visibleSummaries: 5,
       reminderSteps: 7,
       thresholdRatio: 0.5,
@@ -28,7 +30,8 @@ describe('readViewConfig', () => {
   test('falls back per field so one bad setting does not reset the rest', () => {
     expect(
       readViewConfig({
-        OMP_CONTEXT_RECENT_STEPS: 'nope',
+        OMP_CONTEXT_EXTRA_ORIGINAL_TOKENS: 'nope',
+        OMP_CONTEXT_RETENTION_HORIZON: '0',
         OMP_CONTEXT_VISIBLE_SUMMARIES: '12',
         OMP_CONTEXT_REMINDER_STEPS: '0',
         OMP_CONTEXT_THRESHOLD_RATIO: '50%',
@@ -41,11 +44,26 @@ describe('readViewConfig', () => {
     });
   });
 
-  test('accepts an explicit zero recent-step budget', () => {
-    expect(readViewConfig({ OMP_CONTEXT_RECENT_STEPS: '0' }).recentSteps).toBe(0);
+  test('accepts an explicit zero extra-token budget', () => {
+    expect(readViewConfig({ OMP_CONTEXT_EXTRA_ORIGINAL_TOKENS: '0' }).extraOriginalTokens).toBe(
+      0,
+    );
   });
 
-  test('rejects zero or negative counts for the other integer settings', () => {
+  test('accepts the shortest retention horizon', () => {
+    expect(readViewConfig({ OMP_CONTEXT_RETENTION_HORIZON: '1' }).retentionHorizon).toBe(1);
+  });
+
+  test('rejects zero or negative counts for bounded integer settings', () => {
+    expect(
+      readViewConfig({ OMP_CONTEXT_EXTRA_ORIGINAL_TOKENS: '-1' }).extraOriginalTokens,
+    ).toBe(defaultConfig.extraOriginalTokens);
+    expect(readViewConfig({ OMP_CONTEXT_RETENTION_HORIZON: '0' }).retentionHorizon).toBe(
+      defaultConfig.retentionHorizon,
+    );
+    expect(readViewConfig({ OMP_CONTEXT_RETENTION_HORIZON: '-1' }).retentionHorizon).toBe(
+      defaultConfig.retentionHorizon,
+    );
     expect(readViewConfig({ OMP_CONTEXT_VISIBLE_SUMMARIES: '0' }).visibleSummaries).toBe(
       defaultConfig.visibleSummaries,
     );
@@ -68,8 +86,11 @@ describe('readViewConfig', () => {
       expect(readViewConfig({ OMP_CONTEXT_VISIBLE_SUMMARIES: value }).visibleSummaries).toBe(
         defaultConfig.visibleSummaries,
       );
-      expect(readViewConfig({ OMP_CONTEXT_RECENT_STEPS: value }).recentSteps).toBe(
-        defaultConfig.recentSteps,
+      expect(readViewConfig({ OMP_CONTEXT_EXTRA_ORIGINAL_TOKENS: value }).extraOriginalTokens).toBe(
+        defaultConfig.extraOriginalTokens,
+      );
+      expect(readViewConfig({ OMP_CONTEXT_RETENTION_HORIZON: value }).retentionHorizon).toBe(
+        defaultConfig.retentionHorizon,
       );
     }
   });
@@ -81,6 +102,13 @@ describe('readViewConfig', () => {
     expect(readViewConfig({ OMP_CONTEXT_VISIBLE_SUMMARIES: '1'.repeat(400) }).visibleSummaries).toBe(
       defaultConfig.visibleSummaries,
     );
+    expect(
+      readViewConfig({ OMP_CONTEXT_EXTRA_ORIGINAL_TOKENS: '9007199254740993' })
+        .extraOriginalTokens,
+    ).toBe(defaultConfig.extraOriginalTokens);
+    expect(
+      readViewConfig({ OMP_CONTEXT_RETENTION_HORIZON: '1'.repeat(400) }).retentionHorizon,
+    ).toBe(defaultConfig.retentionHorizon);
   });
 
   test('reads a ratio as a decimal between zero and one', () => {
@@ -97,13 +125,13 @@ describe('readViewConfig', () => {
     }
   });
 
-  test('ignores unrelated environment entries', () => {
+  test('ignores unrelated and retired environment entries', () => {
     expect(
       readViewConfig({
         OMP_CONTEXT_RECENT_STEPS: '10',
         PATH: '/bin',
         OMP_CONTEXT_THRESHOLD_RATIO: undefined,
       }),
-    ).toEqual({ ...defaultConfig, recentSteps: 10 });
+    ).toEqual(defaultConfig);
   });
 });

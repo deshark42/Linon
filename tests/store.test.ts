@@ -12,9 +12,10 @@ import {
 } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import type { HistoryEvent, Operation, SummaryNode } from "../src/core.ts";
+import { restore, type HistoryEvent, type Operation, type SummaryNode } from "../src/core.ts";
+import type { RetentionMeter } from "../src/retention.ts";
 import { cleanupSessions, Store } from "../src/store.ts";
-import type { ViewCheckpoint } from "../src/view.ts";
+import { defaultConfig, prepareView, type ViewCheckpoint } from "../src/view.ts";
 
 const scratch = join(homedir(), "tmp", "memory", "behavior-tests");
 let root = "";
@@ -1170,6 +1171,313 @@ describe("checkpoints", () => {
     expect(() => reopened.load(timeline(10))).toThrow(/corrupt/);
     reopened.close();
     expect(readFileSync(database).equals(before)).toBe(true);
+  });
+});
+
+describe("selected view checkpoints", () => {
+  const HOUR = 3_600_000;
+  const meter: RetentionMeter = {
+    step(_step, _includeGap) {
+      return { tokens: 200, marker: 10, gap: 0 };
+    },
+    summary(_node) {
+      return 50;
+    },
+  };
+  const tight = { ...defaultConfig, extraOriginalTokens: 0, retentionHorizon: 1_000 };
+  const wide = { ...defaultConfig, extraOriginalTokens: 1_000_000, retentionHorizon: 1_000 };
+  const request = (model: string, now: number) => ({
+    model,
+    now,
+    inputBudget: 200_000,
+    estimatedTokens: 1_000,
+  });
+  const covered = (view: ViewCheckpoint): number[] => {
+    const steps = new Set<number>();
+    for (const node of view.visible) {
+      for (let step = node.start; step <= node.end; step += 1) steps.add(step);
+    }
+    return [...steps].sort((left, right) => left - right);
+  };
+  const range = (start: number, end: number): number[] =>
+    Array.from({ length: end - start + 1 }, (_, index) => start + index);
+
+  function branchPrefix(): { events: HistoryEvent[]; operations: Operation[]; view: ViewCheckpoint; store: Store } {
+    const events = [
+      ...timeline(10),
+      userEvent("u9", 9),
+      stepEvent(10),
+      stepEvent(11),
+      stepEvent(12),
+      stepEvent(13),
+    ];
+    const store = new Store(join(root, "view-branch-prefix.jsonl"));
+    store.load(events);
+    store.commit(leaf("n0", 0, 4, "zero", rid(5)));
+    store.commit(leaf("n1", 5, 9, "one", "u9"));
+    const operations = store.load(events);
+    const view = prepareView(
+      restore(events, operations),
+      events,
+      operations,
+      undefined,
+      request("provider/model", 1_000),
+      tight,
+      meter,
+    );
+    expect(covered(view)).toEqual(range(0, 9));
+    store.saveView(view);
+    return { events, operations, view, store };
+  }
+
+  test("keeps a displayed parent covered after a resume widens the cover and budget", () => {
+    const sessionFile = join(root, "view-parent-resume.jsonl");
+    const events = [...timeline(20), userEvent("u19", 19)];
+    const store = new Store(sessionFile);
+    store.load(events);
+    store.commit(leaf("n0", 0, 4, "zero", rid(5)));
+    store.commit(leaf("n1", 5, 9, "one", rid(10)));
+    store.commit(leaf("n2", 10, 14, "two", rid(15)));
+    store.commit(leaf("n3", 15, 19, "three", "u19"));
+    store.commit(merge("n0-1", "n0", "n1", 0, 9, 2, "zero one", "u19"));
+    store.commit(merge("n2-3", "n2", "n3", 10, 19, 2, "two three", "u19"));
+    store.commit(merge("n0-3", "n0-1", "n2-3", 0, 19, 3, "all four", "u19"));
+    const operations = store.load(events);
+    const initial = prepareView(
+      restore(events, operations),
+      events,
+      operations,
+      undefined,
+      request("provider/model", 1_000),
+      { ...tight, visibleSummaries: 1 },
+      meter,
+    );
+    expect(initial.rebuiltBy).toBe("initial");
+    expect(initial.visible).toHaveLength(1);
+    expect(initial.visible[0]).toMatchObject({ start: 0, end: 19 });
+    expect(covered(initial)).toEqual(range(0, 19));
+    store.saveView(initial);
+    store.close();
+
+    const reopened = new Store(sessionFile);
+    const resumedOperations = reopened.load(events);
+    const loaded = reopened.loadView();
+    expect(loaded).toEqual(initial);
+    const resumed = prepareView(
+      restore(events, resumedOperations),
+      events,
+      resumedOperations,
+      loaded,
+      request("provider/model", 1_000 + 73 * HOUR),
+      wide,
+      meter,
+    );
+    expect(resumed.rebuiltBy).toBe("resume");
+    expect(covered(resumed)).toEqual(range(0, 19));
+    reopened.saveView(resumed);
+    expect(reopened.loadView()).toEqual(resumed);
+    reopened.close();
+  });
+
+  test("keeps a mixed parent and leaf covered when new leaves arrive after a resume", () => {
+    const sessionFile = join(root, "view-mixed-resume.jsonl");
+    const prefix = [...timeline(25), userEvent("u24", 24)];
+    const store = new Store(sessionFile);
+    store.load(prefix);
+    for (let index = 0; index < 5; index += 1) {
+      store.commit(leaf(`n${index}`, index * 5, index * 5 + 4, `leaf ${index}`, index === 4 ? "u24" : rid(index * 5 + 5)));
+    }
+    store.commit(merge("n0-1", "n0", "n1", 0, 9, 2, "zero one", "u24"));
+    store.commit(merge("n2-3", "n2", "n3", 10, 19, 2, "two three", "u24"));
+    store.commit(merge("n0-3", "n0-1", "n2-3", 0, 19, 3, "all four", "u24"));
+    const prefixOperations = store.load(prefix);
+    const initial = prepareView(
+      restore(prefix, prefixOperations),
+      prefix,
+      prefixOperations,
+      undefined,
+      request("provider/model", 1_000),
+      { ...tight, visibleSummaries: 2 },
+      meter,
+    );
+    expect(initial.rebuiltBy).toBe("initial");
+    expect(initial.visible).toHaveLength(2);
+    expect(initial.visible[0]).toMatchObject({ start: 0, end: 19 });
+    expect(initial.visible[1]).toMatchObject({ start: 20, end: 24 });
+    expect(covered(initial)).toEqual(range(0, 24));
+    store.saveView(initial);
+    store.close();
+
+    const events = [...prefix, ...timeline(40).slice(25), userEvent("u39", 39)];
+    const reopened = new Store(sessionFile);
+    reopened.load(events);
+    for (let index = 5; index < 8; index += 1) {
+      reopened.commit(leaf(`n${index}`, index * 5, index * 5 + 4, `leaf ${index}`, index === 7 ? "u39" : rid(index * 5 + 5)));
+    }
+    const operations = reopened.load(events);
+    const loaded = reopened.loadView();
+    expect(loaded).toEqual(initial);
+    const resumed = prepareView(
+      restore(events, operations),
+      events,
+      operations,
+      loaded,
+      request("provider/model", 1_000 + 73 * HOUR),
+      wide,
+      meter,
+    );
+    expect(resumed.rebuiltBy).toBe("resume");
+    expect(covered(resumed)).toEqual(range(0, 24));
+    reopened.saveView(resumed);
+    expect(reopened.loadView()).toEqual(resumed);
+    reopened.close();
+  });
+
+  test("loads a display on a branch that forked after the displayed prefix", () => {
+    const { events, operations, view, store } = branchPrefix();
+    const forked = [...events, ...Array.from({ length: 6 }, (_, index) => ({ ...stepEvent(14 + index), ids: [`b${14 + index}`] }))];
+    store.load(forked);
+    expect(store.loadView()).toEqual(view);
+    store.commit(leaf("n2", 10, 14, "forked branch", "b15"));
+    const forkedOperations = store.load(forked);
+    const resumed = prepareView(
+      restore(forked, forkedOperations),
+      forked,
+      forkedOperations,
+      view,
+      request("provider/model", 1_000 + 73 * HOUR),
+      wide,
+      meter,
+    );
+    expect(resumed.rebuiltBy).toBe("resume");
+    expect(covered(resumed)).toEqual(range(0, 9));
+    expect(resumed.visible.every((node) => node.end <= 9)).toBe(true);
+    store.saveView(resumed);
+    expect(store.loadView()).toEqual(resumed);
+    store.close();
+  });
+
+  test("ignores a display on a branch that diverged before its boundary", () => {
+    const { events, operations, view, store } = branchPrefix();
+    const diverged = [
+      ...events.slice(0, 11),
+      ...Array.from({ length: 10 }, (_, index) => ({ ...stepEvent(10 + index), ids: [`c${10 + index}`] })),
+    ];
+    store.load(diverged);
+    expect(store.loadView()).toBeUndefined();
+    store.commit(leaf("n2", 10, 14, "diverged branch", "c15"));
+    const divergedOperations = store.load(diverged);
+    const fresh = prepareView(
+      restore(diverged, divergedOperations),
+      diverged,
+      divergedOperations,
+      undefined,
+      request("provider/model", 2_000),
+      tight,
+      meter,
+    );
+    expect(fresh.rebuiltBy).toBe("initial");
+    expect(covered(fresh)).toEqual(range(0, 14));
+    store.saveView(fresh);
+
+    store.load(events);
+    expect(store.loadView()).toEqual(view);
+    expect(operations.length).toBe(2);
+    store.close();
+  });
+
+  test("keeps a rewound display separate from the longer path's checkpoint", () => {
+    const sessionFile = join(root, "view-rewind.jsonl");
+    const events = [
+      ...timeline(10),
+      userEvent("u9", 9),
+      stepEvent(10),
+      stepEvent(11),
+      stepEvent(12),
+      stepEvent(13),
+    ];
+    const store = new Store(sessionFile);
+    store.load(events);
+    store.commit(leaf("n0", 0, 4, "zero", rid(5)));
+    store.commit(leaf("n1", 5, 9, "one", "u9"));
+    const operations = store.load(events);
+    const view = prepareView(
+      restore(events, operations),
+      events,
+      operations,
+      undefined,
+      request("provider/model", 1_000),
+      tight,
+      meter,
+    );
+    expect(covered(view)).toEqual(range(0, 9));
+    store.saveView(view);
+
+    const short = events.slice(0, 8);
+    store.load(short);
+    expect(store.loadView()).toBeUndefined();
+    const shortOperations = store.load(short);
+    const rewound = prepareView(
+      restore(short, shortOperations),
+      short,
+      shortOperations,
+      undefined,
+      request("provider/model", 2_000),
+      tight,
+      meter,
+    );
+    expect(rewound.rebuiltBy).toBe("initial");
+    expect(covered(rewound)).toEqual(range(0, 4));
+    store.saveView(rewound);
+
+    store.load(events);
+    expect(store.loadView()).toEqual(view);
+    const changed = [...short, ...Array.from({ length: 6 }, (_, index) => ({ ...stepEvent(8 + index), ids: [`x${8 + index}`] }))];
+    store.load(changed);
+    expect(store.loadView()).toEqual(rewound);
+    store.close();
+  });
+
+  test("rebuilds after a reset without reusing the pre-reset display", () => {
+    const sessionFile = join(root, "view-reset.jsonl");
+    const events = timeline(10);
+    const store = new Store(sessionFile);
+    store.load(events);
+    store.commit(leaf("n0", 0, 4, "zero", rid(5)));
+    const operations = store.load(events);
+    const before = prepareView(
+      restore(events, operations),
+      events,
+      operations,
+      undefined,
+      request("provider/model", 1_000),
+      tight,
+      meter,
+    );
+    expect(covered(before)).toEqual(range(0, 4));
+    store.saveView(before);
+
+    const reset = Array.from({ length: 6 }, (_, index) => ({ ...stepEvent(index), ids: [`reset${index}`] }));
+    store.load(reset);
+    expect(store.loadView()).toBeUndefined();
+    const resetView = prepareView(
+      restore(reset, []),
+      reset,
+      [],
+      undefined,
+      request("provider/model", 2_000),
+      tight,
+      meter,
+    );
+    expect(resetView.rebuiltBy).toBe("initial");
+    expect(resetView.visible).toEqual([]);
+    expect(covered(resetView)).toEqual([]);
+    store.saveView(resetView);
+    expect(store.loadView()).toEqual(resetView);
+
+    store.load(events);
+    expect(store.loadView()).toEqual(before);
+    store.close();
   });
 });
 

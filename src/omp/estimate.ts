@@ -10,9 +10,9 @@ import { isLegacyImageDescription } from "@oh-my-pi/pi-coding-agent/session/queu
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { formatLocalCalendarDate } from "@oh-my-pi/pi-coding-agent/utils/local-date";
 import { normalizePromptPath } from "@oh-my-pi/pi-coding-agent/utils/prompt-path";
-import type { HistoryEvent, State } from "../core.ts";
+import type { State } from "../core.ts";
 import { prompts } from "../prompts.ts";
-import { project } from "./history.ts";
+import { project, type HistorySnapshot } from "./history.ts";
 
 /**
  * Cost of the request the saved view now describes, measured with the live
@@ -23,7 +23,7 @@ import { project } from "./history.ts";
 export function estimateContext(
   session: AgentSession,
   entries: readonly SessionEntry[],
-  events: readonly HistoryEvent[],
+  snapshot: HistorySnapshot,
   state: State,
 ): number {
   const tokenizer = session.agent.tokenizer;
@@ -37,7 +37,9 @@ export function estimateContext(
   const source = session.messages.some(isLegacyImageDescription)
     ? session.messages.filter(message => !isLegacyImageDescription(message))
     : session.messages;
-  const projected = wrapSteeringForModel(project(source, events, state, entries));
+  const projected = wrapSteeringForModel(
+    project(source, snapshot.events, state, entries, snapshot),
+  );
 
   // The provider appends the date/cwd reminder after conversion. Reproduce its
   // placement from this branch's recorded reminders with a short-lived journal:

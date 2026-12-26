@@ -14,7 +14,7 @@ import {
 import type { Model } from "@oh-my-pi/pi-ai";
 import { restore, type HistoryEvent, type Operation } from "../src/core.ts";
 import { estimateContext } from "../src/omp/estimate.ts";
-import { history, project } from "../src/omp/history.ts";
+import { collectHistory, project } from "../src/omp/history.ts";
 import { ManualMeter } from "../src/omp/meter.ts";
 import { prompts } from "../src/prompts.ts";
 import { scriptedModel } from "./fixtures/responses-server.ts";
@@ -106,7 +106,8 @@ describe("estimateContext", () => {
     const newAssistant = assistantEntry([toolCall("call_new", "read", { path: "new.txt" })]);
     const newResult = toolEntry("call_new", "read", newText);
     const entries = chain([oldUser, oldAssistant, oldResult, newUser, newAssistant, newResult]);
-    const events = history(entries);
+    const snapshot = collectHistory(entries);
+    const events = snapshot.events;
     const model = scriptedModel("http://127.0.0.1:1");
     const tokenizer = new RealTokenizer(model);
     const session = stubSession({
@@ -118,17 +119,23 @@ describe("estimateContext", () => {
       branch: entries,
     });
 
-    const fullProjection = project(session.messages, events, restore(events, []), entries);
-    const full = estimateContext(session, entries, events, restore(events, []));
+    const fullProjection = project(
+      session.messages,
+      events,
+      restore(events, []),
+      entries,
+      snapshot,
+    );
+    const full = estimateContext(session, entries, snapshot, restore(events, []));
 
     const oldOnlyOps = [leaf(oldAssistant.id, "call_old", "n0", 0, "old summary")];
     const oldOnlyState = selectedState(oldOnlyOps, events);
-    const oldOnlyProjection = project(session.messages, events, oldOnlyState, entries);
-    const oldOnly = estimateContext(session, entries, events, oldOnlyState);
+    const oldOnlyProjection = project(session.messages, events, oldOnlyState, entries, snapshot);
+    const oldOnly = estimateContext(session, entries, snapshot, oldOnlyState);
 
     const bothOps = [oldOnlyOps[0]!, leaf(newAssistant.id, "call_new", "n1", 1, "new summary")];
     const bothState = selectedState(bothOps, events);
-    const both = estimateContext(session, entries, events, bothState);
+    const both = estimateContext(session, entries, snapshot, bothState);
 
     expect(full).toBe(expectedTokens(session, fullProjection));
     expect(oldOnly).toBe(expectedTokens(session, oldOnlyProjection));
@@ -160,15 +167,18 @@ describe("estimateContext", () => {
       tools: [tool],
     });
 
-    const promptOnly = estimateContext(withoutTools, [], [], restore([], []));
+    const empty = collectHistory([]);
+    const promptOnly = estimateContext(withoutTools, [], empty, restore([], []));
     expect(promptOnly).toBe(
       tokenizer.countTokens([basePrompt]) + tokenizer.countTokens(prompts.system),
     );
 
     const withSchema = estimateContextToolSchemaTokens([tool], tokenizer, model);
     expect(withSchema).toBeGreaterThan(tokenizer.countTokens(description) / 2);
-    expect(estimateContext(withTool, [], [], restore([], []))).toBe(promptOnly + withSchema);
-    expect(estimateContext(embeddedPlugin, [], [], restore([], []))).toBe(promptOnly + withSchema);
+    expect(estimateContext(withTool, [], empty, restore([], []))).toBe(promptOnly + withSchema);
+    expect(estimateContext(embeddedPlugin, [], empty, restore([], []))).toBe(
+      promptOnly + withSchema,
+    );
   });
 
   test("uses the session tokenizer rather than stale provider usage", () => {
@@ -183,7 +193,8 @@ describe("estimateContext", () => {
       },
     });
     const entries = chain([stale]);
-    const events = history(entries);
+    const snapshot = collectHistory(entries);
+    const events = snapshot.events;
     const state = restore(events, []);
     state.tokens = 1_800_000;
     const model = scriptedModel("http://127.0.0.1:1");
@@ -198,8 +209,8 @@ describe("estimateContext", () => {
       usage: 1_800_000,
     });
 
-    const projected = project(session.messages, events, state, entries);
-    const estimated = estimateContext(session, entries, events, state);
+    const projected = project(session.messages, events, state, entries, snapshot);
+    const estimated = estimateContext(session, entries, snapshot, state);
 
     expect(estimated).toBe(expectedTokens(session, projected));
     expect(estimated).toBeLessThan(10_000);
