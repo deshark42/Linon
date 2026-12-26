@@ -43,7 +43,7 @@ export const prompts = {
   createdLabel: 'Created:',
   failedLabel: 'Failed:',
   ancestorsLabel: 'Check these ancestors for the same issue:',
-  hint: 'Consider summarizing completed steps. Choose a natural stopping point before the next user message.',
+  hint: 'Consider summarizing completed steps. Choose a natural stopping point.',
   pressureHint: 'Context usage is still high after rebuilding. Summarize completed steps where possible and finish the remaining merges.',
   noResults: 'No matching context found.',
   none: 'none',
