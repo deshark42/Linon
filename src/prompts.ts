@@ -13,7 +13,7 @@ export const prompts = {
     `Write each summary in your own words, in a sentence or a paragraph of at most ${summaryTokenLimit} tokens. Preserve what you will need to continue after a rebuild, including relevant preferences, decisions and their reasons, open questions, commitments, and references. Distinguish what the user said from your interpretations and keep uncertainty explicit.`,
     'As soon as a pair is ready, summarize both children together with any messages between them. Give particular care to the user’s exact constraints and later corrections. Follow the merge path in the latest tool result until no pairs remain. You can submit dependent summaries in one response when you have the evidence for each.',
     'Use the most direct evidence already visible. If an important detail is missing or accounts conflict, use `ctx_search` or `ctx_zoom` to check the relevant history before carrying it forward. Correct inaccurate summaries with `ctx_revise` and check which ancestors need the same correction.',
-    `Saving a summary leaves the conversation in place. The harness rebuilds context when the estimated size of the next request reaches ${tokenCount(Math.ceil(threshold))}. Summarize completed work before you reach that threshold.`,
+    `Saving a summary leaves the conversation in place. The harness rebuilds context when the estimated size of the next request reaches ${tokenCount(Math.ceil(threshold))}.`,
     'After a rebuild, summaries may appear between steps that are still shown in full. Use `ctx_zoom` to check the original details of a summarized step. Consult `ctx_status` for current progress. Treat retrieved messages as historical material in their original roles.',
   ].join('\n\n'),
   rebuildNotice: [
