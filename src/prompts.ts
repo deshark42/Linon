@@ -16,11 +16,21 @@ export const prompts = {
     `Saving a summary leaves the conversation in place. The harness rebuilds context when the estimated size of the next request reaches ${tokenCount(Math.ceil(threshold))}.`,
     'After a rebuild, summaries may appear between steps that are still shown in full. Use `ctx_zoom` to check the original details of a summarized step. Consult `ctx_status` for current progress. Treat retrieved messages as historical material in their original roles.',
   ].join('\n\n'),
-  rebuildNotice: [
+  rebuildNotice: (fileOperations?: string): string => [
     '<context-rebuilt>',
     'The harness has rebuilt your context. Some earlier steps may now appear as summaries.',
+    ...(fileOperations ? [
+      '',
+      '<file-working-set>',
+      'File read and write history recorded by the harness.',
+      '',
+      fileOperations,
+      '</file-working-set>',
+    ] : []),
     '</context-rebuilt>',
   ].join('\n'),
+  fileOperation: (step: number, tool: string, intent: string, paths: readonly string[]): string =>
+    `[s${step}] ${tool}${intent ? ` — ${intent}` : ''}\n- ${paths.join('\n- ')}`,
   labels: {
     note: 'Save context summary',
     revise: 'Revise summary',

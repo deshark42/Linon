@@ -15,6 +15,7 @@ import { join } from "node:path";
 import { restore, type HistoryEvent, type Operation, type SummaryNode } from "../src/core.ts";
 import type { RetentionMeter } from "../src/retention.ts";
 import { cleanupSessions, Store } from "../src/store.ts";
+import { prompts } from "../src/prompts.ts";
 import { defaultConfig, prepareView, type ViewCheckpoint } from "../src/view.ts";
 
 const scratch = join(homedir(), "tmp", "memory", "behavior-tests");
@@ -1355,6 +1356,109 @@ describe("selected view checkpoints", () => {
     store.saveView(resumed);
     expect(store.loadView()).toEqual(resumed);
     store.close();
+  });
+
+  test("keeps a working-set notice across reopen and fork without leaking later operations", () => {
+    const sessionFile = join(root, "view-working-set.jsonl");
+    const events = [...timeline(10), userEvent("u9", 9)];
+    const store = new Store(sessionFile);
+    store.load(events);
+    store.commit(leaf("n0", 0, 4, "zero", rid(5)));
+    store.commit(leaf("n1", 5, 9, "one", "u9"));
+    const operations = store.load(events);
+    const initial = prepareView(
+      restore(events, operations),
+      events,
+      operations,
+      undefined,
+      request("provider/model", 1_000),
+      tight,
+      meter,
+    );
+    expect(initial.rebuiltBy).toBe("initial");
+    expect(initial.reminders).toEqual([]);
+    store.saveView(initial);
+
+    const working = [
+      prompts.fileOperation(9, "edit", "restore earlier", ["src/session.ts"]),
+      prompts.fileOperation(8, "read", "", ["tests/session.test.ts:1-4"]),
+    ].join("\n\n");
+    const manual = prepareView(
+      restore(events, operations),
+      events,
+      operations,
+      initial,
+      { ...request("provider/model", 2_000), manual: true, fileOperations: () => working },
+      tight,
+      meter,
+    );
+    expect(manual.rebuiltBy).toBe("manual");
+    expect(manual.reminders.map((reminder) => reminder.text)).toEqual([
+      prompts.rebuildNotice(working),
+    ]);
+    store.saveView(manual);
+    store.close();
+
+    const extended = [
+      ...events,
+      ...Array.from({ length: 5 }, (_, index) => ({
+        ...stepEvent(10 + index),
+        ids: [`late${10 + index}`],
+      })),
+      userEvent("u14", 14),
+    ];
+    const reopened = new Store(sessionFile);
+    reopened.load(extended);
+    expect(reopened.loadView()).toEqual(manual);
+    reopened.commit(leaf("n2", 10, 14, "later branch work", "u14"));
+    expect(reopened.load(extended)).toHaveLength(3);
+    expect(reopened.loadView()).toEqual(manual);
+    expect(reopened.loadView()!.reminders[0]!.text).not.toContain("later");
+
+    const forked = [
+      ...events,
+      ...Array.from({ length: 5 }, (_, index) => ({
+        ...stepEvent(10 + index),
+        ids: [`fork${10 + index}`],
+      })),
+      userEvent("f14", 14),
+    ];
+    reopened.load(forked);
+    expect(reopened.loadView()).toEqual(manual);
+    expect(reopened.load(forked)).toHaveLength(2);
+    reopened.close();
+
+    const diverged = [
+      ...events.slice(0, 3),
+      { ...events[3]!, ids: ["changed"] },
+      ...events.slice(4),
+    ];
+    const fresh = new Store(sessionFile);
+    fresh.load(diverged);
+    expect(fresh.loadView()).toBeUndefined();
+    const divergedOperations = fresh.load(diverged);
+    let calls = 0;
+    const rebuilt = prepareView(
+      restore(diverged, divergedOperations),
+      diverged,
+      divergedOperations,
+      undefined,
+      {
+        ...request("provider/model", 3_000),
+        fileOperations: () => {
+          calls += 1;
+          return working;
+        },
+      },
+      tight,
+      meter,
+    );
+    expect(rebuilt.rebuiltBy).toBe("initial");
+    expect(rebuilt.reminders).toEqual([]);
+    expect(calls).toBe(0);
+    fresh.saveView(rebuilt);
+    expect(fresh.loadView()!.reminders).toEqual([]);
+    fresh.close();
   });
 
   test("ignores a display on a branch that diverged before its boundary", () => {

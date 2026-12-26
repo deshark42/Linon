@@ -139,6 +139,11 @@ export function readViewConfig(env: Record<string, string | undefined> = process
       defaultConfig.thresholdTokens,
       1,
     ),
+    fileOperations: readInteger(
+      env.OMP_CONTEXT_FILE_OPERATIONS,
+      defaultConfig.fileOperations,
+      1,
+    ),
   };
 }
 

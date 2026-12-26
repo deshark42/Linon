@@ -17,6 +17,8 @@ export type ViewConfig = {
   thresholdRatio: number;
   /** Absolute token cap for the adjustment threshold. */
   thresholdTokens: number;
+  /** Successful file operations listed in a rebuild notice. */
+  fileOperations: number;
 };
 
 export const defaultConfig: ViewConfig = {
@@ -26,6 +28,7 @@ export const defaultConfig: ViewConfig = {
   reminderSteps: 25,
   thresholdRatio: 0.75,
   thresholdTokens: 128_000,
+  fileOperations: 32,
 };
 
 export type ViewRebuildReason =
@@ -345,6 +348,10 @@ export function applyView(state: State, view: ViewCheckpoint | undefined): void 
  * skips the pressure wait and always rebuilds, but keeps the previous real
  * request's timestamp while that timestamp can still be reused, so the idle
  * rule is not reset by the command itself.
+ *
+ * `fileOperations` formats the file working set embedded in a rebuild notice.
+ * It is called at most once, only when this call emits a notice, so an ordinary
+ * request never reads or formats file history.
  */
 export function prepareView(
   state: State,
@@ -357,6 +364,7 @@ export function prepareView(
     inputBudget: number;
     estimatedTokens: number;
     manual?: boolean;
+    fileOperations?: () => string;
   },
   config: ViewConfig,
   meter: RetentionMeter,
@@ -458,10 +466,13 @@ export function prepareView(
 
     const reminders: Reminder[] = [];
     if (reason !== 'initial') {
+      // Only a notice displays the working set; initial rebuilds and ordinary
+      // requests must not format it.
+      const fileOperations = request.fileOperations?.() ?? '';
       reminders.push(
         freezeReminder({
           after: completedSteps - 1,
-          text: prompts.rebuildNotice,
+          text: prompts.rebuildNotice(fileOperations),
         }),
       );
     }

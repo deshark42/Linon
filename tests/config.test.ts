@@ -7,7 +7,7 @@ describe('readViewConfig', () => {
     expect(readViewConfig({})).toEqual(defaultConfig);
   });
 
-  test('reads all six settings at once', () => {
+  test('reads all seven settings at once', () => {
     expect(
       readViewConfig({
         OMP_CONTEXT_EXTRA_ORIGINAL_TOKENS: '0',
@@ -16,6 +16,7 @@ describe('readViewConfig', () => {
         OMP_CONTEXT_REMINDER_STEPS: '7',
         OMP_CONTEXT_THRESHOLD_RATIO: '0.5',
         OMP_CONTEXT_THRESHOLD_TOKENS: '1000',
+        OMP_CONTEXT_FILE_OPERATIONS: '9',
       }),
     ).toEqual({
       extraOriginalTokens: 0,
@@ -24,6 +25,7 @@ describe('readViewConfig', () => {
       reminderSteps: 7,
       thresholdRatio: 0.5,
       thresholdTokens: 1000,
+      fileOperations: 9,
     });
   });
 
@@ -36,6 +38,7 @@ describe('readViewConfig', () => {
         OMP_CONTEXT_REMINDER_STEPS: '0',
         OMP_CONTEXT_THRESHOLD_RATIO: '50%',
         OMP_CONTEXT_THRESHOLD_TOKENS: '4096',
+        OMP_CONTEXT_FILE_OPERATIONS: '0',
       }),
     ).toEqual({
       ...defaultConfig,
@@ -52,6 +55,13 @@ describe('readViewConfig', () => {
 
   test('accepts the shortest retention horizon', () => {
     expect(readViewConfig({ OMP_CONTEXT_RETENTION_HORIZON: '1' }).retentionHorizon).toBe(1);
+  });
+
+  test('defaults to 32 file operations and accepts any positive limit', () => {
+    expect(defaultConfig.fileOperations).toBe(32);
+    expect(readViewConfig({}).fileOperations).toBe(32);
+    expect(readViewConfig({ OMP_CONTEXT_FILE_OPERATIONS: '1' }).fileOperations).toBe(1);
+    expect(readViewConfig({ OMP_CONTEXT_FILE_OPERATIONS: '64' }).fileOperations).toBe(64);
   });
 
   test('rejects zero or negative counts for bounded integer settings', () => {
@@ -79,6 +89,12 @@ describe('readViewConfig', () => {
     expect(readViewConfig({ OMP_CONTEXT_THRESHOLD_TOKENS: '-5' }).thresholdTokens).toBe(
       defaultConfig.thresholdTokens,
     );
+    expect(readViewConfig({ OMP_CONTEXT_FILE_OPERATIONS: '0' }).fileOperations).toBe(
+      defaultConfig.fileOperations,
+    );
+    expect(readViewConfig({ OMP_CONTEXT_FILE_OPERATIONS: '-1' }).fileOperations).toBe(
+      defaultConfig.fileOperations,
+    );
   });
 
   test('rejects malformed integers and whitespace', () => {
@@ -92,6 +108,9 @@ describe('readViewConfig', () => {
       expect(readViewConfig({ OMP_CONTEXT_RETENTION_HORIZON: value }).retentionHorizon).toBe(
         defaultConfig.retentionHorizon,
       );
+      expect(readViewConfig({ OMP_CONTEXT_FILE_OPERATIONS: value }).fileOperations).toBe(
+        defaultConfig.fileOperations,
+      );
     }
   });
 
@@ -102,6 +121,9 @@ describe('readViewConfig', () => {
     expect(readViewConfig({ OMP_CONTEXT_VISIBLE_SUMMARIES: '1'.repeat(400) }).visibleSummaries).toBe(
       defaultConfig.visibleSummaries,
     );
+    expect(
+      readViewConfig({ OMP_CONTEXT_FILE_OPERATIONS: '9007199254740993' }).fileOperations,
+    ).toBe(defaultConfig.fileOperations);
     expect(
       readViewConfig({ OMP_CONTEXT_EXTRA_ORIGINAL_TOKENS: '9007199254740993' })
         .extraOriginalTokens,
@@ -130,6 +152,7 @@ describe('readViewConfig', () => {
       readViewConfig({
         OMP_CONTEXT_RECENT_STEPS: '10',
         PATH: '/bin',
+        OMP_CONTEXT_FILE_OPERATIONS: undefined,
         OMP_CONTEXT_THRESHOLD_RATIO: undefined,
       }),
     ).toEqual(defaultConfig);

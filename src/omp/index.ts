@@ -17,6 +17,7 @@ import { prompts } from "../prompts.ts";
 import { cleanupSessions, Store } from "../store.ts";
 import { adjustmentThreshold, applyView, prepareView, type ViewCheckpoint, type ViewConfig } from "../view.ts";
 import { estimateContext } from "./estimate.ts";
+import { fileOperations } from "./file-operations.ts";
 import { collectHistory, history, project, type HistorySnapshot } from "./history.ts";
 import { ManualMeter } from "./meter.ts";
 import { createRetentionMeter } from "./retention.ts";
@@ -594,6 +595,7 @@ class ContextRuntime implements ToolHost {
             now: Date.now(),
             inputBudget: inputBudget(ctx, config),
             estimatedTokens: estimateTokens(events, ctx, messages),
+            fileOperations: () => fileOperations(snapshot, config.fileOperations),
           },
           config,
           meter,
@@ -648,6 +650,7 @@ class ContextRuntime implements ToolHost {
           // provider usage from the branch, never the displayed projection.
           estimatedTokens: state.tokens,
           manual: true,
+          fileOperations: () => fileOperations(snapshot, config.fileOperations),
         },
         config,
         meter,

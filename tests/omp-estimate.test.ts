@@ -149,6 +149,43 @@ describe("estimateContext", () => {
     expect(oldOnly - both).toBeGreaterThan(tokenizer.countTokens(newText) / 2);
   });
 
+  test("counts a frozen file working set in the projected estimate", () => {
+    const user = userEntry("go");
+    const reply = assistantEntry([textBlock("reply")]);
+    const entries = chain([user, reply]);
+    const snapshot = collectHistory(entries);
+    const events = snapshot.events;
+    const model = scriptedModel("http://127.0.0.1:1");
+    const tokenizer = new RealTokenizer(model);
+    const threshold = 96_000;
+    const session = stubSession({
+      tokenizer,
+      model,
+      messages: [user.message, reply.message],
+      branch: entries,
+    });
+    const operations = [leaf(reply.id, "call_0", "n0", 0, "covered reply")];
+    const state = restore(events, operations);
+    state.visible = operations.map((operation) => operation.node);
+    const working = [
+      prompts.fileOperation(1, "read", "", ["src/large.ts:1-4096"]),
+      prompts.fileOperation(0, "edit", "wire the estimate", ["src/omp/estimate.ts"]),
+    ].join("\n\n");
+    state.reminders = [{ after: 0, text: prompts.rebuildNotice(working) }];
+
+    const withSet = estimateContext(session, entries, snapshot, state, threshold);
+    const projected = project(session.messages, events, state, entries, snapshot);
+    expect(withSet).toBe(expectedTokens(session, projected, threshold));
+
+    state.reminders = [{ after: 0, text: prompts.rebuildNotice() }];
+    const withoutSet = estimateContext(session, entries, snapshot, state, threshold);
+    expect(withSet - withoutSet).toBe(
+      tokenizer.countTokens(prompts.rebuildNotice(working)) -
+        tokenizer.countTokens(prompts.rebuildNotice()),
+    );
+    expect(withSet - withoutSet).toBeGreaterThan(0);
+  });
+
   test("counts the system and plugin prompts and tool schemas exactly once", () => {
     const model = scriptedModel("http://127.0.0.1:1");
     const tokenizer = new RealTokenizer(model);

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import {
@@ -760,23 +760,23 @@ describe("omp extension", () => {
         expect(rebuilt).toContain("[n0 | s0]");
         const firstNotice = rebuiltNotices(server, 0);
         expect(firstNotice).toHaveLength(1);
-        expect(firstNotice[0]?.text).toBe(prompts.rebuildNotice);
+        expect(firstNotice[0]?.text).toBe(prompts.rebuildNotice());
         expect(firstNotice[0]?.position).toBe(0);
         const secondNotice = rebuiltNotices(server, 1);
         expect(secondNotice).toHaveLength(1);
-        expect(secondNotice[0]?.text).toBe(prompts.rebuildNotice);
+        expect(secondNotice[0]?.text).toBe(prompts.rebuildNotice());
         const firstMarker = stepMarkers(server, 1).find((marker) => marker.id === 0);
         expect(firstMarker).toBeDefined();
         expect(secondNotice[0]?.position).toBe(firstMarker!.position + 1);
         for (const index of [2, 3]) {
           const reused = rebuiltNotices(server, index);
           expect(reused).toHaveLength(1);
-          expect(reused[0]?.text).toBe(prompts.rebuildNotice);
+          expect(reused[0]?.text).toBe(prompts.rebuildNotice());
           expect(reused[0]?.position).toBe(secondNotice[0]!.position);
         }
         const automaticNotice = rebuiltNotices(server, 4);
         expect(automaticNotice).toHaveLength(1);
-        expect(automaticNotice[0]?.text).toBe(prompts.rebuildNotice);
+        expect(automaticNotice[0]?.text).toBe(prompts.rebuildNotice());
         expect(count(rebuilt, "<context-rebuilt>")).toBe(1);
         expect(automaticNotice[0]?.position).toBeGreaterThan(0);
         const lastMarker = stepMarkers(server, 4).at(-1);
@@ -877,6 +877,118 @@ describe("omp extension", () => {
     },
     60_000,
   );
+
+  test(
+    "a rebuilt request lists the file working set after its steps are summarized",
+    async () => {
+      await withEnv(
+        { OMP_CONTEXT_EXTRA_ORIGINAL_TOKENS: "0", OMP_CONTEXT_THRESHOLD_TOKENS: "1" },
+        async () => {
+          const { session, server, dir } = await startHarness([
+            {
+              items: [
+                {
+                  type: "toolCall",
+                  name: "read",
+                  arguments: { path: "src/a.ts:2-3,5-6", i: "inspect a ranges" },
+                },
+                {
+                  type: "toolCall",
+                  name: "read",
+                  arguments: { path: "src/b.ts", i: "inspect b" },
+                },
+              ],
+            },
+            {
+              items: [
+                {
+                  type: "toolCall",
+                  name: "edit",
+                  arguments: {
+                    input:
+                      '@@:open src/b.ts\n@@:find\nexport const greeting = "hello";\n@@:rep\nexport const greeting = "hi";',
+                    i: "adjust b greeting",
+                  },
+                },
+                {
+                  type: "toolCall",
+                  name: "write",
+                  arguments: { path: "src/c.ts", content: "note\n", i: "add c note" },
+                },
+              ],
+            },
+            reply("alpha reply", { input: 200_000, output: 5_000 }),
+            calls({
+              name: "ctx_note",
+              arguments: { source: "s0-2", summary: "working set summary" },
+            }),
+            reply("done", 200_000),
+            reply("reuse", 200_000),
+          ]);
+          mkdirSync(join(dir, "src"), { recursive: true });
+          writeFileSync(
+            join(dir, "src/a.ts"),
+            "ONE_SENTINEL\nTWO_SENTINEL\nTHREE_SENTINEL\nFOUR_SENTINEL\nFIVE_SENTINEL\nSIX_SENTINEL\nSEVEN_SENTINEL\n",
+          );
+          writeFileSync(join(dir, "src/b.ts"), 'export const greeting = "hello";\n');
+
+          await session.prompt("alpha");
+          await session.prompt("beta");
+          expect(server.requestCount).toBe(5);
+
+          const readBody = serializedBody(server, 1);
+          expect(readBody).toContain("TWO_SENTINEL");
+          expect(readBody).toContain("SIX_SENTINEL");
+          expect(readBody).not.toContain("ONE_SENTINEL");
+          expect(readBody).not.toContain("SEVEN_SENTINEL");
+
+          const body = serializedBody(server, 4);
+          expect(body).toContain("[n0 | s0-2]");
+          expect(body).toContain("working set summary");
+          expect(body).not.toContain("alpha reply");
+          expect(body).not.toContain("TWO_SENTINEL");
+          expect(body).not.toContain("SIX_SENTINEL");
+          expect(count(body, "<context-rebuilt>")).toBe(1);
+          expect(count(body, "<file-working-set>")).toBe(1);
+          expect(count(body, "src/a.ts:2-3,5-6")).toBe(1);
+
+          const notices = rebuiltNotices(server, 4);
+          expect(notices).toHaveLength(1);
+          const noticeText = notices[0]!.text;
+          expect(noticeText).toContain(
+            "[s0] read — inspect a ranges\n- src/a.ts:2-3,5-6",
+          );
+          expect(noticeText).toContain("[s0] read — inspect b\n- src/b.ts");
+          expect(noticeText).toContain("[s1] edit — adjust b greeting\n- src/b.ts");
+          expect(noticeText).toContain("[s1] write — add c note\n- src/c.ts");
+          expect(noticeText.indexOf("[s1] edit")).toBeLessThan(
+            noticeText.indexOf("[s0] read"),
+          );
+          expect(noticeText.indexOf("[s0] read — inspect a ranges")).toBeLessThan(
+            noticeText.indexOf("[s0] read — inspect b"),
+          );
+          expect(count(noticeText, "[s0] read")).toBe(2);
+          expect(
+            reminderTexts(server, 4).filter((text) => text.includes("<context-rebuilt>")),
+          ).toEqual([]);
+          const lastMarker = stepMarkers(server, 4).at(-1);
+          expect(lastMarker).toBeDefined();
+          expect(notices[0]!.position).toBe(lastMarker!.position + 1);
+
+          await session.prompt("reuse");
+          expect(server.requestCount).toBe(6);
+          const reused = rebuiltNotices(server, 5);
+          expect(reused).toHaveLength(1);
+          expect(reused[0]!.text).toBe(noticeText);
+          expect(reused[0]!.position).toBe(notices[0]!.position);
+          expect(count(serializedBody(server, 5), "<context-rebuilt>")).toBe(1);
+          expect(count(serializedBody(server, 5), "[n0 | s0-2]")).toBe(1);
+          expectAppendOnly(server, 4, 5);
+        },
+      );
+    },
+    30_000,
+  );
 });
 
 describe("omp extension manual compaction", () => {
@@ -968,7 +1080,7 @@ describe("omp extension manual compaction", () => {
 
         const rebuiltNotice = rebuiltNotices(server, requests);
         expect(rebuiltNotice).toHaveLength(1);
-        expect(rebuiltNotice[0]?.text).toBe(prompts.rebuildNotice);
+        expect(rebuiltNotice[0]?.text).toBe(prompts.rebuildNotice());
         expect(count(next, "<context-rebuilt>")).toBe(1);
         expect(
           reminderTexts(server, requests).filter((text) => text.includes("<context-rebuilt>")),
@@ -990,7 +1102,7 @@ describe("omp extension manual compaction", () => {
         expect(server.requestCount).toBe(requests + 2);
         const reusedNotice = rebuiltNotices(server, requests + 1);
         expect(reusedNotice).toHaveLength(1);
-        expect(reusedNotice[0]?.text).toBe(prompts.rebuildNotice);
+        expect(reusedNotice[0]?.text).toBe(prompts.rebuildNotice());
         expect(reusedNotice[0]?.position).toBe(rebuiltNotice[0]!.position);
         expect(count(serializedBody(server, requests + 1), "<context-rebuilt>")).toBe(1);
         expectAppendOnly(server, requests, requests + 1);
@@ -1011,7 +1123,7 @@ describe("omp extension manual compaction", () => {
         expect(server.requestCount).toBe(requests + 3);
         const replacedNotice = rebuiltNotices(server, requests + 2);
         expect(replacedNotice).toHaveLength(1);
-        expect(replacedNotice[0]?.text).toBe(prompts.rebuildNotice);
+        expect(replacedNotice[0]?.text).toBe(prompts.rebuildNotice());
         expect(replacedNotice[0]?.position).toBeGreaterThan(rebuiltNotice[0]!.position);
         expect(count(serializedBody(server, requests + 2), "<context-rebuilt>")).toBe(1);
         const finalMarker = stepMarkers(server, requests + 2).at(-1);
@@ -1047,7 +1159,7 @@ describe("omp extension manual compaction", () => {
       expect(markerIds(server, 0)).toEqual([]);
       const notices = rebuiltNotices(server, 0);
       expect(notices).toHaveLength(1);
-      expect(notices[0]?.text).toBe(prompts.rebuildNotice);
+      expect(notices[0]?.text).toBe(prompts.rebuildNotice());
       expect(notices[0]?.position).toBe(0);
       expect(reminderTexts(server, 0)).toEqual([]);
     },
@@ -1236,7 +1348,7 @@ describe("omp extension manual compaction", () => {
 
         const reopenedNotice = rebuiltNotices(resumed.server, 0);
         expect(reopenedNotice).toHaveLength(1);
-        expect(reopenedNotice[0]?.text).toBe(prompts.rebuildNotice);
+        expect(reopenedNotice[0]?.text).toBe(prompts.rebuildNotice());
         expect(count(body, "<context-rebuilt>")).toBe(1);
         const reopenedMarker = stepMarkers(resumed.server, 0).at(-1);
         expect(reopenedMarker).toBeDefined();
@@ -1258,7 +1370,7 @@ describe("omp extension manual compaction", () => {
         expect(markerIds(resumed.server, 1).filter((id) => id <= 1)).toEqual([]);
         const switchedNotice = rebuiltNotices(resumed.server, 1);
         expect(switchedNotice).toHaveLength(1);
-        expect(switchedNotice[0]?.text).toBe(prompts.rebuildNotice);
+        expect(switchedNotice[0]?.text).toBe(prompts.rebuildNotice());
         expect(count(rebuilt, "<context-rebuilt>")).toBe(1);
         expect(switchedNotice[0]?.position).toBeGreaterThan(reopenedNotice[0]!.position);
         const switchedMarkers = stepMarkers(resumed.server, 1);
@@ -1273,6 +1385,72 @@ describe("omp extension manual compaction", () => {
       }
     },
     60_000,
+  );
+
+  test(
+    "an idle rebuild records the working set and a later clear drops it",
+    async () => {
+      await withEnv({ OMP_CONTEXT_THRESHOLD_TOKENS: "128000" }, async () => {
+        const ui: { message: string; type?: "info" | "warning" | "error" }[] = [];
+        const { session, server, dir } = await startHarness(
+          [
+            reply("alpha done"),
+            {
+              items: [
+                {
+                  type: "toolCall",
+                  name: "read",
+                  arguments: { path: "src/a.ts:2-3", i: "inspect a" },
+                },
+              ],
+            },
+            reply("beta done"),
+            reply("gamma done"),
+            reply("delta done"),
+          ],
+          { mode: "tui", ui: recordingUi(ui) },
+        );
+        mkdirSync(join(dir, "src"), { recursive: true });
+        writeFileSync(
+          join(dir, "src/a.ts"),
+          "ONE_SENTINEL\nSECOND_SENTINEL\nTHIRD_SENTINEL\n",
+        );
+
+        await session.prompt("alpha");
+        await session.prompt("beta");
+        expect(server.requestCount).toBe(3);
+
+        const runner = session.extensionRunner;
+        if (runner === undefined) throw new Error("extension runner missing");
+        expect((await runner.emitInput("/compact", undefined, "interactive")).handled).toBe(
+          true,
+        );
+        expect(server.requestCount).toBe(3);
+
+        await session.prompt("gamma");
+        expect(server.requestCount).toBe(4);
+        const manual = rebuiltNotices(server, 3);
+        expect(manual).toHaveLength(1);
+        expect(manual[0]!.text).toContain("<file-working-set>");
+        expect(manual[0]!.text).toContain("[s1] read — inspect a\n- src/a.ts:2-3");
+        expect(count(serializedBody(server, 3), "<context-rebuilt>")).toBe(1);
+        expect(serializedBody(server, 3)).toContain("SECOND_SENTINEL");
+
+        await session.resetSessionContext();
+        await session.prompt("delta");
+        expect(server.requestCount).toBe(5);
+        const cleared = serializedBody(server, 4);
+        expect(rebuiltNotices(server, 4)).toEqual([]);
+        expect(cleared).not.toContain("<file-working-set>");
+        expect(cleared).not.toContain("src/a.ts");
+        expect(cleared).not.toContain("SECOND_SENTINEL");
+        expect(cleared).not.toContain("alpha done");
+        expect(cleared).not.toContain("beta done");
+        expect(cleared).not.toContain("gamma done");
+        expect(markerIds(server, 4)).toEqual([]);
+      });
+    },
+    30_000,
   );
 });
 
@@ -1450,11 +1628,11 @@ describe("omp extension subagents", () => {
 
           const initialNotice = rebuiltNotices(child.server, 0);
           expect(initialNotice).toHaveLength(1);
-          expect(initialNotice[0]?.text).toBe(prompts.rebuildNotice);
+          expect(initialNotice[0]?.text).toBe(prompts.rebuildNotice());
           expect(initialNotice[0]?.position).toBe(0);
           const secondNotice = rebuiltNotices(child.server, 1);
           expect(secondNotice).toHaveLength(1);
-          expect(secondNotice[0]?.text).toBe(prompts.rebuildNotice);
+          expect(secondNotice[0]?.text).toBe(prompts.rebuildNotice());
           const firstMarker = stepMarkers(child.server, 1).find((marker) => marker.id === 0);
           expect(firstMarker).toBeDefined();
           expect(secondNotice[0]?.position).toBe(firstMarker!.position + 1);
@@ -1463,7 +1641,8 @@ describe("omp extension subagents", () => {
           expect(thirdNotice[0]?.position).toBe(secondNotice[0]!.position);
           const compressedNotice = rebuiltNotices(child.server, 3);
           expect(compressedNotice).toHaveLength(1);
-          expect(compressedNotice[0]?.text).toBe(prompts.rebuildNotice);
+          expect(compressedNotice[0]?.text).toBe(prompts.rebuildNotice());
+          expect(compressedNotice[0]?.text).not.toContain("<file-working-set>");
           expect(count(compressed, "<context-rebuilt>")).toBe(1);
           const compressedMarker = stepMarkers(child.server, 3).at(-1);
           expect(compressedMarker).toBeDefined();
@@ -1477,7 +1656,7 @@ describe("omp extension subagents", () => {
           expect(serializedBody(child.server, 4)).not.toContain("CHILD_ORIGINAL_MARK");
           const reusedNotice = rebuiltNotices(child.server, 4);
           expect(reusedNotice).toHaveLength(1);
-          expect(reusedNotice[0]?.text).toBe(prompts.rebuildNotice);
+          expect(reusedNotice[0]?.text).toBe(prompts.rebuildNotice());
           expect(reusedNotice[0]?.position).toBe(compressedNotice[0]!.position);
           expectAppendOnly(child.server, 3, 4);
 

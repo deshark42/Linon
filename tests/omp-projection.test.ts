@@ -445,7 +445,7 @@ describe("projection", () => {
     const entries = chain([user, assistant]);
     const events = history(entries);
     const state = restore(events, []);
-    state.reminders = [{ after: -1, text: prompts.rebuildNotice }];
+    state.reminders = [{ after: -1, text: prompts.rebuildNotice() }];
 
     const projected = project(
       entries.filter((entry) => entry.type === "message").map((entry) => entry.message as AgentMessage),
@@ -457,10 +457,10 @@ describe("projection", () => {
     expect(projected.map((message) => message.role)).toEqual(["developer", "user", "assistant"]);
     expect(projected[0]).toMatchObject({
       role: "developer",
-      content: prompts.rebuildNotice,
+      content: prompts.rebuildNotice(),
       synthetic: true,
     });
-    expect(projectedText(projected).split(prompts.rebuildNotice).length - 1).toBe(1);
+    expect(projectedText(projected).split(prompts.rebuildNotice()).length - 1).toBe(1);
     expect(projectedText(projected)).not.toContain("<step-end");
   });
 
@@ -472,7 +472,7 @@ describe("projection", () => {
     const ops = [leaf(reply.id, "call_0", "n0", 0, 0, "covered reply")];
     const state = restore(events, ops);
     state.visible = [{ id: "n0", start: 0, end: 0, level: 1, summary: "covered reply" }];
-    state.reminders = [{ after: 0, text: prompts.rebuildNotice }];
+    state.reminders = [{ after: 0, text: prompts.rebuildNotice() }];
 
     const projected = project(
       entries.filter((entry) => entry.type === "message").map((entry) => entry.message as AgentMessage),
@@ -485,7 +485,7 @@ describe("projection", () => {
         message.role === "assistant" && summaryText(message) === renderSummary(state.visible[0]!),
     );
     const notice = projected.find(
-      (message) => message.role === "developer" && summaryText(message) === prompts.rebuildNotice,
+      (message) => message.role === "developer" && summaryText(message) === prompts.rebuildNotice(),
     );
 
     expect(summary).toBeDefined();
@@ -493,7 +493,45 @@ describe("projection", () => {
     expect(projected.indexOf(notice!)).toBe(projected.indexOf(summary!) + 1);
     expect(projectedText(projected)).not.toContain("<step-end");
     expect(decompress(state, events, "n0")).toContain("reply");
-    expect(decompress(state, events, "n0")).not.toContain(prompts.rebuildNotice);
+    expect(decompress(state, events, "n0")).not.toContain(prompts.rebuildNotice());
+  });
+
+  test("embeds one file working set in a rebuild notice without exposing it to decompression", () => {
+    const user = userEntry("go");
+    const reply = assistantEntry([textBlock("reply")]);
+    const entries = chain([user, reply]);
+    const events = history(entries);
+    const ops = [leaf(reply.id, "call_0", "n0", 0, 0, "covered reply")];
+    const state = restore(events, ops);
+    state.visible = [{ id: "n0", start: 0, end: 0, level: 1, summary: "covered reply" }];
+    const workingSet = [
+      prompts.fileOperation(18, "edit", "adjust session restore", [
+        "src/session.ts",
+        "tests/session.test.ts",
+      ]),
+      prompts.fileOperation(17, "read", "", ["src/session.ts:42-78,171-212"]),
+    ].join("\n\n");
+    const text = prompts.rebuildNotice(workingSet);
+    state.reminders = [{ after: 0, text }];
+
+    const projected = project(
+      entries.filter((entry) => entry.type === "message").map((entry) => entry.message as AgentMessage),
+      events,
+      state,
+      entries,
+    );
+    const notice = projected.find(
+      (message) => message.role === "developer" && summaryText(message) === text,
+    );
+    const decompressed = decompress(state, events, "n0");
+
+    expect(notice).toBeDefined();
+    expect(projectedText(projected).split("<file-working-set>").length - 1).toBe(1);
+    expect(summaryText(notice!)).toContain("[s18] edit — adjust session restore");
+    expect(summaryText(notice!)).toContain("- src/session.ts\n- tests/session.test.ts");
+    expect(summaryText(notice!)).toContain("[s17] read\n- src/session.ts:42-78,171-212");
+    expect(decompressed).not.toContain("<file-working-set>");
+    expect(decompressed).not.toContain("src/session.ts");
   });
 
   test("a correction leaves the displayed snapshot while decompression shows the new text", () => {

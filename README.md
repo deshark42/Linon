@@ -100,6 +100,14 @@ omp plugin install <本仓库路径>     # 链接 checkout，之后启动的会�
 
 自动重建时，插件在触发重建的请求中加入一条 `<context-rebuilt>` 通知，说明部分历史可能已改用摘要展示。手动执行 `/compact` 后，通知随下一次对话请求发给模型。后续请求沿用这条通知，直到再次重建时用新通知替换它。通知不影响每 25 步一次的摘要提醒。
 
+### 重建后能看到哪些文件记录
+
+通知里的[文件工作集](.agents/notes/implemented/feature/2026-12-27-file-working-set.md)默认列出当前 Agent 在本分支最近 **32 次**成功的文件 `read`、`edit` 和 `write`。插件直接使用会话记录，无需重新打开文件。即使某一步只剩摘要，Agent 仍能看到 Step ID、工具名、路径和当时提供的操作意图。读取时指定的行号范围也会保留。文件后来可能已更改，行号以读取时为准。
+
+较新的 Step 排在前面，同一步内按调用顺序展示。重复读取同一文件分别计数，一次多段读取或多文件编辑各算一次。单独读取目录、搜索、给其他 Agent 发消息的 `write` 和失败的调用都不占名额。没有符合条件的操作时，通知会省略这一部分。
+
+一次 `read` 同时包含文件和目录时，omp 的历史记录可能缺少各项的类型标记，目录路径也可能随文件一起列出。
+
 ## 重建时保留哪些原文
 
 未摘要的 Step 始终完整保留。插件先为全部已摘要历史选择一组摘要，较近的内容通常更详细。缺少父摘要时会展示子摘要，因此摘要数可以暂时超过预算。节点之间未被覆盖的用户原话和 Harness 消息仍在原位。
@@ -127,6 +135,7 @@ OMP_CONTEXT_EXTRA_ORIGINAL_TOKENS=4000 OMP_CONTEXT_RETENTION_HORIZON=150 omp -e 
 | `OMP_CONTEXT_EXTRA_ORIGINAL_TOKENS` | `8000` | 相对叶子摘要允许额外保留的原文 tokens，取非负整数 |
 | `OMP_CONTEXT_RETENTION_HORIZON` | `100` | 原文价值衰减至零的距离，单位为 Step，取正整数 |
 | `OMP_CONTEXT_VISIBLE_SUMMARIES` | `96` | 重建时选择摘要节点的软预算 |
+| `OMP_CONTEXT_FILE_OPERATIONS` | `32` | 重建通知中最多展示的文件读写调用次数，取正整数。通知计入上下文用量，不扣额外原文预算 |
 | `OMP_CONTEXT_REMINDER_STEPS` | `25` | 两次叶子摘要提醒之间的步数，与原文预算独立 |
 | `OMP_CONTEXT_THRESHOLD_RATIO` | `0.75` | 可用输入预算中用于触发重建的比例，大于 0 且不超过 1 |
 | `OMP_CONTEXT_THRESHOLD_TOKENS` | `128000` | 调整阈值的绝对上限，单位为 tokens |

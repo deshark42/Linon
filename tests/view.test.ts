@@ -129,6 +129,7 @@ type Request = {
   inputBudget: number;
   estimatedTokens: number;
   manual?: boolean;
+  fileOperations?: () => string;
 };
 
 const request = (overrides: Partial<Request> = {}): Request => ({
@@ -230,14 +231,14 @@ function run(
   return { state, view };
 }
 
-const notice = prompts.rebuildNotice;
+const notice = prompts.rebuildNotice();
 const reminderSteps = (view: ViewCheckpoint): number[] =>
   view.reminders
-    .filter((reminder) => reminder.text !== notice)
+    .filter((reminder) => !reminder.text.startsWith(notice))
     .map((reminder) => reminder.after);
 const noticeSteps = (view: ViewCheckpoint): number[] =>
   view.reminders
-    .filter((reminder) => reminder.text === notice)
+    .filter((reminder) => reminder.text.startsWith(notice))
     .map((reminder) => reminder.after);
 
 describe('adjustmentThreshold', () => {
@@ -1058,5 +1059,130 @@ describe('prepareView manual rebuild', () => {
     expect(manual.view.rebuiltBy).toBe('manual');
     expect(manual.view.reminders.map((reminder) => reminder.text)).toEqual([notice]);
     expect(noticeSteps(manual.view)).toEqual([-1]);
+  });
+});
+
+describe('prepareView file working set', () => {
+  const workingSet = (label: string): string =>
+    [
+      prompts.fileOperation(18, 'edit', `adjust ${label}`, [
+        'src/session.ts',
+        'tests/session.test.ts',
+      ]),
+      prompts.fileOperation(17, 'read', '', ['src/session.ts:42-78,171-212']),
+    ].join('\n\n');
+
+  test('formats it at most once and only when a rebuild emits a notice', () => {
+    const events = timeline(10);
+    const ops = [leafOp('n0', 0, 9)];
+    const calls: string[] = [];
+    const initial = run([], events, undefined, {
+      fileOperations: () => {
+        calls.push('initial');
+        return workingSet('initial');
+      },
+    });
+    expect(initial.view.rebuiltBy).toBe('initial');
+    expect(calls).toEqual([]);
+
+    const ordinary = run(ops, events, initial.view, {
+      now: 1_000,
+      fileOperations: () => {
+        calls.push('ordinary');
+        return workingSet('ordinary');
+      },
+    });
+    expect(ordinary.view.rebuiltBy).toBe('initial');
+    expect(ordinary.state.reminders).toEqual([]);
+    expect(calls).toEqual([]);
+
+    const manual = run(ops, events, ordinary.view, {
+      now: 2_000,
+      manual: true,
+      fileOperations: () => {
+        calls.push('manual');
+        return workingSet('manual');
+      },
+    });
+    expect(manual.view.rebuiltBy).toBe('manual');
+    expect(calls).toEqual(['manual']);
+    expect(manual.state.reminders.map((reminder) => reminder.text)).toEqual([
+      prompts.rebuildNotice(workingSet('manual')),
+    ]);
+    expect(manual.state.reminders[0]!.text.split('<file-working-set>').length - 1).toBe(1);
+  });
+
+  test('replaces the working set on each rebuild and keeps it between rebuilds', () => {
+    const events = timeline(10);
+    const ops = [leafOp('n0', 0, 9)];
+    const initial = run(ops, events, undefined, { model: 'provider/a' });
+    const manual = run(ops, events, initial.view, {
+      now: 1_000,
+      manual: true,
+      fileOperations: () => workingSet('first'),
+    });
+    expect(manual.view.rebuiltBy).toBe('manual');
+    expect(manual.view.reminders[0]!.text).toContain('adjust first');
+
+    const stale = run(ops, events, manual.view, {
+      now: 2_000,
+      fileOperations: () => workingSet('unused'),
+    });
+    expect(stale.view.rebuiltBy).toBe('manual');
+    expect(stale.view.reminders).toEqual(manual.view.reminders);
+    expect(stale.view.reminders[0]!.text).not.toContain('unused');
+    expect(Object.isFrozen(stale.view.reminders[0]!)).toBe(true);
+
+    const automatic = run(ops, events, stale.view, {
+      model: 'provider/b',
+      now: 3_000,
+      fileOperations: () => workingSet('second'),
+    });
+    expect(automatic.view.rebuiltBy).toBe('model');
+    expect(automatic.view.reminders.map((reminder) => reminder.text)).toEqual([
+      prompts.rebuildNotice(workingSet('second')),
+    ]);
+    expect(automatic.view.reminders[0]!.text).not.toContain('adjust first');
+
+    const manualAgain = run(ops, events, automatic.view, {
+      now: 4_000,
+      manual: true,
+      fileOperations: () => workingSet('third'),
+    });
+    expect(manualAgain.view.rebuiltBy).toBe('manual');
+    expect(manualAgain.view.reminders[0]!.text).toContain('adjust third');
+    expect(manualAgain.view.reminders[0]!.text).not.toContain('adjust second');
+    expect(manualAgain.view.reminders[0]!.text.split('<file-working-set>').length - 1).toBe(1);
+
+    const cleared = run(ops, events, manualAgain.view, {
+      now: 5_000,
+      manual: true,
+      fileOperations: () => '',
+    });
+    expect(cleared.view.rebuiltBy).toBe('manual');
+    expect(cleared.view.reminders.map((reminder) => reminder.text)).toEqual([notice]);
+    expect(cleared.view.reminders[0]!.text).not.toContain('<file-working-set>');
+  });
+
+  test('omits the working set when the formatter returns no operations', () => {
+    const events = timeline(10);
+    const ops = [leafOp('n0', 0, 9)];
+    const initial = run(ops, events, undefined);
+    const manual = run(ops, events, initial.view, {
+      now: 1_000,
+      manual: true,
+      fileOperations: () => '',
+    });
+    expect(manual.view.rebuiltBy).toBe('manual');
+    expect(noticeSteps(manual.view)).toEqual([9]);
+    expect(manual.state.reminders.map((reminder) => reminder.text)).toEqual([notice]);
+    expect(manual.view.reminders[0]!.text).not.toContain('<file-working-set>');
+
+    const elapsed = run(ops, events, manual.view, {
+      now: 2_000,
+      fileOperations: () => workingSet('late'),
+    });
+    expect(elapsed.view.rebuiltBy).toBe('manual');
+    expect(elapsed.state.reminders.map((reminder) => reminder.text)).toEqual([notice]);
   });
 });
