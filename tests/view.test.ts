@@ -3,6 +3,7 @@ import {
   adjustmentThreshold,
   applyView,
   defaultConfig,
+  forceThreshold,
   prepareView,
   selectVisible,
   type ViewCheckpoint,
@@ -145,6 +146,7 @@ type Request = {
   inputBudget: number;
   estimatedTokens: number;
   manual?: boolean;
+  agent?: boolean;
   fileOperations?: () => string;
 };
 
@@ -256,6 +258,21 @@ function run(
   return { state, view };
 }
 
+/**
+ * A checkpoint that has observed fresh usage after its rebuild, so staged
+ * reminders and forced rebuilds are no longer gated.
+ */
+function settled(
+  overrides: Partial<Request> = {},
+  steps = 10,
+  viewConfig: ViewConfig = config(TIGHT),
+): { view: ViewCheckpoint; events: HistoryEvent[] } {
+  const { view: initial } = run([], timeline(steps), undefined, overrides, viewConfig);
+  const events = timeline(steps + 1, { [steps]: 50_000 });
+  const { view } = run([], events, initial, { ...overrides, now: 1_000 }, viewConfig);
+  return { view, events };
+}
+
 const notice = prompts.rebuildNotice();
 const reminderSteps = (view: ViewCheckpoint): number[] =>
   view.reminders
@@ -265,6 +282,12 @@ const noticeSteps = (view: ViewCheckpoint): number[] =>
   view.reminders
     .filter((reminder) => reminder.text.startsWith(notice))
     .map((reminder) => reminder.after);
+
+/** Reminder text for every non-notice marker in display order. */
+const reminderTexts = (view: ViewCheckpoint): string[] =>
+  view.reminders
+    .filter((reminder) => !reminder.text.startsWith(notice))
+    .map((reminder) => reminder.text);
 
 describe('adjustmentThreshold', () => {
   test('uses the smaller of the ratio budget and the absolute cap', () => {
@@ -511,6 +534,19 @@ describe('selectVisible', () => {
   });
 });
 
+describe('forceThreshold', () => {
+  test('takes a share of the input budget below the absolute cap', () => {
+    expect(forceThreshold(100_000)).toBe(90_000);
+    expect(forceThreshold(128_000)).toBe(115_200);
+    expect(forceThreshold(200_000)).toBe(180_000);
+  });
+
+  test('stops at the absolute forced cap', () => {
+    expect(forceThreshold(256_000)).toBe(192_000);
+    expect(forceThreshold(400_000)).toBe(192_000);
+  });
+});
+
 describe('prepareView', () => {
   test('rebuilds on the first view and displays summaries', () => {
     const events = timeline(6);
@@ -660,17 +696,17 @@ describe('prepareView', () => {
     const state = stateFrom(ops, events);
     state.visibleBudget = 1;
     const rebuilt: ViewCheckpoint = {
-      version: 1,
+      version: 2,
       model: 'provider/model',
       timestamp: 0,
       consumedSteps: 4,
       threshold: 96_000,
+      stage: 0,
+      forceThreshold: 115_200,
       visible: [left.node, right.node],
       reminders: [],
       displayed: [],
       protectedUsers: [],
-      pressure: false,
-      waiting: false,
       awaitingUsage: false,
       usageFloor: 4,
       reminderAnchor: 4,
@@ -717,282 +753,496 @@ describe('prepareView', () => {
     expect(switched.state.visible[0]!.summary).toBe('revised text');
   });
 
-  test('rebuilds at the adjustment threshold but not one token below', () => {
-    const base = leafOp('n0', 0, 3);
-    const { view: initial } = run([base], timeline(10), undefined);
-    const events = timeline(11, { 10: 50_000 });
-    const seen = run([base], events, initial);
-    expect(seen.view.awaitingUsage).toBe(false);
-    const ops = [base, revisionOp(base.node, 'r10', 'revised text')];
-    const below = run(ops, events, seen.view, { now: 1_000, estimatedTokens: 95_999 });
-    expect(below.view.rebuiltBy).toBe('initial');
-    expect(noticeSteps(below.view)).toEqual([]);
-    expect(below.state.visible[0]!.summary).toBe('summary n0');
-    const at = run(ops, events, seen.view, { now: 1_000, estimatedTokens: 96_000 });
-    expect(at.view.rebuiltBy).toBe('threshold');
-    expect(noticeSteps(at.view)).toEqual([10]);
-    expect(at.state.visible[0]!.summary).toBe('revised text');
+  test('rebuilds a cold request whose estimate already reaches the force threshold', () => {
+    const { view } = run([], timeline(10), undefined, { estimatedTokens: 115_200 });
+    expect(view.rebuiltBy).toBe('forced');
+    expect(noticeSteps(view)).toEqual([9]);
+    expect(reminderSteps(view)).toEqual([]);
+    expect(view.stage).toBe(0);
+    expect(view.awaitingUsage).toBe(true);
+    expect(view.usageFloor).toBe(10);
+    expect(view.forceThreshold).toBe(115_200);
   });
 
-  test('treats usage exactly at the threshold as not under pressure', () => {
-    const first = run([], timeline(10), undefined);
-    const events = timeline(11, { 10: 96_000 });
-    const second = run([], events, first.view);
-    expect(second.view.pressure).toBe(false);
-    expect(second.view.waiting).toBe(false);
-    expect(second.view.reminders).toEqual([]);
+  test('honors an agent rebuild request before the first display', () => {
+    const { view } = run([], timeline(4), undefined, { agent: true });
+    expect(view.rebuiltBy).toBe('agent');
+    expect(noticeSteps(view)).toEqual([3]);
+    expect(view.stage).toBe(0);
+    expect(view.awaitingUsage).toBe(true);
   });
 
-  test('keeps reminders across reuse and clears them on a rebuild', () => {
-    const first = run([], timeline(0), undefined);
-    const warned = run([], timeline(25), first.view);
-    expect(reminderSteps(warned.view)).toEqual([24]);
-    expect(noticeSteps(warned.view)).toEqual([]);
-    const reused = run([], timeline(25), warned.view, { now: 1_000 });
-    expect(reminderSteps(reused.view)).toEqual([24]);
-    expect(noticeSteps(reused.view)).toEqual([]);
-    const switched = run([], timeline(25), reused.view, {
-      model: 'other/model',
-      now: 2_000,
+  test('warns on a cold estimate between the reminder and force thresholds', () => {
+    const { view } = run([], timeline(10), undefined, { estimatedTokens: 105_600 });
+    expect(view.rebuiltBy).toBe('initial');
+    expect(noticeSteps(view)).toEqual([]);
+    expect(reminderSteps(view)).toEqual([9]);
+    expect(view.reminders).toHaveLength(1);
+    expect(view.reminders[0]!.atGapEnd).toBe(true);
+    expect(view.reminders[0]!.text).toContain('Context: 105,600 tokens');
+    expect(view.reminders[0]!.text).toContain(prompts.rebuildHint(2, 115_200));
+    expect(view.stage).toBe(2);
+    expect(view.awaitingUsage).toBe(true);
+
+    const empty = run([], [], undefined, { estimatedTokens: 105_600 });
+    expect(reminderSteps(empty.view)).toEqual([-1]);
+    expect(empty.view.reminders[0]!.atGapEnd).toBe(true);
+    expect(empty.view.stage).toBe(2);
+  });
+
+  test('shows no reminder on a low cold estimate', () => {
+    const { view } = run([], timeline(3), undefined);
+    expect(view.rebuiltBy).toBe('initial');
+    expect(view.reminders).toEqual([]);
+    expect(view.stage).toBe(0);
+    expect(view.awaitingUsage).toBe(true);
+    expect(view.usageFloor).toBe(3);
+    expect(view.forceThreshold).toBe(115_200);
+  });
+
+  test('reminds at each stage point without rebuilding below the force threshold', () => {
+    const { view: base, events } = settled();
+    const below = run([], events, base, { now: 2_000, estimatedTokens: 95_999 });
+    expect(below.view.stage).toBe(0);
+    expect(reminderSteps(below.view)).toEqual([]);
+    let view = below.view;
+    const points = [96_000, 105_600, 110_400, 112_800];
+    const labels = ['96,000', '105,600', '110,400', '112,800'];
+    points.forEach((estimatedTokens, index) => {
+      const next = run([], events, view, { now: 3_000 + index, estimatedTokens });
+      expect(next.view.rebuiltBy).toBe('initial');
+      expect(next.view.stage).toBe(index + 1);
+      expect(reminderSteps(next.view)).toHaveLength(index + 1);
+      expect(noticeSteps(next.view)).toEqual([]);
+      const text = reminderTexts(next.view)[index]!;
+      expect(text).toContain(prompts.rebuildHint(index + 1, 115_200));
+      expect(text).toContain(`Context: ${labels[index]} tokens`);
+      const last = next.view.reminders[next.view.reminders.length - 1]!;
+      expect(last.atGapEnd).toBe(true);
+      view = next.view;
     });
-    expect(reminderSteps(switched.view)).toEqual([]);
-    expect(noticeSteps(switched.view)).toEqual([24]);
-    expect(switched.view.reminders.map((reminder) => reminder.text)).toEqual([notice]);
+  });
+
+  test('skips to the highest reached stage and emits it only once', () => {
+    const { view: base, events } = settled({ inputBudget: 256_000 });
+    const jumped = run([], events, base, {
+      now: 2_000,
+      inputBudget: 256_000,
+      estimatedTokens: 178_000,
+    });
+    expect(jumped.view.rebuiltBy).toBe('initial');
+    expect(jumped.view.stage).toBe(3);
+    expect(reminderSteps(jumped.view)).toEqual([10]);
+    expect(reminderTexts(jumped.view)).toHaveLength(1);
+    expect(reminderTexts(jumped.view)[0]).toContain(prompts.rebuildHint(3, 192_000));
+    expect(reminderTexts(jumped.view)[0]).not.toContain(prompts.rebuildHint(2, 192_000));
+    expect(reminderTexts(jumped.view)[0]).not.toContain(prompts.rebuildHint(4, 192_000));
+    const again = run([], events, jumped.view, {
+      now: 3_000,
+      inputBudget: 256_000,
+      estimatedTokens: 178_000,
+    });
+    expect(again.view.stage).toBe(3);
+    expect(again.view.reminders).toEqual(jumped.view.reminders);
+    expect(Object.isFrozen(again.view.reminders[0]!)).toBe(true);
+    const below = run([], events, again.view, {
+      now: 4_000,
+      inputBudget: 256_000,
+      estimatedTokens: 110_400,
+    });
+    expect(below.view.stage).toBe(3);
+    expect(below.view.reminders).toEqual(jumped.view.reminders);
+    const final = run([], events, below.view, {
+      now: 5_000,
+      inputBudget: 256_000,
+      estimatedTokens: 184_000,
+    });
+    expect(final.view.stage).toBe(4);
+    expect(reminderSteps(final.view)).toEqual([10, 10]);
+    expect(reminderTexts(final.view)[1]).toContain(prompts.rebuildHint(4, 192_000));
+  });
+
+  test('keeps earlier stage markers through ordinary requests', () => {
+    const { view: base, events } = settled();
+    const stage1 = run([], events, base, { now: 2_000, estimatedTokens: 96_000 });
+    expect(reminderTexts(stage1.view)).toHaveLength(1);
+    const again = run([], events, stage1.view, { now: 3_000, estimatedTokens: 96_000 });
+    expect(again.view.stage).toBe(1);
+    expect(reminderTexts(again.view)).toEqual(reminderTexts(stage1.view));
+  });
+
+  test('does not reset stage progress for summary writes', () => {
+    const { view: base, events } = settled();
+    const stage1 = run([], events, base, { now: 2_000, estimatedTokens: 96_000 });
+    const leaf = leafOp('n0', 0, 9, 'r10');
+    const created = run([leaf], events, stage1.view, { now: 3_000, estimatedTokens: 100_000 });
+    expect(created.view.stage).toBe(1);
+    expect(reminderSteps(created.view)).toHaveLength(1);
+    const ops = [leaf, revisionOp(leaf.node, 'r10', 'revised')];
+    const revised = run(ops, events, created.view, { now: 4_000, estimatedTokens: 100_000 });
+    expect(revised.view.stage).toBe(1);
+    expect(reminderSteps(revised.view)).toHaveLength(1);
+    const stage2 = run(ops, events, revised.view, { now: 5_000, estimatedTokens: 105_600 });
+    expect(stage2.view.stage).toBe(2);
+    expect(reminderSteps(stage2.view)).toHaveLength(2);
+  });
+
+  test('clears stage progress and staged reminders on a manual rebuild', () => {
+    const { view: base, events } = settled();
+    const stage1 = run([], events, base, { now: 2_000, estimatedTokens: 96_000 });
+    const stage2 = run([], events, stage1.view, { now: 3_000, estimatedTokens: 105_600 });
+    expect(reminderSteps(stage2.view)).toHaveLength(2);
+    const manual = run([], events, stage2.view, {
+      now: 4_000,
+      estimatedTokens: 105_600,
+      manual: true,
+    });
+    expect(manual.view.rebuiltBy).toBe('manual');
+    expect(manual.view.stage).toBe(0);
+    expect(manual.view.reminders.map((reminder) => reminder.text)).toEqual([notice]);
+    expect(noticeSteps(manual.view)).toEqual([10]);
+    expect(manual.view.awaitingUsage).toBe(true);
+    const fresh = timeline(12, { 10: 50_000, 11: 50_000 });
+    const next = run([], fresh, manual.view, { now: 5_000, estimatedTokens: 96_000 });
+    expect(next.view.stage).toBe(1);
+    expect(next.view.rebuiltBy).toBe('manual');
+    expect(reminderSteps(next.view)).toEqual([11]);
+    expect(noticeSteps(next.view)).toEqual([10]);
+  });
+
+  test('forces at the exact threshold and warns one token below', () => {
+    const { view: base, events } = settled({ inputBudget: 200_000 });
+    const below = run([], events, base, {
+      now: 2_000,
+      inputBudget: 200_000,
+      estimatedTokens: 179_999,
+    });
+    expect(below.view.rebuiltBy).toBe('initial');
+    expect(below.view.stage).toBe(4);
+    expect(noticeSteps(below.view)).toEqual([]);
+    const at = run([], events, below.view, {
+      now: 3_000,
+      inputBudget: 200_000,
+      estimatedTokens: 180_000,
+    });
+    expect(at.view.rebuiltBy).toBe('forced');
+    expect(noticeSteps(at.view)).toEqual([10]);
+    expect(at.view.stage).toBe(0);
+    expect(at.view.forceThreshold).toBe(180_000);
+    expect(at.view.threshold).toBe(128_000);
+  });
+
+  test('stops forcing at the absolute cap even for a larger window', () => {
+    const { view: base, events } = settled({ inputBudget: 400_000 });
+    const below = run([], events, base, {
+      now: 2_000,
+      inputBudget: 400_000,
+      estimatedTokens: 191_999,
+    });
+    expect(below.view.rebuiltBy).toBe('initial');
+    expect(below.view.stage).toBe(4);
+    const at = run([], events, below.view, {
+      now: 3_000,
+      inputBudget: 400_000,
+      estimatedTokens: 192_000,
+    });
+    expect(at.view.rebuiltBy).toBe('forced');
+    expect(at.view.forceThreshold).toBe(192_000);
+    expect(at.view.threshold).toBe(128_000);
+  });
+
+  test('compares fractional stage and force levels a whole token at a time', () => {
+    const budget = 128_001;
+    const below = run([], timeline(10), undefined, {
+      inputBudget: budget,
+      estimatedTokens: 96_000,
+    });
+    expect(below.view.threshold).toBeCloseTo(96_000.75);
+    expect(below.view.forceThreshold).toBeCloseTo(115_200.9);
+    expect(below.view.stage).toBe(0);
+
+    const levels: Array<[number, number]> = [
+      [96_001, 1],
+      [105_600, 1],
+      [105_601, 2],
+      [110_400, 2],
+      [110_401, 3],
+      [112_800, 3],
+      [112_801, 4],
+    ];
+    for (const [estimatedTokens, stage] of levels) {
+      const { view } = run([], timeline(10), undefined, {
+        inputBudget: budget,
+        estimatedTokens,
+      });
+      expect(view.rebuiltBy).toBe('initial');
+      expect(view.stage).toBe(stage);
+    }
+
+    const gap = run([], timeline(10), undefined, {
+      inputBudget: budget,
+      estimatedTokens: 115_200,
+    });
+    expect(gap.view.rebuiltBy).toBe('initial');
+    expect(gap.view.stage).toBe(4);
+    expect(reminderTexts(gap.view)).toHaveLength(1);
+
+    const at = run([], timeline(10), undefined, {
+      inputBudget: budget,
+      estimatedTokens: 115_201,
+    });
+    expect(at.view.rebuiltBy).toBe('forced');
+    expect(at.view.forceThreshold).toBeCloseTo(115_200.9);
+  });
+
+  test('forces without staged reminders when the reminder point is not below the force point', () => {
+    const viewConfig = config({ thresholdRatio: 1, thresholdTokens: 1_000_000 });
+    const { view: base, events } = settled({}, 10, viewConfig);
+    const below = run([], events, base, { now: 2_000, estimatedTokens: 115_199 }, viewConfig);
+    expect(below.view.rebuiltBy).toBe('initial');
+    expect(below.view.stage).toBe(0);
+    expect(reminderSteps(below.view)).toEqual([]);
+    const at = run([], events, below.view, { now: 3_000, estimatedTokens: 115_200 }, viewConfig);
+    expect(at.view.rebuiltBy).toBe('forced');
+    expect(noticeSteps(at.view)).toEqual([10]);
+    expect(at.view.threshold).toBe(128_000);
+    expect(at.view.forceThreshold).toBe(115_200);
+  });
+
+  test('never turns a high estimate into an automatic rebuild', () => {
+    const initial = run([], timeline(24), undefined).view;
+    const leaves = Array.from({ length: 8 }, (_, index) =>
+      leafOp(`n${index}`, index * 3, index * 3 + 2, `r${index * 3 + 2}`),
+    );
+    const stored = new Map(leaves.map((op) => [op.node.id, op.node]));
+    const ops = [
+      ...leaves,
+      mergeWith(stored, 'n0', 'n1', 'r23'),
+      mergeWith(stored, 'n2', 'n3', 'r23'),
+      mergeWith(stored, 'n4', 'n5', 'r23'),
+      mergeWith(stored, 'n6', 'n7', 'r23'),
+      mergeWith(stored, 'n0-1', 'n2-3', 'r23'),
+      mergeWith(stored, 'n4-5', 'n6-7', 'r23'),
+    ];
+    const events = timeline(25, { 24: 1_000 });
+    const base = run(ops, events, initial, { now: 1_000, inputBudget: 200_000 });
+    expect(base.state.nodes.has('n0-7')).toBe(false);
+    let view = base.view;
+    for (const now of [2_000, 3_000, 4_000]) {
+      const next = run(ops, events, view, {
+        now,
+        inputBudget: 200_000,
+        estimatedTokens: 179_999,
+      });
+      expect(next.view.rebuiltBy).toBe('initial');
+      expect(noticeSteps(next.view)).toEqual([]);
+      view = next.view;
+    }
+    expect(view.stage).toBe(4);
+    expect(reminderSteps(view)).toEqual([24]);
+    expect(reminderTexts(view)).toHaveLength(1);
+    expect(reminderTexts(view)[0]).toContain(prompts.rebuildHint(4, 180_000));
+  });
+
+  test('rebuilds for an agent request below every automatic trigger', () => {
+    const events = timeline(10);
+    const base = leafOp('n0', 0, 9);
+    const first = run([base], events, undefined);
+    const ops = [base, revisionOp(base.node, 'r9', 'revised text')];
+    const agent = run(ops, events, first.view, {
+      now: 1_000,
+      estimatedTokens: 1_000,
+      agent: true,
+    });
+    expect(agent.view.rebuiltBy).toBe('agent');
+    expect(noticeSteps(agent.view)).toEqual([9]);
+    expect(agent.view.reminders.map((reminder) => reminder.text)).toEqual([notice]);
+    expect(agent.view.stage).toBe(0);
+    expect(agent.view.awaitingUsage).toBe(true);
+    expect(agent.view.usageFloor).toBe(10);
+    expect(agent.state.visible[0]!.summary).toBe('revised text');
+    const reused = run(ops, events, agent.view, { now: 2_000 });
+    expect(reused.view.rebuiltBy).toBe('agent');
+    expect(reused.view.reminders).toEqual(agent.view.reminders);
+    expect(noticeSteps(reused.view)).toEqual([9]);
+  });
+
+  test('lets other rebuild triggers win over an agent request', () => {
+    const { view: base, events } = settled();
+    const forced = run([], events, base, {
+      now: 2_000,
+      estimatedTokens: 115_200,
+      agent: true,
+    });
+    expect(forced.view.rebuiltBy).toBe('forced');
+    expect(noticeSteps(forced.view)).toEqual([10]);
+    const manual = run([], events, base, { now: 2_000, manual: true, agent: true });
+    expect(manual.view.rebuiltBy).toBe('manual');
+    const manualForced = run([], events, base, {
+      now: 2_000,
+      estimatedTokens: 115_200,
+      manual: true,
+    });
+    expect(manualForced.view.rebuiltBy).toBe('manual');
+    const model = run([], events, base, {
+      now: 2_000,
+      model: 'provider/other',
+      agent: true,
+    });
+    expect(model.view.rebuiltBy).toBe('model');
+    expect(noticeSteps(model.view)).toEqual([10]);
+    const idle = run([], events, base, {
+      now: base.timestamp + 72 * HOUR + 1,
+      agent: true,
+    });
+    expect(idle.view.rebuiltBy).toBe('resume');
+    const cold = run([], timeline(3), undefined, {
+      estimatedTokens: 115_200,
+      agent: true,
+    });
+    expect(cold.view.rebuiltBy).toBe('forced');
+  });
+
+  test('clears staged reminders when an agent rebuilds', () => {
+    const { view: base, events } = settled();
+    const stage1 = run([], events, base, { now: 2_000, estimatedTokens: 96_000 });
+    const stage2 = run([], events, stage1.view, { now: 3_000, estimatedTokens: 105_600 });
+    expect(reminderSteps(stage2.view)).toHaveLength(2);
+    const agent = run([], events, stage2.view, {
+      now: 4_000,
+      estimatedTokens: 105_600,
+      agent: true,
+    });
+    expect(agent.view.rebuiltBy).toBe('agent');
+    expect(agent.view.stage).toBe(0);
+    expect(agent.view.awaitingUsage).toBe(true);
+    expect(agent.view.reminders.map((reminder) => reminder.text)).toEqual([notice]);
+
+    const again = run([], events, agent.view, {
+      now: 5_000,
+      estimatedTokens: 105_600,
+      agent: true,
+    });
+    expect(again.view.rebuiltBy).toBe('agent');
+    expect(again.view.awaitingUsage).toBe(true);
+    expect(again.view.usageFloor).toBe(11);
+    expect(noticeSteps(again.view)).toEqual([10]);
+    expect(reminderSteps(again.view)).toEqual([]);
+    expect(again.view.reminders.map((reminder) => reminder.text)).toEqual([notice]);
+  });
+
+  test('waits for fresh usage before forcing again and warns while it waits', () => {
+    const { view: base, events } = settled();
+    const forced = run([], events, base, { now: 2_000, estimatedTokens: 115_200 });
+    expect(forced.view.rebuiltBy).toBe('forced');
+    expect(forced.view.awaitingUsage).toBe(true);
+    expect(forced.view.usageFloor).toBe(11);
+    expect(forced.view.stage).toBe(0);
+    expect(forced.view.reminders.map((reminder) => reminder.text)).toEqual([notice]);
+    const stale = run([], events, forced.view, { now: 3_000, estimatedTokens: 115_200 });
+    expect(stale.view.rebuiltBy).toBe('forced');
+    expect(stale.view.awaitingUsage).toBe(true);
+    expect(stale.view.reminders.map((reminder) => reminder.text)).toEqual([notice]);
+    const seen = timeline(12, { 10: 50_000, 11: 50_000 });
+    const warned = run([], seen, stale.view, { now: 4_000, estimatedTokens: 112_800 });
+    expect(warned.view.rebuiltBy).toBe('forced');
+    expect(warned.view.awaitingUsage).toBe(false);
+    expect(warned.view.stage).toBe(4);
+    expect(reminderSteps(warned.view)).toEqual([11]);
+    const again = run([], seen, warned.view, { now: 5_000, estimatedTokens: 115_200 });
+    expect(again.view.rebuiltBy).toBe('forced');
+    expect(again.view.stage).toBe(0);
+    expect(again.view.awaitingUsage).toBe(true);
+    expect(again.view.usageFloor).toBe(12);
+    expect(again.view.reminders.map((reminder) => reminder.text)).toEqual([notice]);
+    expect(noticeSteps(again.view)).toEqual([11]);
+  });
+
+  test('clears stage progress when a resume rebuilds', () => {
+    const { view: base, events } = settled();
+    const stage1 = run([], events, base, { now: 2_000, estimatedTokens: 96_000 });
+    const resumed = run([], timeline(12, { 11: 50_000 }), stage1.view, {
+      now: stage1.view.timestamp + 72 * HOUR + 1,
+      estimatedTokens: 1_000,
+    });
+    expect(resumed.view.rebuiltBy).toBe('resume');
+    expect(resumed.view.stage).toBe(0);
+    expect(resumed.view.reminders.map((reminder) => reminder.text)).toEqual([notice]);
+    expect(noticeSteps(resumed.view)).toEqual([11]);
+  });
+
+  test('reminds every 40 completed steps', () => {
+    const { view: initial } = run([], timeline(0), undefined);
+    const at39 = run([], timeline(39, { 38: 1_000 }), initial, { now: 1_000 });
+    expect(reminderSteps(at39.view)).toEqual([]);
+    const at40 = run([], timeline(40, { 39: 1_000 }), initial, { now: 2_000 });
+    expect(reminderSteps(at40.view)).toEqual([39]);
+    expect(reminderTexts(at40.view)[0]).toContain(prompts.hint);
+    expect(reminderTexts(at40.view)[0]).not.toContain('will rebuild automatically');
+    expect(at40.view.reminders[0]!.atGapEnd).toBeUndefined();
+    const at80 = run([], timeline(80, { 79: 1_000 }), at40.view, { now: 3_000 });
+    expect(reminderSteps(at80.view)).toEqual([39, 79]);
   });
 
   test('does not backfill a periodic reminder onto an existing session', () => {
-    const events = timeline(30);
-    const { view, state } = run([], events, undefined);
-    expect(view.reminderAnchor).toBe(30);
-    expect(state.reminders).toEqual([]);
+    const { view: first } = run([], timeline(30), undefined);
+    expect(first.reminderAnchor).toBe(30);
+    const next = run([], timeline(40, { 39: 1_000 }), first, { now: 1_000 });
+    expect(reminderSteps(next.view)).toEqual([]);
   });
 
-  test('reminds every configured number of completed steps', () => {
-    const first = run([], timeline(0), undefined);
-    const at25 = run([], timeline(25), first.view);
-    expect(reminderSteps(at25.view)).toEqual([24]);
-    const at50 = run([], timeline(50), at25.view);
-    expect(reminderSteps(at50.view)).toEqual([24, 49]);
-  });
-
-  test('restarts the reminder count after a leaf summary', () => {
-    const first = run([], timeline(0), undefined);
+  test('restarts the periodic count after a leaf summary', () => {
+    const { view: initial } = run([], timeline(0), undefined);
     const leaf = leafOp('n0', 0, 18, 'r19');
-    const created = run([leaf], timeline(20), first.view);
-    expect(created.view.reminders).toEqual([]);
-    const quiet = run([leaf], timeline(40), created.view);
-    expect(quiet.view.reminders).toEqual([]);
-    const at44 = run([leaf], timeline(44), quiet.view);
-    expect(at44.view.reminders).toEqual([]);
-    const later = run([leaf], timeline(45), at44.view);
-    expect(reminderSteps(later.view)).toEqual([44]);
+    const created = run([leaf], timeline(20, { 19: 1_000 }), initial, { now: 1_000 });
+    expect(created.view.reminderAnchor).toBe(20);
+    const at59 = run([leaf], timeline(59, { 58: 1_000 }), created.view, { now: 2_000 });
+    expect(reminderSteps(at59.view)).toEqual([]);
+    const at60 = run([leaf], timeline(60, { 59: 1_000 }), created.view, { now: 3_000 });
+    expect(reminderSteps(at60.view)).toEqual([59]);
   });
 
-  test('does not restart the reminder count after a parent merge', () => {
-    const first = run([], timeline(0), undefined);
-    const n0 = leafOp('n0', 0, 9, 'r19').node;
-    const n1 = leafOp('n1', 10, 18, 'r19').node;
-    const leaves = [leafOp('n0', 0, 9, 'r19'), leafOp('n1', 10, 18, 'r19')];
-    const created = run(leaves, timeline(20), first.view);
-    const mergedOps = [...leaves, mergeOp('n0-1', n0, n1, 'r30')];
-    const merged = run(mergedOps, timeline(31), created.view);
-    const later = run(mergedOps, timeline(45), merged.view);
-    expect(reminderSteps(later.view)).toEqual([44]);
+  test('does not restart the periodic count after a parent merge', () => {
+    const { view: initial } = run([], timeline(0), undefined);
+    const left = leafOp('n0', 0, 9, 'r19');
+    const right = leafOp('n1', 10, 18, 'r19');
+    const created = run([left, right], timeline(20, { 19: 1_000 }), initial, { now: 1_000 });
+    expect(created.view.reminderAnchor).toBe(20);
+    const ops = [left, right, mergeOp('n0-1', left.node, right.node, 'r30')];
+    const merged = run(ops, timeline(31, { 30: 1_000 }), created.view, { now: 2_000 });
+    expect(merged.view.reminderAnchor).toBe(20);
+    const at60 = run(ops, timeline(60, { 59: 1_000 }), merged.view, { now: 3_000 });
+    expect(reminderSteps(at60.view)).toEqual([59]);
   });
 
-  test('ignores usage that predates the displayed rebuild', () => {
-    const events = timeline(10, { 9: 132_000 });
-    const { view, state } = run([], events, undefined, { estimatedTokens: 1_000 });
-    expect(view.awaitingUsage).toBe(true);
-    expect(state.reminders).toEqual([]);
+  test('keeps the periodic count when only a stage reminder fires', () => {
+    const { view: initial } = run([], timeline(0), undefined);
+    const events = timeline(11, { 10: 1_000 });
+    const base = run([], events, initial, { now: 1_000 }).view;
+    expect(base.reminderAnchor).toBe(0);
+    const staged = run([], events, base, { now: 2_000, estimatedTokens: 96_000 });
+    expect(staged.view.stage).toBe(1);
+    expect(staged.view.reminderAnchor).toBe(0);
+    expect(reminderSteps(staged.view)).toEqual([10]);
+    const due = run([], timeline(40, { 39: 1_000 }), staged.view, { now: 3_000 });
+    expect(reminderSteps(due.view)).toEqual([10, 39]);
   });
 
-  test('does not rebuild from a stale high estimate while awaiting new usage', () => {
-    const events = timeline(10, { 9: 132_000 });
-    const first = run([], events, undefined, { estimatedTokens: 1_000 });
-    const second = run([], events, first.view, { now: 1_000, estimatedTokens: 132_000 });
-    expect(second.view.rebuiltBy).toBe('initial');
-    expect(second.view.waiting).toBe(false);
-    expect(second.state.reminders).toEqual([]);
-  });
-
-  test('turns the first new usage above the threshold into one pressure reminder', () => {
-    const base = leafOp('n0', 0, 9);
-    const first = run([base], timeline(10), undefined);
-    const events = timeline(11, { 10: 132_000 });
-    const second = run([base], events, first.view, { now: 1_000, estimatedTokens: 132_000 });
-    expect(second.view.rebuiltBy).toBe('initial');
-    expect(second.view.pressure).toBe(true);
-    expect(second.view.waiting).toBe(true);
-    expect(reminderSteps(second.view)).toEqual([10]);
-    expect(second.state.visible[0]!.summary).toBe('summary n0');
-    rename(second.state, 'n0', 'newer text');
-    const third = run([base], events, second.view, { now: 2_000, estimatedTokens: 132_000 });
-    expect(third.view.rebuiltBy).toBe('initial');
-    expect(third.state.visible[0]!.summary).toBe('summary n0');
-    expect(reminderSteps(third.view)).toEqual([10]);
-  });
-
-  test('does not rebuild for a revision while waiting for compression', () => {
-    const base = leafOp('n0', 0, 9);
-    const first = run([base], timeline(10), undefined);
-    const events = timeline(11, { 10: 132_000 });
-    const pressured = run([base], events, first.view, { now: 1_000, estimatedTokens: 132_000 });
-    const ops = [base, revisionOp(base.node, 'r10', 'revised text')];
-    const revised = run(ops, events, pressured.view, { now: 2_000, estimatedTokens: 132_000 });
-    expect(revised.view.rebuiltBy).toBe('initial');
-    expect(revised.state.visible[0]!.summary).toBe('summary n0');
-    expect(reminderSteps(revised.view)).toEqual([10]);
-    const unchanged = run(ops, events, revised.view, { now: 3_000, estimatedTokens: 132_000 });
-    expect(unchanged.state.visible[0]!.summary).toBe('summary n0');
-    expect(reminderSteps(unchanged.view)).toEqual([10]);
-  });
-
-  test('waits for the remaining merge path before rebuilding', () => {
-    const first = run([], timeline(24), undefined);
-    const events = timeline(25, { 24: 132_000 });
-    const pressured = run([], events, first.view, { now: 1_000, estimatedTokens: 132_000 });
-    expect(reminderSteps(pressured.view)).toEqual([24]);
-    const n0 = leafOp('n0', 0, 9, 'r24').node;
-    const n1 = leafOp('n1', 10, 18, 'r24').node;
-    const leaves = [leafOp('n0', 0, 9, 'r24'), leafOp('n1', 10, 18, 'r24')];
-    const partial = run(leaves, events, pressured.view, { now: 2_000, estimatedTokens: 132_000 });
-    expect(partial.view.rebuiltBy).toBe('initial');
-    expect(partial.state.visible).toEqual([]);
-    expect(reminderSteps(partial.view)).toEqual([24]);
-    const ops = [...leaves, mergeOp('n0-1', n0, n1, 'r24')];
-    const rebuilt = run(ops, events, partial.view, { now: 3_000, estimatedTokens: 132_000 });
-    expect(rebuilt.view.rebuiltBy).toBe('compression');
-    expect(noticeSteps(rebuilt.view)).toEqual([24]);
-    expect(reminderSteps(rebuilt.view)).toEqual([]);
-    expect(rebuilt.state.reminders.map((reminder) => reminder.text)).toEqual([notice]);
-    expect(ids(rebuilt.state.visible)).toEqual(['n0', 'n1']);
-  });
-
-  test('rebuilds once a durable create leaves no pending merges', () => {
-    const first = run([], timeline(24), undefined);
-    const events = timeline(25, { 24: 132_000 });
-    const pressured = run([], events, first.view, { now: 1_000, estimatedTokens: 132_000 });
-    const ops = [leafOp('n0', 0, 23, 'r24')];
-    const rebuilt = run(ops, events, pressured.view, { now: 2_000, estimatedTokens: 132_000 });
-    expect(rebuilt.view.rebuiltBy).toBe('compression');
-    expect(noticeSteps(rebuilt.view)).toEqual([24]);
-    expect(reminderSteps(rebuilt.view)).toEqual([]);
-    expect(ids(rebuilt.state.visible)).toEqual(['n0']);
-    const unchanged = run(ops, events, rebuilt.view, { now: 3_000, estimatedTokens: 132_000 });
-    expect(unchanged.view.rebuiltBy).toBe('compression');
-    expect(ids(unchanged.state.visible)).toEqual(['n0']);
-    expect(noticeSteps(unchanged.view)).toEqual([24]);
-    expect(unchanged.state.reminders.map((reminder) => reminder.text)).toEqual([notice]);
-  });
-
-  test('merges a due periodic reminder with the pressure reminder', () => {
-    const first = run([], timeline(24), undefined);
-    const events = timeline(49, { 48: 132_000 });
-    const warned = run([], events, first.view, { now: 1_000, estimatedTokens: 132_000 });
-    expect(warned.view.waiting).toBe(true);
-    expect(reminderSteps(warned.view)).toEqual([48]);
-    const repeat = run([], events, warned.view, { now: 2_000, estimatedTokens: 132_000 });
-    expect(reminderSteps(repeat.view)).toEqual([48]);
-  });
-
-  test('evaluates usage from new steps after a rebuild, not the old request', () => {
-    const first = run([], timeline(24), undefined);
-    const events = timeline(25, { 24: 132_000 });
-    const pressured = run([], events, first.view, { now: 1_000, estimatedTokens: 132_000 });
-    const ops = [leafOp('n0', 0, 23, 'r24')];
-    const rebuilt = run(ops, events, pressured.view, { now: 2_000, estimatedTokens: 132_000 });
-    const quiet = run(ops, events, rebuilt.view, { now: 3_000, estimatedTokens: 132_000 });
-    expect(quiet.view.waiting).toBe(false);
-    expect(noticeSteps(quiet.view)).toEqual([24]);
-    expect(quiet.state.reminders.map((reminder) => reminder.text)).toEqual([notice]);
-    const next = timeline(26, { 24: 132_000, 25: 132_000 });
-    const observed = run(ops, next, quiet.view, { now: 4_000, estimatedTokens: 132_000 });
-    expect(reminderSteps(observed.view)).toEqual([25]);
-    expect(noticeSteps(observed.view)).toEqual([24]);
-    expect(observed.view.waiting).toBe(true);
-  });
-
-  test('judges new usage after a threshold rebuild against the new threshold', () => {
-    const first = run([], timeline(10), undefined, { inputBudget: 256_000 });
-    const seen = run([], timeline(11, { 10: 50_000 }), first.view, { inputBudget: 256_000 });
-    const below = run([], timeline(11), seen.view, {
-      inputBudget: 256_000,
-      estimatedTokens: 127_999,
+  test('emits only the staged reminder when a periodic reminder is due at the same time', () => {
+    const { view: initial } = run([], timeline(0), undefined);
+    const due = run([], timeline(40, { 39: 1_000 }), initial, {
+      now: 1_000,
+      estimatedTokens: 96_000,
     });
-    expect(below.view.rebuiltBy).toBe('initial');
-    expect(noticeSteps(below.view)).toEqual([]);
-    const rebuilt = run([], timeline(11), seen.view, {
-      inputBudget: 256_000,
-      estimatedTokens: 128_000,
-    });
-    expect(rebuilt.view.rebuiltBy).toBe('threshold');
-    expect(rebuilt.view.pressure).toBe(true);
-    expect(rebuilt.view.waiting).toBe(false);
-    expect(noticeSteps(rebuilt.view)).toEqual([10]);
-    const high = run([], timeline(12, { 11: 132_000 }), rebuilt.view, { inputBudget: 256_000 });
-    expect(high.view.pressure).toBe(true);
-    expect(high.view.waiting).toBe(true);
-    expect(reminderSteps(high.view)).toEqual([11]);
-    expect(high.view.reminders.find((reminder) => reminder.after === 11)!.text).toContain(
-      prompts.pressureHint,
-    );
-    expect(noticeSteps(high.view)).toEqual([10]);
-    const low = run([], timeline(12, { 11: 60_000 }), rebuilt.view, { inputBudget: 256_000 });
-    expect(low.view.pressure).toBe(false);
-    expect(low.view.waiting).toBe(false);
-    expect(reminderSteps(low.view)).toEqual([]);
-    expect(noticeSteps(low.view)).toEqual([10]);
-  });
-
-  test('rebuilds as soon as every aligned L2 exists, before the root merge', () => {
-    const first = run([], timeline(24), undefined);
-    const events = timeline(25, { 24: 132_000 });
-    const pressured = run([], events, first.view, { now: 1_000, estimatedTokens: 132_000 });
-    expect(pressured.view.waiting).toBe(true);
-    const leaves = Array.from({ length: 8 }, (_, index) => leafOp(`n${index}`, index, index, 'r24'));
-    const stored = new Map(leaves.map((op) => [op.node.id, op.node]));
-    const ops = [
-      ...leaves,
-      mergeWith(stored, 'n0', 'n1', 'r24'),
-      mergeWith(stored, 'n2', 'n3', 'r24'),
-      mergeWith(stored, 'n4', 'n5', 'r24'),
-      mergeWith(stored, 'n6', 'n7', 'r24'),
-      mergeWith(stored, 'n0-1', 'n2-3', 'r24'),
-      mergeWith(stored, 'n4-5', 'n6-7', 'r24'),
-    ];
-    const staged = run(ops, events, pressured.view, { now: 2_000, estimatedTokens: 132_000 });
-    expect(staged.view.rebuiltBy).toBe('compression');
-    expect(noticeSteps(staged.view)).toEqual([24]);
-    expect(reminderSteps(staged.view)).toEqual([]);
-    expect(ids(staged.state.visible)).toEqual(['n0', 'n1', 'n2', 'n3', 'n4', 'n5', 'n6', 'n7']);
-    const root = mergeWith(stored, 'n0-3', 'n4-7', 'r24');
-    const later = run([...ops, root], events, staged.view, {
-      now: 3_000,
-      estimatedTokens: 132_000,
-    });
-    expect(later.view.rebuiltBy).toBe('compression');
-    expect(ids(later.state.visible)).toEqual(['n0', 'n1', 'n2', 'n3', 'n4', 'n5', 'n6', 'n7']);
-  });
-
-  test('rebuilds once when one response creates the whole summary tree', () => {
-    const first = run([], timeline(24), undefined);
-    const events = timeline(25, { 24: 132_000 });
-    const pressured = run([], events, first.view, { now: 1_000, estimatedTokens: 132_000 });
-    const leaves = Array.from({ length: 4 }, (_, index) => leafOp(`n${index}`, index, index, 'r24'));
-    const stored = new Map(leaves.map((op) => [op.node.id, op.node]));
-    const ops = [
-      ...leaves,
-      mergeWith(stored, 'n0', 'n1', 'r24'),
-      mergeWith(stored, 'n2', 'n3', 'r24'),
-      mergeWith(stored, 'n0-1', 'n2-3', 'r24'),
-    ];
-    const rebuilt = run(ops, events, pressured.view, { now: 2_000, estimatedTokens: 132_000 });
-    expect(rebuilt.view.rebuiltBy).toBe('compression');
-    expect(ids(rebuilt.state.visible)).toEqual(['n0', 'n1', 'n2', 'n3']);
-    const repeat = run(ops, events, rebuilt.view, { now: 3_000, estimatedTokens: 132_000 });
-    expect(repeat.view.rebuiltBy).toBe('compression');
-    expect(ids(repeat.state.visible)).toEqual(['n0', 'n1', 'n2', 'n3']);
+    expect(due.view.stage).toBe(1);
+    expect(due.view.reminderAnchor).toBe(40);
+    expect(reminderSteps(due.view)).toEqual([39]);
+    expect(reminderTexts(due.view)).toHaveLength(1);
+    expect(reminderTexts(due.view)[0]).toContain(prompts.rebuildHint(1, 115_200));
+    const next = run([], timeline(41, { 40: 1_000 }), due.view, { now: 2_000 });
+    expect(reminderSteps(next.view)).toEqual([39]);
+    const later = run([], timeline(80, { 79: 1_000 }), next.view, { now: 3_000 });
+    expect(reminderSteps(later.view)).toEqual([39, 79]);
   });
 
   test('applies the new model threshold when judging post-switch usage', () => {
@@ -1013,15 +1263,25 @@ describe('prepareView', () => {
     expect(noticeSteps(switched.view)).toEqual([9]);
     expect(switched.state.visible[0]!.summary).toBe('revised text');
     const next = timeline(12, { 10: 100_000, 11: 100_000 });
-    const observed = run(ops, next, switched.view, {
+    const warned = run(ops, next, switched.view, {
       model: 'provider/b',
       inputBudget: 128_000,
       now: 2_000,
       estimatedTokens: 100_000,
     });
-    expect(reminderSteps(observed.view)).toEqual([10]);
-    expect(noticeSteps(observed.view)).toEqual([9]);
-    expect(observed.view.waiting).toBe(true);
+    expect(warned.view.rebuiltBy).toBe('model');
+    expect(warned.view.stage).toBe(1);
+    expect(reminderSteps(warned.view)).toEqual([11]);
+    expect(noticeSteps(warned.view)).toEqual([9]);
+    const high = run(ops, next, warned.view, {
+      model: 'provider/b',
+      inputBudget: 128_000,
+      now: 3_000,
+      estimatedTokens: 115_200,
+    });
+    expect(high.view.rebuiltBy).toBe('forced');
+    expect(high.view.threshold).toBe(96_000);
+    expect(high.view.forceThreshold).toBe(115_200);
   });
 });
 
@@ -1042,8 +1302,8 @@ describe('prepareView manual rebuild', () => {
     expect(ids(manual.state.visible)).toEqual(['n0']);
     expect(manual.state.visible[0]!.summary).toBe('revised text');
     expect(manual.view.consumedSteps).toBe(10);
-    expect(manual.view.pressure).toBe(false);
-    expect(manual.view.waiting).toBe(false);
+    expect(manual.view.stage).toBe(0);
+    expect(manual.view.forceThreshold).toBe(115_200);
     expect(manual.view.awaitingUsage).toBe(true);
     expect(manual.view.usageFloor).toBe(10);
   });
@@ -1067,59 +1327,67 @@ describe('prepareView manual rebuild', () => {
     expect(again.state.visible[0]!.summary).toBe('later text');
   });
 
-  test('does not turn saved usage into duplicate pressure after a manual rebuild', () => {
+  test('does not replay saved usage after a manual rebuild', () => {
     const base = leafOp('n0', 0, 9);
     const first = run([base], timeline(10), undefined);
     const events = timeline(11, { 10: 132_000 });
-    const pressured = run([base], events, first.view, { now: 1_000, estimatedTokens: 132_000 });
-    expect(pressured.view.waiting).toBe(true);
-    const manual = run([base], events, pressured.view, {
+    const staged = run([base], events, first.view, { now: 1_000, estimatedTokens: 112_800 });
+    expect(staged.view.awaitingUsage).toBe(false);
+    expect(staged.view.stage).toBe(4);
+    expect(reminderSteps(staged.view)).toEqual([10]);
+    const manual = run([base], events, staged.view, {
       now: 2_000,
-      estimatedTokens: 132_000,
+      estimatedTokens: 112_800,
       manual: true,
     });
     expect(manual.view.rebuiltBy).toBe('manual');
-    expect(manual.view.waiting).toBe(false);
-    expect(manual.view.pressure).toBe(false);
+    expect(manual.view.stage).toBe(0);
     expect(manual.view.awaitingUsage).toBe(true);
     expect(manual.view.usageFloor).toBe(11);
     expect(noticeSteps(manual.view)).toEqual([10]);
+    expect(reminderSteps(manual.view)).toEqual([]);
     expect(manual.state.reminders.map((reminder) => reminder.text)).toEqual([notice]);
-    const stale = run([base], events, manual.view, { now: 3_000, estimatedTokens: 132_000 });
+    const stale = run([base], events, manual.view, { now: 3_000, estimatedTokens: 112_800 });
     expect(stale.view.rebuiltBy).toBe('manual');
-    expect(stale.view.pressure).toBe(false);
-    expect(stale.view.waiting).toBe(false);
+    expect(stale.view.stage).toBe(0);
     expect(stale.view.awaitingUsage).toBe(true);
+    expect(reminderSteps(stale.view)).toEqual([]);
     expect(stale.state.reminders.map((reminder) => reminder.text)).toEqual([notice]);
   });
 
   test('applies fresh usage after a manual rebuild', () => {
     const base = leafOp('n0', 0, 9);
     const first = run([base], timeline(10), undefined);
-    const events = timeline(11, { 10: 60_000 });
-    const seen = run([base], events, first.view, { now: 1_000 });
+    const seenEvents = timeline(11, { 10: 60_000 });
+    const seen = run([base], seenEvents, first.view, { now: 1_000 });
     expect(seen.view.awaitingUsage).toBe(false);
-    const manual = run([base], events, seen.view, {
+    const manual = run([base], seenEvents, seen.view, {
       now: 2_000,
-      estimatedTokens: 132_000,
+      estimatedTokens: 112_800,
       manual: true,
     });
     expect(manual.view.rebuiltBy).toBe('manual');
+    expect(manual.view.stage).toBe(0);
     expect(manual.view.awaitingUsage).toBe(true);
     expect(manual.view.usageFloor).toBe(11);
     expect(noticeSteps(manual.view)).toEqual([10]);
-    const high = timeline(12, { 10: 60_000, 11: 132_000 });
-    const pressured = run([base], high, manual.view, { now: 3_000, estimatedTokens: 132_000 });
-    expect(pressured.view.rebuiltBy).toBe('manual');
-    expect(pressured.view.pressure).toBe(true);
-    expect(pressured.view.waiting).toBe(true);
-    expect(reminderSteps(pressured.view)).toEqual([11]);
-    expect(noticeSteps(pressured.view)).toEqual([10]);
+    const high = timeline(12, { 10: 60_000, 11: 112_800 });
+    const warned = run([base], high, manual.view, { now: 3_000, estimatedTokens: 112_800 });
+    expect(warned.view.rebuiltBy).toBe('manual');
+    expect(warned.view.stage).toBe(4);
+    expect(reminderSteps(warned.view)).toEqual([11]);
+    expect(noticeSteps(warned.view)).toEqual([10]);
+    const forcedEvents = timeline(12, { 10: 60_000, 11: 132_000 });
+    const forced = run([base], forcedEvents, manual.view, { now: 3_000, estimatedTokens: 115_200 });
+    expect(forced.view.rebuiltBy).toBe('forced');
+    expect(forced.view.stage).toBe(0);
+    expect(forced.view.awaitingUsage).toBe(true);
+    expect(noticeSteps(forced.view)).toEqual([11]);
     const low = timeline(12, { 10: 60_000, 11: 60_000 });
     const quiet = run([base], low, manual.view, { now: 3_000, estimatedTokens: 60_000 });
-    expect(quiet.view.pressure).toBe(false);
-    expect(quiet.view.waiting).toBe(false);
     expect(quiet.view.awaitingUsage).toBe(false);
+    expect(quiet.view.stage).toBe(0);
+    expect(reminderSteps(quiet.view)).toEqual([]);
     expect(noticeSteps(quiet.view)).toEqual([10]);
     expect(quiet.state.reminders.map((reminder) => reminder.text)).toEqual([notice]);
   });
@@ -1144,19 +1412,20 @@ describe('prepareView manual rebuild', () => {
 
   test('applies the periodic reminder policy on a manual rebuild', () => {
     const first = run([], timeline(30), undefined);
-    const manual = run([], timeline(55), first.view, { now: 1_000, manual: true });
+    const manual = run([], timeline(70), first.view, { now: 1_000, manual: true });
     expect(manual.view.rebuiltBy).toBe('manual');
     expect(manual.view.reminders.map((reminder) => reminder.text)).toEqual([
       notice,
       expect.stringContaining('<context-reminder>'),
     ]);
     expect(manual.view.reminders[1]!.text).toContain(prompts.hint);
-    expect(noticeSteps(manual.view)).toEqual([54]);
-    expect(reminderSteps(manual.view)).toEqual([54]);
-    expect(manual.view.reminderAnchor).toBe(55);
-    const later = run([], timeline(80), manual.view, { now: 2_000 });
-    expect(noticeSteps(later.view)).toEqual([54]);
-    expect(reminderSteps(later.view)).toEqual([54, 79]);
+    expect(manual.view.reminders[1]!.text).not.toContain('will rebuild automatically');
+    expect(noticeSteps(manual.view)).toEqual([69]);
+    expect(reminderSteps(manual.view)).toEqual([69]);
+    expect(manual.view.reminderAnchor).toBe(70);
+    const later = run([], timeline(110), manual.view, { now: 2_000 });
+    expect(noticeSteps(later.view)).toEqual([69]);
+    expect(reminderSteps(later.view)).toEqual([69, 109]);
   });
 
   test('keeps one rebuild notice through reuse and replaces it on the next rebuild', () => {

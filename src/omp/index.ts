@@ -15,7 +15,13 @@ import {
 import type { RetentionMeter } from "../retention.ts";
 import { prompts } from "../prompts.ts";
 import { cleanupSessions, Store } from "../store.ts";
-import { adjustmentThreshold, applyView, prepareView, type ViewCheckpoint, type ViewConfig } from "../view.ts";
+import {
+  adjustmentThreshold,
+  applyView,
+  forceThreshold,
+  prepareView,
+  type ViewCheckpoint,
+} from "../view.ts";
 import { CONTEXT_TOOLS } from "./context-tools.ts";
 import { estimateContext } from "./estimate.ts";
 import { fileOperations } from "./file-operations.ts";
@@ -224,17 +230,38 @@ function modelWindow(ctx: ExtensionContext): number {
  * to a small floor, using the model's public output-fit headway (64 by
  * default). Using the advertised maximum instead would make the threshold
  * collapse for large-output models; using half the window was arbitrary.
- * Reserve the headway the host actually enforces. Unknown windows fall back to
- * the absolute cap, expressed as a budget.
+ * Reserve the headway the host actually enforces. Without a reported window,
+ * an unbounded budget leaves both absolute caps in force.
  */
-function inputBudget(ctx: ExtensionContext, config: ViewConfig, window = modelWindow(ctx)): number {
+function inputBudget(ctx: ExtensionContext, window = modelWindow(ctx)): number {
   if (window === 0) {
-    return config.thresholdTokens / config.thresholdRatio;
+    return Infinity;
   }
   const model = ctx.model;
   const headway = model === undefined ? undefined : outputFitHeadway(model);
   const reserve = headway !== undefined && Number.isFinite(headway) && headway >= 0 ? headway : 64;
   return Math.max(0, window - reserve);
+}
+
+/** Whether a completed Step at or after `consumedSteps` holds a queued request. */
+function hasRebuildRequest(snapshot: HistorySnapshot, consumedSteps: number): boolean {
+  for (let index = snapshot.events.length - 1; index >= 0; index -= 1) {
+    const event = snapshot.events[index]!;
+    if (event.kind !== 'step' || event.complete === false) continue;
+    // Events follow branch order; older Steps cannot hold a new request.
+    if (event.step < consumedSteps) return false;
+    for (const id of event.ids) {
+      for (const message of snapshot.rawByEntry.get(id) ?? []) {
+        if (message.role !== 'toolResult' || message.toolName !== 'ctx_rebuild') continue;
+        if (message.isError === true) continue;
+        const details: unknown = message.details;
+        if (details === null || typeof details !== 'object') continue;
+        if (!('rebuild' in details) || details.rebuild !== 'queued') continue;
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 class ContextRuntime implements ToolHost {
@@ -557,14 +584,10 @@ class ContextRuntime implements ToolHost {
     return tokenizer;
   }
 
-  projection(ctx: ExtensionContext, messages?: readonly AgentMessage[]): {
-    entries: SessionEntry[];
+  projection(ctx: ExtensionContext, messages: readonly AgentMessage[]): {
+    messages: AgentMessage[];
     events: HistoryEvent[];
-    ops: Operation[];
-    state: State;
-    snapshot: HistorySnapshot;
-    threshold: number | undefined;
-    /** A newly prepared display to persist once projection succeeds. */
+    /** A prepared display to persist once its projection has succeeded. */
     view: ViewCheckpoint | undefined;
   } {
     const entries = readableBranch(ctx);
@@ -572,41 +595,110 @@ class ContextRuntime implements ToolHost {
     const events = snapshot.events;
     const ops = this.#load(ctx, events);
     const state = restore(events, ops);
-    let view = this.#viewFor();
+    const prior = this.#viewFor();
     let threshold: number | undefined;
+    let force: number | undefined;
     let prepared: ViewCheckpoint | undefined;
-    const sideRequest = messages?.some((message) => isSideRequestStart(message)) === true;
+    let failure: string | undefined;
+    let agent = false;
+    const sideRequest = messages.some((message) => isSideRequestStart(message)) === true;
     // `context` runs before the turn_start hook for its request; gate on this
     // session's own active run and exclude marked side requests.
     if (this.#activeRun && !sideRequest) {
+      const config = readViewConfig();
+      const budget = inputBudget(ctx);
+      const estimated = estimateTokens(events, ctx, messages);
+      // A request already reflected by the saved checkpoint is spent; a new
+      // tool result in a later step asks again.
+      agent = hasRebuildRequest(snapshot, prior?.consumedSteps ?? 0);
       try {
-        const config = readViewConfig();
         const meter = this.#retentionMeter(ctx, snapshot);
-        view = prepareView(
+        prepared = prepareView(
           state,
           events,
           ops,
-          view,
+          prior,
           {
             model: modelIdentity(ctx),
             now: Date.now(),
-            inputBudget: inputBudget(ctx, config),
-            estimatedTokens: estimateTokens(events, ctx, messages),
+            inputBudget: budget,
+            estimatedTokens: estimated,
+            agent,
             fileOperations: () => fileOperations(snapshot, config.fileOperations),
           },
           config,
           meter,
         );
-        prepared = view;
-        threshold = view.threshold;
+        threshold = prepared.threshold;
+        force = prepared.forceThreshold;
       } catch (error) {
         this.#pi.logger.error(`memory: context view preparation failed: ${String(error)}`);
-        this.#applyView(state, view);
+        // Without a prior display there is nothing trustworthy to project.
+        if (prior === undefined) throw error;
+        this.#applyView(state, prior);
+        failure = prompts.rebuildRetry;
       }
     } else {
-      this.#applyView(state, view);
+      this.#applyView(state, prior);
     }
-    return { entries, events, ops, state, snapshot, threshold, view: prepared };
+
+    let projected: AgentMessage[];
+    let view: ViewCheckpoint | undefined;
+    try {
+      projected = project(messages, events, state, entries, snapshot);
+      if (failure === undefined) {
+        view = prepared;
+      } else {
+        view = agent ? this.#spentView(prior, events) : undefined;
+      }
+    } catch (error) {
+      // A selected display failed to project: put the prior display back and
+      // report the retry, but spend an agent request only after that succeeds.
+      if (failure !== undefined || prior === undefined) throw error;
+      this.#pi.logger.error(`memory: context projection failed: ${String(error)}`);
+      const fallback = restore(events, ops);
+      this.#applyView(fallback, prior);
+      projected = project(messages, events, fallback, entries, snapshot);
+      threshold = prior.threshold;
+      force = prior.forceThreshold;
+      failure = prompts.rebuildRetry;
+      view = agent ? this.#spentView(prior, events) : undefined;
+    }
+
+    if (threshold !== undefined && force !== undefined) {
+      const guidance = prompts.system(threshold, force);
+      if (this.needsProjectedGuidance(ctx, false, guidance)) {
+        projected.unshift({
+          role: 'developer',
+          content: guidance,
+          attribution: 'agent',
+          timestamp: 0,
+        });
+      }
+    }
+    if (failure !== undefined) {
+      projected.push({
+        role: 'developer',
+        content: failure,
+        attribution: 'agent',
+        timestamp: 0,
+      });
+    }
+    return { messages: projected, events, view };
+  }
+
+  /**
+   * Advance only the consumed counter of a prior display, making a queued
+   * agent request one-off without replacing the selection it already sent.
+   */
+  #spentView(
+    prior: ViewCheckpoint | undefined,
+    events: readonly HistoryEvent[],
+  ): ViewCheckpoint | undefined {
+    if (prior === undefined) return undefined;
+    const latest = events.findLast((event) => event.kind === 'step' && event.complete !== false);
+    const consumed = Math.max(prior.consumedSteps, latest === undefined ? 0 : latest.step + 1);
+    return consumed === prior.consumedSteps ? undefined : { ...prior, consumedSteps: consumed };
   }
 
   /**
@@ -642,7 +734,7 @@ class ContextRuntime implements ToolHost {
         {
           model,
           now: Date.now(),
-          inputBudget: inputBudget(ctx, config, window),
+          inputBudget: inputBudget(ctx, window),
           // Manual selection ignores this; `state.tokens` is the last real
           // provider usage from the branch, never the displayed projection.
           estimatedTokens: state.tokens,
@@ -658,6 +750,7 @@ class ContextRuntime implements ToolHost {
         snapshot,
         state,
         view.threshold,
+        view.forceThreshold,
         this.lastGuidance(ctx),
       );
       this.saveView(view, events);
@@ -858,7 +951,7 @@ class ContextRuntime implements ToolHost {
       const latest = history(branch).findLast((event) => event.tokens !== undefined);
       if (latest?.tokens !== undefined) state.tokens = latest.tokens;
     }
-    return { entries, events, ops, state, pressure: view?.pressure === true };
+    return { entries, events, ops, state };
   }
 
   #anchor(response: PendingResponse): { id: string; events: HistoryEvent[] } {
@@ -992,7 +1085,8 @@ export default function memoryContextExtension(pi: ExtensionAPI): void {
   pi.on("before_agent_start", (event, ctx) => {
     if (!runtime.prepare(ctx) || event.reason !== "prompt") return undefined;
     const config = readViewConfig();
-    const guidance = prompts.system(adjustmentThreshold(inputBudget(ctx, config), config));
+    const budget = inputBudget(ctx);
+    const guidance = prompts.system(adjustmentThreshold(budget, config), forceThreshold(budget));
     if (hasSystemGuidance(event.systemPrompt, guidance)) return undefined;
     runtime.noteGuidance(ctx, guidance);
     return { systemPrompt: [...event.systemPrompt, guidance] };
@@ -1002,26 +1096,24 @@ export default function memoryContextExtension(pi: ExtensionAPI): void {
     const sideRequest = event.messages.some((message) => isSideRequestStart(message));
     if (sideRequest || !runtime.prepare(ctx)) return undefined;
     try {
-      const { entries, events, state, snapshot, threshold, view } = runtime.projection(ctx, event.messages);
-      const messages = project(event.messages, events, state, entries, snapshot);
-      if (threshold !== undefined) {
-        const guidance = prompts.system(threshold);
-        if (runtime.needsProjectedGuidance(ctx, false, guidance)) {
-          messages.unshift({
-            role: "developer",
-            content: guidance,
-            attribution: "agent",
-            timestamp: 0,
-          });
-        }
-      }
+      const projected = runtime.projection(ctx, event.messages);
       // Persist only after projection succeeds: a failed projection never
       // becomes the basis for the next request's first-display accounting.
-      if (view !== undefined) runtime.saveView(view, events);
-      return { messages };
+      if (projected.view !== undefined) runtime.saveView(projected.view, projected.events);
+      return { messages: projected.messages };
     } catch (error) {
       pi.logger.error(`memory: context projection failed: ${String(error)}`);
-      return undefined;
+      return {
+        messages: [
+          ...event.messages,
+          {
+            role: "developer",
+            content: prompts.projectionFailed,
+            attribution: "agent",
+            timestamp: 0,
+          },
+        ],
+      };
     }
   });
 }

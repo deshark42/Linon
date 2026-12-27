@@ -48,7 +48,18 @@ export type Operation = {
 };
 
 export type Reminder = {
+  /**
+   * Position by completed Step: an anchored reminder flushes after Step
+   * `after`; a gap-end reminder targets the gap before Step `after + 1`, with
+   * -1 for the gap before s0.
+   */
   after: number;
+  /**
+   * Place a staged reminder at the end of the current message gap instead of
+   * directly after the Step marker, so it stays after later user input and
+   * before the next assistant message.
+   */
+  atGapEnd?: boolean;
   text: string;
 };
 
@@ -866,10 +877,20 @@ export function searchContext(
   return selected.join('\n');
 }
 
-export function status(state: State, pressure = false): string {
+export type StatusReminder = {
+  /** Reminder stage reached (1-4). */
+  stage: number;
+  /** Token estimate at which the harness rebuilds without a request. */
+  forceThreshold: number;
+  /** Estimated size of the request this reminder will accompany. */
+  estimatedTokens: number;
+};
+
+export function status(state: State, reminder?: StatusReminder): string {
+  const tokens = reminder === undefined ? state.tokens : reminder.estimatedTokens;
   const lines = [
     REMINDER_OPEN,
-    `${prompts.contextLabel} ${formatCount(state.tokens)} ${prompts.tokenUnit}`,
+    `${prompts.contextLabel} ${formatCount(tokens)} ${prompts.tokenUnit}`,
     `${prompts.visibleSummariesLabel} ${state.visible.length}`,
     `${prompts.nextStepLabel} s${state.nextStep}`,
     `${prompts.nextLeafLabel} n${state.nextLeaf}`,
@@ -891,7 +912,11 @@ export function status(state: State, pressure = false): string {
       lines.push(`${left}, ${right} ${MERGE_ARROW} ${parent}`);
     }
   }
-  lines.push(pressure ? prompts.pressureHint : prompts.hint);
+  lines.push(
+    reminder === undefined
+      ? prompts.hint
+      : prompts.rebuildHint(reminder.stage, reminder.forceThreshold),
+  );
   lines.push(REMINDER_CLOSE);
   return lines.join('\n');
 }

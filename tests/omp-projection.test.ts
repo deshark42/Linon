@@ -590,7 +590,7 @@ describe("projection", () => {
     const { entries } = scenario();
     const events = history(entries);
     const state = restore(events, []);
-    state.reminders = [{ after: 1, text: "context pressure" }];
+    state.reminders = [{ after: 1, text: "periodic reminder" }];
 
     const projected = project(
       entries.filter((entry) => entry.type === "message").map((entry) => entry.message as AgentMessage),
@@ -602,7 +602,7 @@ describe("projection", () => {
       (message) => message.role === "developer" && summaryText(message) === stepEnd(1),
     );
     const reminder = projected.find(
-      (message) => message.role === "developer" && summaryText(message) === "context pressure",
+      (message) => message.role === "developer" && summaryText(message) === "periodic reminder",
     );
 
     expect(marker).toBeDefined();
@@ -613,13 +613,230 @@ describe("projection", () => {
     );
   });
 
-  test("puts a rebuild notice before every message when no step has completed", () => {
+  test("keeps a staged reminder at the start of its gap before the assistant", () => {
+    const firstUser = userEntry("go");
+    const firstReply = assistantEntry([textBlock("first")]);
+    const next = userEntry("continue");
+    const nextReply = assistantEntry([textBlock("second")]);
+    const last = userEntry("last");
+    const lastReply = assistantEntry([textBlock("third")]);
+    const entries = chain([firstUser, firstReply, next, nextReply, last, lastReply]);
+    const events = history(entries);
+    const state = restore(events, []);
+    state.reminders = [{ after: 1, text: "staged reminder", atGapEnd: true }];
+
+    const projected = project(entryMessages(entries), events, state, entries);
+    const reminder = projected.find(
+      (message) => message.role === "developer" && summaryText(message) === "staged reminder",
+    );
+
+    expect(projected.indexOf(nextReply.message)).toBeLessThan(projected.indexOf(last.message));
+    expect(projected.indexOf(last.message)).toBeLessThan(projected.indexOf(reminder!));
+    expect(projected.indexOf(reminder!)).toBeLessThan(projected.indexOf(lastReply.message));
+    expect(projected.indexOf(reminder!)).toBeLessThan(
+      projected.findIndex(
+        (message) => message.role === "developer" && summaryText(message) === stepEnd(2),
+      ),
+    );
+  });
+
+  test("keeps two staged reminders before successive assistant steps after tool results", () => {
+    const firstUser = userEntry("go");
+    const firstReply = assistantEntry([toolCall("call_first", "read", { path: "first.txt" })]);
+    const firstResult = toolEntry("call_first", "read", "FIRST_RESULT_MARK");
+    const secondReply = assistantEntry([toolCall("call_second", "read", { path: "second.txt" })]);
+    const secondResult = toolEntry("call_second", "read", "SECOND_RESULT_MARK");
+    const thirdReply = assistantEntry([textBlock("third")]);
+    const entries = chain([
+      firstUser,
+      firstReply,
+      firstResult,
+      secondReply,
+      secondResult,
+      thirdReply,
+    ]);
+    const events = history(entries);
+    const state = restore(events, []);
+    state.reminders = [
+      { after: 0, text: "first staged reminder", atGapEnd: true },
+      { after: 1, text: "second staged reminder", atGapEnd: true },
+    ];
+
+    const projected = project(entryMessages(entries), events, state, entries);
+    const firstReminder = projected.find(
+      (message) =>
+        message.role === "developer" && summaryText(message) === "first staged reminder",
+    );
+    const secondReminder = projected.find(
+      (message) =>
+        message.role === "developer" && summaryText(message) === "second staged reminder",
+    );
+
+    expect(projected.indexOf(firstResult.message)).toBeLessThan(projected.indexOf(firstReminder!));
+    expect(projected.indexOf(firstReminder!)).toBeLessThan(projected.indexOf(secondReply.message));
+    expect(projected.indexOf(secondResult.message)).toBeLessThan(
+      projected.indexOf(secondReminder!),
+    );
+    expect(projected.indexOf(secondReminder!)).toBeLessThan(projected.indexOf(thirdReply.message));
+  });
+
+  test("keeps a staged reminder in its gap when a live prompt is persisted later", () => {
+    const firstUser = userEntry("go");
+    const firstReply = assistantEntry([textBlock("first")]);
+    const live = userEntry("live prompt");
+    const persisted = chain([firstUser, firstReply]);
+    const state = restore(history(persisted), []);
+    state.reminders = [{ after: 0, text: "staged reminder", atGapEnd: true }];
+
+    const atEmission = project(
+      [...entryMessages(persisted), live.message],
+      history(persisted),
+      state,
+      persisted,
+    );
+    const emitted = atEmission.find(
+      (message) => message.role === "developer" && summaryText(message) === "staged reminder",
+    );
+    expect(atEmission.indexOf(emitted!)).toBe(atEmission.length - 1);
+
+    const liveReply = assistantEntry([textBlock("live answer")]);
+    const later = chain([firstUser, firstReply, live, liveReply]);
+    const laterEvents = history(later);
+    const afterPersist = project(entryMessages(later), laterEvents, state, later);
+    const persistedNotice = afterPersist.find(
+      (message) => message.role === "developer" && summaryText(message) === "staged reminder",
+    );
+
+    expect(afterPersist.indexOf(live.message)).toBeLessThan(
+      afterPersist.indexOf(persistedNotice!),
+    );
+    expect(afterPersist.indexOf(persistedNotice!)).toBeLessThan(
+      afterPersist.indexOf(liveReply.message),
+    );
+  });
+
+  test("keeps a staged zero-Step reminder in the first user gap", () => {
     const user = userEntry("go");
-    const assistant = assistantEntry([toolCall("call_a", "read", { path: "a.txt" })]);
-    const entries = chain([user, assistant]);
+    const early = chain([user]);
+    const state = restore(history(early), []);
+    state.reminders = [{ after: -1, text: "staged reminder", atGapEnd: true }];
+
+    const atEmission = project([user.message], history(early), state, early);
+    expect(atEmission.map((message) => message.role)).toEqual(["user", "developer"]);
+
+    const reply = assistantEntry([textBlock("reply")]);
+    const later = chain([user, reply]);
+    const laterEvents = history(later);
+    const afterPersist = project(entryMessages(later), laterEvents, state, later);
+    const reminder = afterPersist.find(
+      (message) => message.role === "developer" && summaryText(message) === "staged reminder",
+    );
+
+    expect(afterPersist.indexOf(user.message)).toBeLessThan(
+      afterPersist.indexOf(reminder!),
+    );
+    expect(afterPersist.indexOf(reminder!)).toBeLessThan(
+      afterPersist.indexOf(reply.message),
+    );
+  });
+
+  test("puts a rebuild notice before a lone user message when no step has completed", () => {
+    const user = userEntry("go");
+    const entries = chain([user]);
     const events = history(entries);
     const state = restore(events, []);
     state.reminders = [{ after: -1, text: prompts.rebuildNotice() }];
+
+    const projected = project([user.message], events, state, entries);
+
+    expect(projected.map((message) => message.role)).toEqual(["developer", "user"]);
+    expect(projected[0]).toMatchObject({
+      role: "developer",
+      content: prompts.rebuildNotice(),
+      synthetic: true,
+    });
+    expect(projectedText(projected)).not.toContain("<step-end");
+  });
+
+  test("keeps a rebuild notice in a zero-Step request", () => {
+    const events = history([]);
+    const state = restore(events, []);
+    state.reminders = [{ after: -1, text: prompts.rebuildNotice() }];
+
+    const projected = project([], events, state, []);
+
+    expect(projected).toHaveLength(1);
+    expect(projected[0]).toMatchObject({
+      role: "developer",
+      content: prompts.rebuildNotice(),
+      synthetic: true,
+    });
+  });
+
+  test("keeps a rebuild notice at its step anchor after the branch grows", () => {
+    const user = userEntry("go");
+    const reply = assistantEntry([textBlock("reply")]);
+    const next = userEntry("continue");
+    const firstEntries = chain([user, reply, next]);
+    const events = history(firstEntries);
+    const state = restore(events, []);
+    state.reminders = [{ after: 0, text: prompts.rebuildNotice() }];
+
+    const before = project(
+      firstEntries
+        .filter((entry) => entry.type === "message")
+        .map((entry) => entry.message as AgentMessage),
+      events,
+      state,
+      firstEntries,
+    );
+    const firstMarker = before.find(
+      (message) => message.role === "developer" && summaryText(message) === stepEnd(0),
+    );
+    const firstNotice = before.find(
+      (message) => message.role === "developer" && summaryText(message) === prompts.rebuildNotice(),
+    );
+
+    expect(before.indexOf(firstMarker!)).toBeLessThan(before.indexOf(firstNotice!));
+    expect(before.indexOf(firstNotice!)).toBeLessThan(before.indexOf(next.message));
+
+    const later = assistantEntry([textBlock("later")]);
+    const secondEntries = chain([user, reply, next, later]);
+    const laterEvents = history(secondEntries);
+    const after = project(
+      secondEntries
+        .filter((entry) => entry.type === "message")
+        .map((entry) => entry.message as AgentMessage),
+      laterEvents,
+      state,
+      secondEntries,
+    );
+    const marker = after.find(
+      (message) => message.role === "developer" && summaryText(message) === stepEnd(0),
+    );
+    const laterMarker = after.find(
+      (message) => message.role === "developer" && summaryText(message) === stepEnd(1),
+    );
+    const notice = after.find(
+      (message) => message.role === "developer" && summaryText(message) === prompts.rebuildNotice(),
+    );
+
+    expect(laterMarker).toBeDefined();
+    expect(after.indexOf(notice!)).toBe(after.indexOf(marker!) + 1);
+    expect(after.indexOf(notice!)).toBeLessThan(after.indexOf(next.message));
+  });
+
+  test("keeps reminders appended together in push order", () => {
+    const user = userEntry("go");
+    const reply = assistantEntry([textBlock("reply")]);
+    const next = userEntry("continue");
+    const entries = chain([user, reply, next]);
+    const events = history(entries);
+    const state = restore(events, []);
+    state.reminders = [
+      { after: 0, text: "first reminder" },
+      { after: 0, text: "second reminder" },
+    ];
 
     const projected = project(
       entries.filter((entry) => entry.type === "message").map((entry) => entry.message as AgentMessage),
@@ -627,15 +844,20 @@ describe("projection", () => {
       state,
       entries,
     );
+    const first = projected.findIndex(
+      (message) => message.role === "developer" && summaryText(message) === "first reminder",
+    );
+    const second = projected.findIndex(
+      (message) => message.role === "developer" && summaryText(message) === "second reminder",
+    );
 
-    expect(projected.map((message) => message.role)).toEqual(["developer", "user", "assistant"]);
-    expect(projected[0]).toMatchObject({
-      role: "developer",
-      content: prompts.rebuildNotice(),
-      synthetic: true,
-    });
-    expect(projectedText(projected).split(prompts.rebuildNotice()).length - 1).toBe(1);
-    expect(projectedText(projected)).not.toContain("<step-end");
+    const marker = projected.find(
+      (message) => message.role === "developer" && summaryText(message) === stepEnd(0),
+    );
+
+    expect(projected.indexOf(marker!)).toBeLessThan(first);
+    expect(first).toBeLessThan(projected.indexOf(next.message));
+    expect(second).toBe(first + 1);
   });
 
   test("a rebuild notice follows the summary covering the last completed step", () => {

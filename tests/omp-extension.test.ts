@@ -18,6 +18,7 @@ import { lookup as lookupSetting } from "@oh-my-pi/pi-coding-agent/config/regist
 import { findScopedSettings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
 import { Tokenizer } from "@oh-my-pi/pi-agent-core";
+import memoryContextExtension from "../src/omp/index.ts";
 import { prompts, summaryTokenLimit } from "../src/prompts.ts";
 import {
   ScriptedResponsesServer,
@@ -28,6 +29,19 @@ import {
 } from "./fixtures/responses-server.ts";
 
 const REPO = join(import.meta.dir, "..");
+const OMP_EXTENSION_PATH = join(REPO, "src/omp/index.ts");
+/**
+ * Bind the extension from this process's module graph. The SDK's normal
+ * `additionalExtensionPaths` loader imports a rewritten copy tagged with
+ * `?mtime=`, which gives the extension its own `prompts` object; a fault
+ * injection patched here would not reach it.
+ */
+const IN_PROCESS_EXTENSION: PreparedExtension = {
+  path: OMP_EXTENSION_PATH,
+  resolvedPath: OMP_EXTENSION_PATH,
+  factory: memoryContextExtension,
+  error: null,
+};
 type HarnessSession = AgentSession;
 type Cleanup = () => Promise<void>;
 const cleanups: Cleanup[] = [];
@@ -314,7 +328,9 @@ function systemPayload(server: ScriptedResponsesServer, index: number): string {
 }
 
 function thresholdValues(payload: string): string[] {
-  return [...payload.matchAll(/reaches ([\d,]+) tokens?\b/g)].map((match) => match[1]!);
+  const threshold = /starts reminding you at ([\d,]+)/.exec(payload);
+  const force = /estimated to reach ([\d,]+)/.exec(payload);
+  return [threshold?.[1], force?.[1]].filter((value): value is string => value !== undefined);
 }
 
 function reminderTexts(server: ScriptedResponsesServer, index: number): string[] {
@@ -336,6 +352,25 @@ function rebuiltNotices(
     }
   });
   return found;
+}
+
+function reminderEntries(
+  server: ScriptedResponsesServer,
+  index: number,
+): { position: number; text: string }[] {
+  const found: { position: number; text: string }[] = [];
+  inputItems(server, index).forEach((item, position) => {
+    if (item.role === "developer" || item.role === "system") return;
+    for (const text of itemTexts(item)) {
+      if (text.includes("<context-reminder>")) found.push({ position, text });
+    }
+  });
+  return found;
+}
+
+function reminderTokens(text: string): number | undefined {
+  const match = /Context: ([\d,]+) tokens/.exec(text);
+  return match === null ? undefined : Number(match[1]!.replace(/,/g, ""));
 }
 
 function childFile(parent: Harness, name: string): string {
@@ -408,7 +443,7 @@ describe("omp extension", () => {
       expect(rebuiltNotices(server, 0)).toEqual([]);
 
       const guidance = systemPayload(server, 0);
-      expect(thresholdValues(guidance)).toEqual(["128,000"]);
+      expect(thresholdValues(guidance)).toEqual(["128,000", "192,000"]);
       expect(guidance).not.toContain("75%");
 
       expectAppendOnly(server, 0, 1);
@@ -448,7 +483,7 @@ describe("omp extension", () => {
 
           await session.prompt("alpha");
           const capped = systemPayload(server, 0);
-          expect(thresholdValues(capped)).toEqual(["10,000"]);
+          expect(thresholdValues(capped)).toEqual(["10,000", "179,943"]);
           expect(capped).not.toContain("128,000");
           expect(capped).not.toContain("75%");
 
@@ -456,7 +491,7 @@ describe("omp extension", () => {
           process.env.OMP_CONTEXT_THRESHOLD_RATIO = "0.12345";
           await session.prompt("bravo");
           const ratio = systemPayload(server, 1);
-          expect(thresholdValues(ratio)).toEqual(["24,683"]);
+          expect(thresholdValues(ratio)).toEqual(["24,683", "179,943"]);
           expect(ratio).not.toContain("10,000");
           expect(ratio).not.toContain("75%");
 
@@ -466,7 +501,7 @@ describe("omp extension", () => {
           });
           await session.prompt("charlie");
           const switched = systemPayload(server, 2);
-          expect(thresholdValues(switched)).toEqual(["37,028"]);
+          expect(thresholdValues(switched)).toEqual(["37,028", "192,000"]);
           expect(switched).not.toContain("24,683");
           expect(switched).not.toContain("75%");
         },
@@ -1181,86 +1216,93 @@ describe("omp extension", () => {
   );
 
   test(
-    "rebuilds only after a successful compression under usage pressure",
+    "rebuilds after a mixed response that saves a note and requests a rebuild",
     async () => {
-      const previousOriginals = process.env.OMP_CONTEXT_EXTRA_ORIGINAL_TOKENS;
-      const previousTokens = process.env.OMP_CONTEXT_THRESHOLD_TOKENS;
-      process.env.OMP_CONTEXT_EXTRA_ORIGINAL_TOKENS = "0";
-      process.env.OMP_CONTEXT_THRESHOLD_TOKENS = "1";
-      try {
-        const { session, server } = await startHarness([
-          reply("reply zero", { input: 200_000, output: 5_000 }),
-          reply("reply one", 200_000),
-          calls({ name: "ctx_note", arguments: { source: "s99", summary: "bad" } }),
-          calls({ name: "ctx_note", arguments: { source: "s0", summary: "leaf zero" } }),
-          reply("done", 200_000),
-        ]);
+      await withEnv({ OMP_CONTEXT_EXTRA_ORIGINAL_TOKENS: "0" }, async () => {
+        const scratch = join(homedir(), "tmp", "memory");
+        mkdirSync(scratch, { recursive: true });
+        const dir = mkdtempSync(join(scratch, "omp-agent-"));
+        const { session, server } = await startHarness(
+          [
+            reply("reply zero"),
+            {
+              items: [
+                { type: "text", text: "reply one" },
+                {
+                  type: "toolCall",
+                  name: "read",
+                  arguments: { path: "mixed.txt", i: "read the mixed marker" },
+                },
+                {
+                  type: "toolCall",
+                  name: "ctx_note",
+                  arguments: { source: "s0", summary: "leaf zero" },
+                },
+                {
+                  type: "toolCall",
+                  name: "ctx_note",
+                  arguments: { source: "s0-1", summary: "bad leaf" },
+                },
+                { type: "toolCall", name: "ctx_rebuild", arguments: {} },
+              ],
+            },
+            reply("gamma done"),
+            reply("delta done"),
+          ],
+          { dir },
+        );
+        writeFileSync(join(dir, "mixed.txt"), "MIXED_READ_MARK\n");
 
         await session.prompt("alpha");
         await session.prompt("beta");
-        await session.prompt("gamma");
+        // The mixed response's ordinary tool and note finish before the queued
+        // rebuild, which is projected into the continuation request.
+        expect(server.requestCount).toBe(3);
+        expect(rebuiltNotices(server, 1)).toEqual([]);
+        expect(reminderTexts(server, 1)).toEqual([]);
 
-        expect(server.requestCount).toBe(5);
-        expect(markerIds(server, 0)).toEqual([]);
-        expect(markerIds(server, 1)).toEqual([0]);
-        expect(markerIds(server, 2)).toEqual([0, 1]);
-
-        const pressureDelivered =
-          serializedBody(server, 1).includes(prompts.pressureHint) ||
-          serializedBody(server, 2).includes(prompts.pressureHint);
-        expect(pressureDelivered).toBe(true);
-
-        const failedBatch = serializedBody(server, 3);
-        expect(failedBatch).toContain("reply zero");
-        expect(markerIds(server, 3)).toEqual([0, 1, 2]);
         const invalid = findResult(session, "ctx_note", (result) => result.isError === true);
-        expect(messageText(invalid)).toContain("s99");
+        expect(messageText(invalid)).toContain("s0-1");
+        const note = findResult(session, "ctx_note", (result) => result.isError !== true);
+        expect(details(note).node).toBe("n0");
+        const queued = findResult(session, "ctx_rebuild");
+        expect(queued.isError).not.toBe(true);
+        expect(messageText(queued)).toBe(prompts.rebuildRequested);
+        expect(details(queued).rebuild).toBe("queued");
 
-        const rebuilt = serializedBody(server, 4);
+        const rebuilt = serializedBody(server, 2);
         expect(rebuilt).not.toContain("reply zero");
         expect(rebuilt).toContain("reply one");
-        expect(rebuilt).toContain("leaf zero");
+        expect(rebuilt).toContain("MIXED_READ_MARK");
+        expect(rebuilt).toContain("[n0 | s0]\\n\\nleaf zero");
         expect(count(rebuilt, "[n0 | s0]")).toBe(1);
-        expect(count(rebuilt, "reply one")).toBe(1);
-        expect(markerIds(server, 4)).toEqual([1, 2, 3]);
-        expect(markerIds(server, 4)).not.toContain(0);
-        expect(rebuilt).toContain("[n0 | s0]");
-        const firstNotice = rebuiltNotices(server, 0);
-        expect(firstNotice).toHaveLength(1);
-        expect(firstNotice[0]?.text).toBe(prompts.rebuildNotice());
-        expect(firstNotice[0]?.position).toBe(0);
-        const secondNotice = rebuiltNotices(server, 1);
-        expect(secondNotice).toHaveLength(1);
-        expect(secondNotice[0]?.text).toBe(prompts.rebuildNotice());
-        const firstMarker = stepMarkers(server, 1).find((marker) => marker.id === 0);
-        expect(firstMarker).toBeDefined();
-        expect(secondNotice[0]?.position).toBe(firstMarker!.position + 1);
-        for (const index of [2, 3]) {
-          const reused = rebuiltNotices(server, index);
-          expect(reused).toHaveLength(1);
-          expect(reused[0]?.text).toBe(prompts.rebuildNotice());
-          expect(reused[0]?.position).toBe(secondNotice[0]!.position);
-        }
-        const automaticNotice = rebuiltNotices(server, 4);
-        expect(automaticNotice).toHaveLength(1);
-        expect(automaticNotice[0]?.text).toBe(prompts.rebuildNotice());
-        expect(count(rebuilt, "<context-rebuilt>")).toBe(1);
-        expect(automaticNotice[0]?.position).toBeGreaterThan(0);
-        const lastMarker = stepMarkers(server, 4).at(-1);
+        expect(markerIds(server, 2)).toEqual([1]);
+        const notice = rebuiltNotices(server, 2);
+        expect(notice).toHaveLength(1);
+        const rebuiltNotice = prompts.rebuildNotice(
+          prompts.fileOperation(1, "read", "read the mixed marker", ["mixed.txt"]),
+        );
+        expect(notice[0]!.text).toBe(rebuiltNotice);
+        const lastMarker = stepMarkers(server, 2).at(-1);
         expect(lastMarker).toBeDefined();
-        expect(automaticNotice[0]?.position).toBe(lastMarker!.position + 1);
-        expect(
-          reminderTexts(server, 4).filter((text) => text.includes("<context-rebuilt>")),
-        ).toEqual([]);
-      } finally {
-        if (previousOriginals === undefined) {
-          delete process.env.OMP_CONTEXT_EXTRA_ORIGINAL_TOKENS;
-        } else {
-          process.env.OMP_CONTEXT_EXTRA_ORIGINAL_TOKENS = previousOriginals;
-        }
-        if (previousTokens === undefined) delete process.env.OMP_CONTEXT_THRESHOLD_TOKENS;
-        else process.env.OMP_CONTEXT_THRESHOLD_TOKENS = previousTokens;
-      }
+        expect(notice[0]!.position).toBe(lastMarker!.position + 1);
+        expect(reminderTexts(server, 2)).toEqual([]);
+
+        await session.prompt("gamma");
+        expect(server.requestCount).toBe(4);
+        const reused = rebuiltNotices(server, 3);
+        expect(reused).toHaveLength(1);
+        expect(reused[0]!.text).toBe(rebuiltNotice);
+        expect(reused[0]!.position).toBe(notice[0]!.position);
+        expectAppendOnly(server, 2, 3);
+
+        await session.prompt("delta");
+        expect(server.requestCount).toBe(5);
+        const next = rebuiltNotices(server, 4);
+        expect(next).toHaveLength(1);
+        expect(next[0]!.position).toBe(notice[0]!.position);
+        expectAppendOnly(server, 3, 4);
+      });
     },
     30_000,
   );
@@ -1384,13 +1426,16 @@ describe("omp extension", () => {
                 },
               ],
             },
-            reply("alpha reply", { input: 200_000, output: 5_000 }),
-            calls({
-              name: "ctx_note",
-              arguments: { source: "s0-2", summary: "working set summary" },
-            }),
-            reply("done", 200_000),
-            reply("reuse", 200_000),
+            reply("alpha reply"),
+            calls(
+              {
+                name: "ctx_note",
+                arguments: { source: "s0-2", summary: "working set summary" },
+              },
+              { name: "ctx_rebuild", arguments: {} },
+            ),
+            reply("done"),
+            reply("reuse"),
           ]);
           mkdirSync(join(dir, "src"), { recursive: true });
           writeFileSync(
@@ -1453,6 +1498,348 @@ describe("omp extension", () => {
           expectAppendOnly(server, 4, 5);
         },
       );
+    },
+    30_000,
+  );
+});
+
+describe("omp extension agent rebuilds", () => {
+  test(
+    "coalesces duplicate rebuild requests and rebuilds again on a later request",
+    async () => {
+      const { session, server } = await startHarness([
+        reply("alpha done"),
+        calls(
+          { name: "ctx_rebuild", arguments: {} },
+          { name: "ctx_rebuild", arguments: {} },
+        ),
+        reply("beta done"),
+        calls({ name: "ctx_rebuild", arguments: {} }),
+        reply("gamma done"),
+        reply("delta done"),
+      ]);
+
+      await session.prompt("alpha");
+      await session.prompt("beta");
+      expect(server.requestCount).toBe(3);
+      expect(rebuiltNotices(server, 1)).toEqual([]);
+      expect(rebuiltNotices(server, 2)).toHaveLength(1);
+
+      const first = rebuiltNotices(server, 2);
+      expect(first[0]!.text).toBe(prompts.rebuildNotice());
+      const firstMarker = stepMarkers(server, 2).at(-1);
+      expect(firstMarker).toBeDefined();
+      expect(first[0]!.position).toBe(firstMarker!.position + 1);
+
+      await session.prompt("gamma");
+      expect(server.requestCount).toBe(5);
+      const second = rebuiltNotices(server, 4);
+      expect(second).toHaveLength(1);
+      expect(second[0]!.text).toBe(prompts.rebuildNotice());
+      expect(second[0]!.position).toBeGreaterThan(first[0]!.position);
+
+      await session.prompt("delta");
+      expect(server.requestCount).toBe(6);
+      const reused = rebuiltNotices(server, 5);
+      expect(reused).toHaveLength(1);
+      expect(reused[0]!.text).toBe(prompts.rebuildNotice());
+      expect(reused[0]!.position).toBe(second[0]!.position);
+      expectAppendOnly(server, 4, 5);
+
+      const rebuilds = toolResults(session).filter((result) => result.toolName === "ctx_rebuild");
+      expect(rebuilds).toHaveLength(3);
+      for (const result of rebuilds) {
+        expect(result.isError).not.toBe(true);
+        expect(messageText(result)).toBe(prompts.rebuildRequested);
+        expect(details(result).rebuild).toBe("queued");
+      }
+      for (let index = 0; index < server.requestCount; index += 1) {
+        expect(reminderTexts(server, index)).toEqual([]);
+      }
+    },
+    30_000,
+  );
+
+  test(
+    "walks every reminder stage on real usage and forces at the limit",
+    async () => {
+      const { session, server } = await startHarness([
+        reply("alpha done", { input: 127_980, output: 20 }),
+        reply("bravo done", { input: 159_980, output: 20 }),
+        reply("charlie done", { input: 175_980, output: 20 }),
+        reply("delta done", { input: 183_980, output: 20 }),
+        reply("echo done", { input: 191_980, output: 20 }),
+        reply("foxtrot done"),
+      ]);
+
+      await session.prompt("alpha");
+      expect(reminderEntries(server, 0)).toEqual([]);
+      expect(thresholdValues(systemPayload(server, 0))).toEqual(["128,000", "192,000"]);
+
+      await session.prompt("bravo");
+      expect(server.requestCount).toBe(2);
+      const first = reminderEntries(server, 1);
+      expect(first).toHaveLength(1);
+      expect(first[0]!.text).toContain(prompts.rebuildHint(1, 192_000));
+      expect(first[0]!.text).not.toContain(prompts.rebuildHint(2, 192_000));
+      const firstTokens = reminderTokens(first[0]!.text);
+      expect(firstTokens).toBeGreaterThanOrEqual(128_000);
+      expect(firstTokens).toBeLessThan(160_000);
+      expect(first[0]!.position).toBe(inputItems(server, 1).length - 1);
+
+      await session.prompt("charlie");
+      const second = reminderEntries(server, 2);
+      expect(second).toHaveLength(2);
+      expect(second[0]!.text).toBe(first[0]!.text);
+      expect(second[1]!.text).toContain(prompts.rebuildHint(2, 192_000));
+      expect(second[1]!.text).not.toContain(prompts.rebuildHint(3, 192_000));
+      const secondTokens = reminderTokens(second[1]!.text);
+      expect(secondTokens).toBeGreaterThanOrEqual(160_000);
+      expect(secondTokens).toBeLessThan(176_000);
+      expectAppendOnly(server, 1, 2);
+
+      await session.prompt("delta");
+      const third = reminderEntries(server, 3);
+      expect(third).toHaveLength(3);
+      expect(third.slice(0, 2).map((entry) => entry.text)).toEqual(
+        second.map((entry) => entry.text),
+      );
+      expect(third[2]!.text).toContain(prompts.rebuildHint(3, 192_000));
+      const thirdTokens = reminderTokens(third[2]!.text);
+      expect(thirdTokens).toBeGreaterThanOrEqual(176_000);
+      expect(thirdTokens).toBeLessThan(184_000);
+      expectAppendOnly(server, 2, 3);
+
+      await session.prompt("echo");
+      const fourth = reminderEntries(server, 4);
+      expect(fourth).toHaveLength(4);
+      expect(fourth.slice(0, 3).map((entry) => entry.text)).toEqual(
+        third.map((entry) => entry.text),
+      );
+      expect(fourth[3]!.text).toContain(prompts.rebuildHint(4, 192_000));
+      const fourthTokens = reminderTokens(fourth[3]!.text);
+      expect(fourthTokens).toBeGreaterThanOrEqual(184_000);
+      expect(fourthTokens).toBeLessThan(192_000);
+      expectAppendOnly(server, 3, 4);
+      expect(rebuiltNotices(server, 4)).toEqual([]);
+
+      await session.prompt("foxtrot");
+      expect(server.requestCount).toBe(6);
+      expect(reminderEntries(server, 5)).toEqual([]);
+      const forced = rebuiltNotices(server, 5);
+      expect(forced).toHaveLength(1);
+      expect(forced[0]!.text).toBe(prompts.rebuildNotice());
+      const lastMarker = stepMarkers(server, 5).at(-1);
+      expect(lastMarker).toBeDefined();
+      expect(lastMarker!.id).toBe(4);
+      expect(forced[0]!.position).toBe(lastMarker!.position + 1);
+      expect(count(serializedBody(server, 5), "<context-rebuilt>")).toBe(1);
+    },
+    30_000,
+  );
+
+  test(
+    "skips straight to the highest crossed reminder stage",
+    async () => {
+      const { session, server } = await startHarness([
+        reply("alpha done"),
+        reply("bravo done", { input: 177_980, output: 20 }),
+        reply("charlie done"),
+        reply("delta done"),
+      ]);
+
+      await session.prompt("alpha");
+      await session.prompt("bravo");
+      expect(reminderEntries(server, 1)).toEqual([]);
+
+      await session.prompt("charlie");
+      expect(server.requestCount).toBe(3);
+      const reminders = reminderEntries(server, 2);
+      expect(reminders).toHaveLength(1);
+      expect(reminders[0]!.text).toContain(prompts.rebuildHint(3, 192_000));
+      expect(reminders[0]!.text).not.toContain(prompts.rebuildHint(1, 192_000));
+      expect(reminders[0]!.text).not.toContain(prompts.rebuildHint(2, 192_000));
+      const tokens = reminderTokens(reminders[0]!.text);
+      expect(tokens).toBeGreaterThanOrEqual(176_000);
+      expect(tokens).toBeLessThan(184_000);
+
+      await session.prompt("delta");
+      const later = reminderEntries(server, 3);
+      expect(later).toHaveLength(1);
+      expect(later[0]!.text).toBe(reminders[0]!.text);
+      expectAppendOnly(server, 2, 3);
+    },
+    30_000,
+  );
+
+  test(
+    "reads the pre-response snapshot while applying a revision and a note at rebuild",
+    async () => {
+      await withEnv({ OMP_CONTEXT_EXTRA_ORIGINAL_TOKENS: "0" }, async () => {
+          const { session, server } = await startHarness([
+          reply("ALPHA_RAW", { input: 100, output: 700 }),
+          calls({ name: "ctx_note", arguments: { source: "s0", summary: "leaf v1" } }),
+          reply("BETA_DONE"),
+          calls(
+            { name: "ctx_revise", arguments: { node: "n0", summary: "leaf v2" } },
+            { name: "ctx_note", arguments: { source: "s1-2", summary: "later leaf" } },
+            { name: "ctx_zoom", arguments: { target: "s0" } },
+            { name: "ctx_status", arguments: {} },
+            { name: "ctx_rebuild", arguments: {} },
+          ),
+          reply("GAMMA_DONE"),
+          reply("DELTA_DONE"),
+        ]);
+
+        await session.prompt("alpha");
+        await session.prompt("beta");
+        expect(server.requestCount).toBe(3);
+        expect(details(findResult(session, "ctx_note")).node).toBe("n0");
+
+        await session.prompt("gamma");
+        expect(server.requestCount).toBe(5);
+        expect(details(findResult(session, "ctx_revise")).node).toBe("n0");
+        expect(details(findResult(session, "ctx_note")).node).toBe("n1");
+        expect(messageText(findResult(session, "ctx_zoom"))).toContain("ALPHA_RAW");
+        expect(messageText(findResult(session, "ctx_zoom"))).not.toContain("leaf v2");
+        const status = messageText(findResult(session, "ctx_status"));
+        expect(status).toContain("s1");
+        expect(status).not.toContain("s3");
+        expect(messageText(findResult(session, "ctx_rebuild"))).toBe(prompts.rebuildRequested);
+        expect(rebuiltNotices(server, 3)).toEqual([]);
+
+        await session.prompt("delta");
+        expect(server.requestCount).toBe(6);
+        const rebuilt = serializedBody(server, 4);
+        expect(rebuilt).toContain("[n0 | s0]\\n\\nleaf v2");
+        expect(rebuilt).toContain("[n1 | s1-2]\\n\\nlater leaf");
+        expect(rebuilt).not.toContain("[n0 | s0]\\n\\nleaf v1");
+        expect(count(rebuilt, "[n0 | s0]\\n\\nleaf v2")).toBe(1);
+        const notice = rebuiltNotices(server, 4);
+        expect(notice).toHaveLength(1);
+        const lastMarker = stepMarkers(server, 4).at(-1);
+        expect(lastMarker).toBeDefined();
+        expect(notice[0]!.position).toBe(lastMarker!.position + 1);
+
+        const reused = rebuiltNotices(server, 5);
+        expect(reused).toHaveLength(1);
+        expect(reused[0]!.position).toBe(notice[0]!.position);
+        expectAppendOnly(server, 4, 5);
+      });
+    },
+    30_000,
+  );
+
+  test(
+    "keeps the previous view after a rebuild failure and retries only on a new request",
+    async () => {
+      await withEnv({ OMP_CONTEXT_EXTRA_ORIGINAL_TOKENS: "0" }, async () => {
+        const { session, server } = await startHarness([
+          reply("ALPHA_RAW"),
+          calls({ name: "ctx_note", arguments: { source: "s0", summary: "leaf one" } }),
+          reply("BETA_DONE"),
+          calls({ name: "ctx_rebuild", arguments: {} }),
+          reply("AFTER_FAILURE"),
+          reply("FOLLOWUP_DONE"),
+          calls({ name: "ctx_rebuild", arguments: {} }),
+          reply("RETRY_DONE"),
+          reply("AFTER_DONE"),
+        ], { preparedExtensions: [IN_PROCESS_EXTENSION] });
+
+        await session.prompt("alpha");
+        await session.prompt("beta");
+        expect(server.requestCount).toBe(3);
+
+        // Test-only fault injection at the prepareView call site: formatting the
+        // rebuild notice throws once, then the real notice is restored.
+        const original = prompts.rebuildNotice;
+        prompts.rebuildNotice = () => {
+          throw new Error("injected rebuild failure");
+        };
+        try {
+          await session.prompt("gamma");
+        } finally {
+          prompts.rebuildNotice = original;
+        }
+        expect(server.requestCount).toBe(5);
+
+        const failed = serializedBody(server, 4);
+        expect(count(failed, prompts.rebuildRetry)).toBe(1);
+        expect(failed).toContain("ALPHA_RAW");
+        expect(failed).not.toContain("[n0 | s0]");
+        expect(rebuiltNotices(server, 4)).toEqual([]);
+
+        await session.prompt("delta");
+        expect(server.requestCount).toBe(6);
+        const followup = serializedBody(server, 5);
+        expect(count(followup, prompts.rebuildRetry)).toBe(0);
+        expect(followup).toContain("ALPHA_RAW");
+        expect(followup).not.toContain("[n0 | s0]");
+        expect(rebuiltNotices(server, 5)).toEqual([]);
+
+        await session.prompt("epsilon");
+        expect(server.requestCount).toBe(8);
+        const rebuilt = serializedBody(server, 7);
+        expect(rebuilt).toContain("[n0 | s0]\\n\\nleaf one");
+        expect(rebuilt).not.toContain("ALPHA_RAW");
+        expect(count(rebuilt, prompts.rebuildRetry)).toBe(0);
+        const notice = rebuiltNotices(server, 7);
+        expect(notice).toHaveLength(1);
+        const lastMarker = stepMarkers(server, 7).at(-1);
+        expect(lastMarker).toBeDefined();
+        expect(notice[0]!.position).toBe(lastMarker!.position + 1);
+
+        await session.prompt("zeta");
+        expect(server.requestCount).toBe(9);
+        const reused = rebuiltNotices(server, 8);
+        expect(reused).toHaveLength(1);
+        expect(reused[0]!.position).toBe(notice[0]!.position);
+        expectAppendOnly(server, 7, 8);
+      });
+    },
+    30_000,
+  );
+
+  test(
+    "projects the original request with projectionFailed when no view can be prepared",
+    async () => {
+      await withEnv({ OMP_CONTEXT_THRESHOLD_TOKENS: "1" }, async () => {
+        const { session, server } = await startHarness(
+          [reply("ALPHA_DONE"), reply("BETA_DONE")],
+          { preparedExtensions: [IN_PROCESS_EXTENSION] },
+        );
+
+        // No prior checkpoint exists on the first request, so a prepareView
+        // failure has nothing to fall back to. Throw while formatting the
+        // initial stage reminder, then restore the real formatter.
+        const original = prompts.rebuildHint;
+        prompts.rebuildHint = () => {
+          throw new Error("injected prepare failure");
+        };
+        try {
+          await session.prompt("alpha");
+        } finally {
+          prompts.rebuildHint = original;
+        }
+        expect(server.requestCount).toBe(1);
+
+        const failed = serializedBody(server, 0);
+        expect(count(failed, prompts.projectionFailed)).toBe(1);
+        expect(failed).toContain("alpha");
+        expect(failed).not.toContain("<context-reminder>");
+        expect(failed).not.toContain("<context-rebuilt>");
+
+        await session.prompt("beta");
+        expect(server.requestCount).toBe(2);
+        const recovered = serializedBody(server, 1);
+        expect(count(recovered, prompts.projectionFailed)).toBe(0);
+        expect(recovered).toContain("ALPHA_DONE");
+        expect(rebuiltNotices(server, 1)).toEqual([]);
+        const reminders = reminderEntries(server, 1);
+        expect(reminders).toHaveLength(1);
+        expect(reminders[0]!.text).toContain(prompts.rebuildHint(1, 192_000));
+        expect(thresholdValues(systemPayload(server, 1))).toEqual(["1", "192,000"]);
+      });
     },
     30_000,
   );
@@ -1936,9 +2323,9 @@ describe("omp extension subagents", () => {
 
       expect(parent.server.requestCount).toBe(1);
       expect(child.server.requestCount).toBe(2);
-      expect(thresholdValues(systemPayload(parent.server, 0))).toEqual(["128,000"]);
-      expect(thresholdValues(systemPayload(child.server, 0))).toEqual(["128,000"]);
-      expect(thresholdValues(systemPayload(child.server, 1))).toEqual(["128,000"]);
+      expect(thresholdValues(systemPayload(parent.server, 0))).toEqual(["128,000", "192,000"]);
+      expect(thresholdValues(systemPayload(child.server, 0))).toEqual(["128,000", "192,000"]);
+      expect(thresholdValues(systemPayload(child.server, 1))).toEqual(["128,000", "192,000"]);
       expect(serializedBody(child.server, 0)).not.toContain("parent alpha");
       expect(serializedBody(child.server, 1)).not.toContain("PARENT_REPLY");
       expect(serializedBody(parent.server, 0)).not.toContain("child alpha");
@@ -1952,7 +2339,7 @@ describe("omp extension subagents", () => {
     async () => {
       const parent = await startHarness([reply("PARENT_REPLY")]);
       await parent.session.prompt("parent alpha");
-      expect(thresholdValues(systemPayload(parent.server, 0))).toEqual(["128,000"]);
+      expect(thresholdValues(systemPayload(parent.server, 0))).toEqual(["128,000", "192,000"]);
 
       await withEnv(
         {
@@ -1966,7 +2353,7 @@ describe("omp extension subagents", () => {
           );
           await child.session.prompt("child alpha");
           const childGuidance = systemPayload(child.server, 0);
-          expect(thresholdValues(childGuidance)).toEqual(["19,994"]);
+          expect(thresholdValues(childGuidance)).toEqual(["19,994", "179,943"]);
           expect(childGuidance).not.toContain("128,000");
           expect(childGuidance).not.toContain("75%");
 
@@ -1977,7 +2364,7 @@ describe("omp extension subagents", () => {
           await child.session.agent.prompt("child wake");
           expect(child.server.requestCount).toBe(2);
           const wakeRequest = serializedBody(child.server, 1);
-          expect(thresholdValues(wakeRequest)).toEqual(["9,994"]);
+          expect(thresholdValues(wakeRequest)).toEqual(["9,994", "89,943"]);
           expect(wakeRequest).not.toContain("19,994");
 
           // A cold wake has no before_agent_start pass: the context hook alone
@@ -1993,14 +2380,14 @@ describe("omp extension subagents", () => {
             await runner.emitContext([{ role: "user", content: "wake", timestamp: 0 }])
           ).filter((message) => message.role === "developer");
           expect(injected).toHaveLength(1);
-          expect(thresholdValues(messageText(injected[0]!))).toEqual(["19,994"]);
+          expect(thresholdValues(messageText(injected[0]!))).toEqual(["19,994", "179,943"]);
 
           const again = await runner.emitContext([
             { role: "user", content: "wake again", timestamp: 0 },
           ]);
           const againGuidance = again.filter((message) => message.role === "developer");
           expect(againGuidance).toHaveLength(1);
-          expect(thresholdValues(messageText(againGuidance[0]!))).toEqual(["19,994"]);
+          expect(thresholdValues(messageText(againGuidance[0]!))).toEqual(["19,994", "179,943"]);
         },
       );
     },
@@ -2039,7 +2426,7 @@ describe("omp extension subagents", () => {
   );
 
   test(
-    "automatically rebuilds a pressured subagent and restores an original with ctx_zoom",
+    "rebuilds a subagent on an agent request and restores an original with ctx_zoom",
     async () => {
       await withEnv(
         {
@@ -2056,17 +2443,12 @@ describe("omp extension subagents", () => {
                   { type: "text", text: "CHILD_ORIGINAL_MARK" },
                   { type: "toolCall", name: "ctx_search", arguments: { keyword: "original" } },
                 ],
-                usage: { input: 200_000, output: 1 },
               },
-              {
-                items: [
-                  { type: "text", text: "CHILD_SECOND_MARK" },
-                  { type: "toolCall", name: "ctx_search", arguments: { keyword: "second" } },
-                ],
-                usage: { input: 100, output: 1 },
-              },
-              calls({ name: "ctx_note", arguments: { source: "s0-1", summary: "child steps summary" } }),
-              reply("CHILD_COMPRESSED", { input: 100, output: 1 }),
+              { items: [{ type: "text", text: "CHILD_SECOND_MARK" }] },
+              calls(
+                { name: "ctx_note", arguments: { source: "s0-1", summary: "child steps summary" } },
+                { name: "ctx_rebuild", arguments: {} },
+              ),
               calls(
                 { name: "ctx_zoom", arguments: { target: "s0" } },
                 {
@@ -2074,7 +2456,7 @@ describe("omp extension subagents", () => {
                   arguments: { keyword: "<context-rebuilt>\nThe harness has rebuilt your context." },
                 },
               ),
-              reply("CHILD_RECOVERED", { input: 100, output: 1 }),
+              reply("CHILD_RECOVERED"),
             ],
             childOptions(parent, "Scout"),
           );
@@ -2082,59 +2464,44 @@ describe("omp extension subagents", () => {
           await child.session.prompt("child alpha");
           await child.session.prompt("child beta");
 
-          expect(child.server.requestCount).toBe(6);
-          expect(serializedBody(child.server, 2)).toContain(prompts.pressureHint);
+          expect(child.server.requestCount).toBe(5);
+          expect(serializedBody(child.server, 1)).not.toContain("<context-rebuilt>");
 
           const compressed = serializedBody(child.server, 3);
           expect(compressed).not.toContain("CHILD_ORIGINAL_MARK");
           expect(compressed).not.toContain("CHILD_SECOND_MARK");
           expect(compressed).toContain("child steps summary");
+          expect(count(compressed, "[n0 | s0-1]")).toBe(1);
           expect(markerIds(child.server, 3)).not.toContain(0);
           expect(markerIds(child.server, 3)).not.toContain(1);
           expect(serializedBody(parent.server, 0)).not.toContain("child steps summary");
 
-          const initialNotice = rebuiltNotices(child.server, 0);
-          expect(initialNotice).toHaveLength(1);
-          expect(initialNotice[0]?.text).toBe(prompts.rebuildNotice());
-          expect(initialNotice[0]?.position).toBe(0);
-          const secondNotice = rebuiltNotices(child.server, 1);
-          expect(secondNotice).toHaveLength(1);
-          expect(secondNotice[0]?.text).toBe(prompts.rebuildNotice());
-          const firstMarker = stepMarkers(child.server, 1).find((marker) => marker.id === 0);
-          expect(firstMarker).toBeDefined();
-          expect(secondNotice[0]?.position).toBe(firstMarker!.position + 1);
-          const thirdNotice = rebuiltNotices(child.server, 2);
-          expect(thirdNotice).toHaveLength(1);
-          expect(thirdNotice[0]?.position).toBe(secondNotice[0]!.position);
-          const compressedNotice = rebuiltNotices(child.server, 3);
-          expect(compressedNotice).toHaveLength(1);
-          expect(compressedNotice[0]?.text).toBe(prompts.rebuildNotice());
-          expect(compressedNotice[0]?.text).not.toContain("<file-working-set>");
+          const notice = rebuiltNotices(child.server, 3);
+          expect(notice).toHaveLength(1);
+          expect(notice[0]!.text).toBe(prompts.rebuildNotice());
+          expect(notice[0]!.text).not.toContain("<file-working-set>");
           expect(count(compressed, "<context-rebuilt>")).toBe(1);
-          const compressedMarker = stepMarkers(child.server, 3).at(-1);
-          expect(compressedMarker).toBeDefined();
-          expect(compressedNotice[0]?.position).toBe(compressedMarker!.position + 1);
+          const lastMarker = stepMarkers(child.server, 3).at(-1);
+          expect(lastMarker).toBeDefined();
+          expect(notice[0]!.position).toBe(lastMarker!.position + 1);
           expect(
             reminderTexts(child.server, 3).filter((text) => text.includes("<context-rebuilt>")),
           ).toEqual([]);
 
           const notes = toolResults(child.session).filter((result) => result.toolName === "ctx_note");
           expect(notes.map((result) => details(result).node)).toEqual(["n0"]);
-          expect(serializedBody(child.server, 4)).not.toContain("CHILD_ORIGINAL_MARK");
           const reusedNotice = rebuiltNotices(child.server, 4);
           expect(reusedNotice).toHaveLength(1);
-          expect(reusedNotice[0]?.text).toBe(prompts.rebuildNotice());
-          expect(reusedNotice[0]?.position).toBe(compressedNotice[0]!.position);
+          expect(reusedNotice[0]!.text).toBe(prompts.rebuildNotice());
+          expect(reusedNotice[0]!.position).toBe(notice[0]!.position);
           expectAppendOnly(child.server, 3, 4);
 
           const zoom = findResult(child.session, "ctx_zoom");
           expect(zoom.isError).not.toBe(true);
           expect(messageText(zoom)).toContain("CHILD_ORIGINAL_MARK");
           expect(messageText(zoom)).not.toContain("The harness has rebuilt your context.");
-          expect(serializedBody(child.server, 5)).toContain("CHILD_ORIGINAL_MARK");
-          const finalNotice = rebuiltNotices(child.server, 5);
-          expect(finalNotice).toHaveLength(1);
-          expect(finalNotice[0]?.position).toBe(compressedNotice[0]!.position);
+          expect(serializedBody(child.server, 4)).toContain("CHILD_ORIGINAL_MARK");
+          expect(serializedBody(child.server, 4)).not.toContain("CHILD_SECOND_MARK");
 
           const rebuiltSearch = findResult(child.session, "ctx_search");
           expect(rebuiltSearch.isError).not.toBe(true);
@@ -2190,7 +2557,7 @@ describe("omp extension subagents", () => {
           expect(count(body, "[n0 | s0]")).toBe(1);
           expect(body).not.toContain(original);
           expect(body).toContain(noted);
-          expect(thresholdValues(systemPayload(harness.server, 3))).toEqual(["1"]);
+          expect(thresholdValues(systemPayload(harness.server, 3))).toEqual(["1", "192,000"]);
           return body;
         };
 
@@ -2254,7 +2621,7 @@ describe("omp extension subagents", () => {
         expect(reopenedBody).not.toContain("explore leaf");
         expect(reopenedBody).not.toContain("detail leaf");
         expect(count(reopenedBody, "[n0 | s0]")).toBe(1);
-        expect(thresholdValues(systemPayload(reopened.server, 0))).toEqual(["1"]);
+        expect(thresholdValues(systemPayload(reopened.server, 0))).toEqual(["1", "192,000"]);
         expect(tokens(reopened)).toBe(135_000);
 
         await parent.session.prompt("parent later");
@@ -2334,7 +2701,8 @@ describe("omp extension subagents", () => {
           const side = serializedBody(child.server, 3);
           expect(side).toContain("CHILD_SIDE_PROMPT");
           expect(side).toContain("CHILD_FIRST");
-          expect(side).not.toContain(prompts.pressureHint);
+          expect(side).not.toContain("<context-reminder>");
+          expect(side).not.toContain("<context-rebuilt>");
           expect(reminderTexts(child.server, 3)).toEqual([]);
 
           const next = serializedBody(child.server, 4);
@@ -2617,7 +2985,7 @@ describe("omp extension original selections", () => {
                 { name: "ctx_note", arguments: { source: "s3", summary: "auto cheap two leaf" } },
               ),
               reply("noted"),
-              reply(pressureText, { input: 200_000, output: 5_000 }),
+              reply(pressureText, { input: 100, output: 700 }),
               calls(
                 { name: "ctx_note", arguments: { source: "s4-5", summary: "auto note leaf" } },
                 { name: "ctx_note", arguments: { source: "s6", summary: "pressure leaf" } },
@@ -2627,6 +2995,7 @@ describe("omp extension original selections", () => {
                   name: "ctx_note",
                   arguments: { source: ["n4", "n5"], summary: "auto pressure pair" },
                 },
+                { name: "ctx_rebuild", arguments: {} },
               ),
               reply("after pressure"),
             ],

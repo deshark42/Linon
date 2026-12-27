@@ -1972,12 +1972,22 @@ describe("renderSummary and status", () => {
     expect(output).toContain("n3");
   });
 
-  test("uses the pressure hint when asked", () => {
+  test("renders a staged rebuild reminder against the provided estimate", () => {
     const state = restore(timeline(5), []);
+    state.tokens = 5;
     const output = status(state);
-    expect(output).not.toContain(prompts.pressureHint);
-    expect(output).not.toContain(prompts.predictedLabel);
-    expect(status(state, true)).toContain(prompts.pressureHint);
+    expect(output).not.toContain(prompts.rebuildHint(1, 192_000));
+    expect(output).toContain(prompts.hint);
+
+    const reminder = status(state, {
+      stage: 2,
+      forceThreshold: 192_000,
+      estimatedTokens: 160_000,
+    });
+    expect(reminder).toContain(`${prompts.contextLabel} 160,000 ${prompts.tokenUnit}`);
+    expect(reminder).toContain(prompts.rebuildHint(2, 192_000));
+    expect(reminder).not.toContain(prompts.hint);
+    expect(reminder).not.toContain(prompts.rebuildHint(1, 192_000));
   });
 
   test("separates remaining merges from the next leaf's preview", () => {

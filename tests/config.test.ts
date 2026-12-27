@@ -7,6 +7,11 @@ describe('readViewConfig', () => {
     expect(readViewConfig({})).toEqual(defaultConfig);
   });
 
+  test('defaults to a 40-step summary reminder interval', () => {
+    expect(defaultConfig.reminderSteps).toBe(40);
+    expect(readViewConfig({}).reminderSteps).toBe(40);
+  });
+
   test('reads all seven settings at once', () => {
     expect(
       readViewConfig({

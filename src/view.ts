@@ -1,4 +1,4 @@
-import { pendingMerges, protectedUsers, status } from './core.ts';
+import { protectedUsers, status } from './core.ts';
 import type { HistoryEvent, Operation, Reminder, State, SummaryNode } from './core.ts';
 import { defaultVisibleSummaries, planCover } from './plan.ts';
 import { prompts } from './prompts.ts';
@@ -14,9 +14,9 @@ export type ViewConfig = {
   visibleSummaries: number;
   /** Completed Steps between leaf-summary reminders. */
   reminderSteps: number;
-  /** Fraction of the available input budget that triggers an adjustment. */
+  /** Fraction of the available input budget at which rebuild reminders begin. */
   thresholdRatio: number;
-  /** Absolute token cap for the adjustment threshold. */
+  /** Absolute token cap for the first rebuild reminder. */
   thresholdTokens: number;
   /** Successful file operations listed in a rebuild notice. */
   fileOperations: number;
@@ -26,7 +26,7 @@ export const defaultConfig: ViewConfig = {
   extraOriginalTokens: 8_000,
   retentionHorizon: 100,
   visibleSummaries: defaultVisibleSummaries,
-  reminderSteps: 25,
+  reminderSteps: 40,
   thresholdRatio: 0.75,
   thresholdTokens: 128_000,
   fileOperations: 32,
@@ -36,8 +36,8 @@ export type ViewRebuildReason =
   | 'initial'
   | 'model'
   | 'resume'
-  | 'threshold'
-  | 'compression'
+  | 'agent'
+  | 'forced'
   | 'manual';
 
 /**
@@ -46,7 +46,7 @@ export type ViewRebuildReason =
  * revision of a node changes the tree, never the text captured here.
  */
 export type ViewCheckpoint = {
-  version: 1;
+  version: 2;
   /** Provider and model identity, as supplied by the caller. */
   model: string;
   /** Time of the main-session request in milliseconds. */
@@ -66,11 +66,11 @@ export type ViewCheckpoint = {
   displayed: readonly string[];
   /** User message IDs protected when the display was last rebuilt. */
   protectedUsers: readonly string[];
-  /** Last threshold evaluation (estimate or post-rebuild usage) was over the threshold. */
-  pressure: boolean;
-  /** A pressure reminder was sent; wait for a durable compression batch with an empty merge path. */
-  waiting: boolean;
-  /** The display was rebuilt; the first new completed Step's usage has not been observed yet. */
+  /** Highest rebuild reminder stage emitted for the current display (0 none, 1-4). */
+  stage: number;
+  /** Token estimate at which the next request rebuilds without waiting for a request. */
+  forceThreshold: number;
+  /** The display was rebuilt; the next Step's usage has not been observed yet. */
   awaitingUsage: boolean;
   /** First Step ordinal whose usage is new after the latest rebuild. */
   usageFloor: number;
@@ -83,10 +83,35 @@ export type ViewCheckpoint = {
 };
 
 const IDLE_LIMIT_MS = 72 * 60 * 60 * 1000;
+const FORCE_RATIO = 0.9;
+const FORCE_TOKENS = 192_000;
+const REMINDER_STAGES = 4;
 
 /** `min(available input budget × trigger ratio, absolute token cap)`. */
 export function adjustmentThreshold(inputBudget: number, config: ViewConfig): number {
   return Math.min(inputBudget * config.thresholdRatio, config.thresholdTokens);
+}
+
+/** `min(available input budget × forced ratio, absolute forced cap)`. */
+export function forceThreshold(inputBudget: number): number {
+  return Math.min(inputBudget * FORCE_RATIO, FORCE_TOKENS);
+}
+
+/**
+ * Highest reminder stage the estimate has reached. Stage 1 sits at the first
+ * reminder threshold and each later stage bisects the gap to the forced
+ * threshold. Each point is evaluated exactly once and compared as a ceiling,
+ * so repeated bisection never accumulates rounding.
+ */
+function reminderStage(estimatedTokens: number, threshold: number, limit: number): number {
+  if (limit <= threshold) return 0;
+  let stage = 0;
+  for (let candidate = 1; candidate <= REMINDER_STAGES; candidate += 1) {
+    const point = threshold + (limit - threshold) * (1 - 2 ** (1 - candidate));
+    if (estimatedTokens < Math.ceil(point)) break;
+    stage = candidate;
+  }
+  return stage;
 }
 
 /**
@@ -121,19 +146,15 @@ function completedStepCount(events: readonly HistoryEvent[]): number {
   return count;
 }
 
-function firstUsageAfter(
+function hasUsageAfter(
   events: readonly HistoryEvent[],
   floor: number,
-): { step: number; tokens: number } | undefined {
-  let found: { step: number; tokens: number } | undefined;
+): boolean {
   for (const event of events) {
     if (event.kind !== 'step' || event.complete === false) continue;
-    if (typeof event.tokens !== 'number' || event.step < floor) continue;
-    if (found === undefined || event.step < found.step) {
-      found = { step: event.step, tokens: event.tokens };
-    }
+    if (typeof event.tokens === 'number' && event.step >= floor) return true;
   }
-  return found;
+  return false;
 }
 
 function latestLeafReset(
@@ -152,13 +173,6 @@ function latestLeafReset(
   return reset;
 }
 
-function hasDurableCreate(operations: readonly Operation[]): boolean {
-  for (const operation of operations) {
-    if (operation.revision !== true) return true;
-  }
-  return false;
-}
-
 function freezeNode(node: SummaryNode): SummaryNode {
   const copy = {
     id: node.id,
@@ -174,7 +188,9 @@ function freezeNode(node: SummaryNode): SummaryNode {
 }
 
 function freezeReminder(reminder: Reminder): Reminder {
-  return Object.freeze({ after: reminder.after, text: reminder.text });
+  const copy: Reminder = { after: reminder.after, text: reminder.text };
+  if (reminder.atGapEnd === true) copy.atGapEnd = true;
+  return Object.freeze(copy);
 }
 
 function sameIdSet(ids: readonly string[], values: ReadonlySet<string>): boolean {
@@ -252,9 +268,13 @@ export function applyView(state: State, view: ViewCheckpoint | undefined): void 
  * the model's available input capacity. Both are supplied by the caller.
  *
  * `manual` marks a user-triggered rebuild, which happens outside a request: it
- * skips the pressure wait and always rebuilds, but keeps the previous real
- * request's timestamp while that timestamp can still be reused, so the idle
- * rule is not reset by the command itself.
+ * always rebuilds, but keeps the previous real request's timestamp while that
+ * timestamp can still be reused, so the idle rule is not reset by the command
+ * itself.
+ *
+ * `agent` marks a successful `ctx_rebuild` request from the model: the next
+ * real request rebuilds before it is sent. A forced rebuild or a model change
+ * takes precedence because it happens whether or not the tool was called.
  *
  * `fileOperations` formats the file working set embedded in a rebuild notice.
  * It is called at most once, only when this call emits a notice, so an ordinary
@@ -271,6 +291,7 @@ export function prepareView(
     inputBudget: number;
     estimatedTokens: number;
     manual?: boolean;
+    agent?: boolean;
     fileOperations?: () => string;
   },
   config: ViewConfig,
@@ -278,6 +299,7 @@ export function prepareView(
 ): ViewCheckpoint {
   const completedSteps = completedStepCount(events);
   const threshold = adjustmentThreshold(request.inputBudget, config);
+  const forcedAt = forceThreshold(request.inputBudget);
   const operationCount = operations.length;
   const reminderEvery = config.reminderSteps;
 
@@ -332,50 +354,33 @@ export function prepareView(
 
   let awaitingUsage = reusable ? previous.awaitingUsage : true;
   let usageFloor = reusable ? previous.usageFloor : completedSteps;
-  let pressure = reusable ? previous.pressure : false;
-  let waiting = reusable ? previous.waiting : false;
+  let stage = reusable ? previous.stage : 0;
 
-  let observed: { step: number; tokens: number } | undefined;
-  if (reusable && previous.awaitingUsage) {
-    observed = firstUsageAfter(events, previous.usageFloor);
-  }
-  // Existing history or a displayed summary means a view was actually
-  // selected. Only the empty bootstrap, created before any history exists, has
-  // no display to adjust and therefore cannot enter the waiting state.
-  const adjusted =
+  if (
     reusable &&
-    previous !== undefined &&
-    (previous.consumedSteps > 0 || previous.visible.length > 0);
-  if (observed !== undefined) {
+    previous.awaitingUsage &&
+    hasUsageAfter(events, previous.usageFloor)
+  ) {
     awaitingUsage = false;
-    pressure = observed.tokens > previous!.threshold;
-    waiting = pressure && adjusted;
   }
 
-  const waitingBefore = reusable ? previous.waiting : false;
   const manual = request.manual === true;
+  const forced = request.estimatedTokens >= Math.ceil(forcedAt);
   let reason: ViewRebuildReason | undefined;
   if (manual) {
     reason = 'manual';
   } else if (!reusable) {
-    reason = request.estimatedTokens >= threshold ? 'threshold' : 'initial';
+    // A cold display still honors an explicit request or an over-limit
+    // estimate; only an ordinary bootstrap is labeled initial.
+    reason = forced ? 'forced' : request.agent === true ? 'agent' : 'initial';
   } else if (previous.model !== request.model) {
     reason = 'model';
   } else if (request.now - previous.timestamp > IDLE_LIMIT_MS) {
     reason = 'resume';
-  } else if (
-    waitingBefore &&
-    hasDurableCreate(newOperations) &&
-    pendingMerges(state).length === 0
-  ) {
-    reason = 'compression';
-  } else if (
-    !waiting &&
-    !awaitingUsage &&
-    (request.estimatedTokens >= threshold ||
-      (observed !== undefined && pressure && !adjusted))
-  ) {
-    reason = 'threshold';
+  } else if (!awaitingUsage && forced) {
+    reason = 'forced';
+  } else if (request.agent === true) {
+    reason = 'agent';
   }
 
   const protectedAtRebuild =
@@ -405,8 +410,7 @@ export function prepareView(
 
     awaitingUsage = true;
     usageFloor = completedSteps;
-    waiting = false;
-    pressure = reason === 'threshold';
+    stage = 0;
 
     state.visible = [...visible];
     for (const node of visible) displayed.add(node.id);
@@ -425,11 +429,32 @@ export function prepareView(
         }),
       );
     }
-    if (completedSteps - reminderAnchor >= reminderEvery) {
+    // A cold display has no pre-rebuild usage to distrust, so a high initial
+    // estimate still warns without pretending the bootstrap was forced.
+    const initialStage =
+      reason === 'initial'
+        ? reminderStage(request.estimatedTokens, threshold, forcedAt)
+        : 0;
+    const periodicDue = completedSteps - reminderAnchor >= reminderEvery;
+    if (initialStage > 0) {
+      reminders.push(
+        freezeReminder({
+          after: completedSteps - 1,
+          atGapEnd: true,
+          text: status(state, {
+            stage: initialStage,
+            forceThreshold: forcedAt,
+            estimatedTokens: request.estimatedTokens,
+          }),
+        }),
+      );
+      stage = initialStage;
+      if (periodicDue) reminderAnchor = completedSteps;
+    } else if (periodicDue) {
       reminders.push(
         freezeReminder({
           after: Math.max(0, completedSteps - 1),
-          text: status(state, false),
+          text: status(state),
         }),
       );
       reminderAnchor = completedSteps;
@@ -448,17 +473,17 @@ export function prepareView(
         : request.now;
 
     return {
-      version: 1,
+      version: 2,
       model: request.model,
       timestamp,
       consumedSteps: completedSteps,
       threshold,
+      stage,
+      forceThreshold: forcedAt,
       visible,
       reminders: Object.freeze(reminders),
       displayed: displayedValue,
       protectedUsers: protectedValue,
-      pressure,
-      waiting,
       awaitingUsage,
       usageFloor,
       reminderAnchor,
@@ -474,16 +499,31 @@ export function prepareView(
   state.protectedUsers = protectedValue;
   const reminders = [...base.reminders];
 
-  if (observed !== undefined && pressure) {
+  const reached = awaitingUsage
+    ? stage
+    : reminderStage(request.estimatedTokens, threshold, forcedAt);
+  const periodicDue = completedSteps - reminderAnchor >= reminderEvery;
+  if (reached > stage) {
+    // One staged reminder absorbs a simultaneous periodic one; otherwise the
+    // periodic count keeps running independently.
     reminders.push(
-      freezeReminder({ after: observed.step, text: status(state, true) }),
+      freezeReminder({
+        after: completedSteps - 1,
+        atGapEnd: true,
+        text: status(state, {
+          stage: reached,
+          forceThreshold: forcedAt,
+          estimatedTokens: request.estimatedTokens,
+        }),
+      }),
     );
-    reminderAnchor = completedSteps;
-  } else if (completedSteps - reminderAnchor >= reminderEvery) {
+    stage = reached;
+    if (periodicDue) reminderAnchor = completedSteps;
+  } else if (periodicDue) {
     reminders.push(
       freezeReminder({
         after: Math.max(0, completedSteps - 1),
-        text: status(state, false),
+        text: status(state),
       }),
     );
     reminderAnchor = completedSteps;
@@ -491,17 +531,17 @@ export function prepareView(
   state.reminders = [...reminders];
 
   return {
-    version: 1,
+    version: 2,
     model: request.model,
     timestamp: request.now,
     consumedSteps: completedSteps,
     threshold,
+    stage,
+    forceThreshold: forcedAt,
     visible: base.visible,
     reminders: Object.freeze(reminders),
     displayed: displayedValue,
     protectedUsers: protectedValue,
-    pressure,
-    waiting,
     awaitingUsage,
     usageFloor,
     reminderAnchor,

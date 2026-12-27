@@ -355,15 +355,17 @@ describe("branches and recovery", () => {
 });
 
 describe("filtered history search", () => {
-  test("mixed steps keep prose and ordinary tools but hide the five context tools", () => {
+  test("mixed steps keep prose and ordinary tools but hide the six context tools", () => {
     const user = userEntry("go");
     const assistant = assistantEntry([
-      textBlock("mixed prose PROSE_MARK"),
+      textBlock("mixed prose PROSE_MARK about ctx_rebuild success and failure"),
       toolCall("call_note", "ctx_note", { start: "s0", summary: "NOTE_ARG_MARK" }),
       toolCall("call_zoom", "ctx_zoom", { target: "ZOOM_ARG_MARK" }),
       toolCall("call_search", "ctx_search", { keyword: "SEARCH_ARG_MARK" }),
       toolCall("call_revise", "ctx_revise", { node: "n0", summary: "REVISE_ARG_MARK" }),
       toolCall("call_status", "ctx_status", {}),
+      toolCall("call_rebuild", "ctx_rebuild", {}),
+      toolCall("call_rebuild_fail", "ctx_rebuild", { reason: "REBUILD_ARG_MARK" }),
       toolCall("call_read", "read", { path: "ORDINARY_ARG_MARK.txt" }),
     ]);
     const results = [
@@ -379,6 +381,10 @@ describe("filtered history search", () => {
       toolEntry("call_revise", "ctx_revise", "REVISE_ERROR_MARK", { isError: true }),
       toolEntry("call_search", "ctx_search", "SEARCH_RESULT_MARK"),
       toolEntry("call_note", "ctx_note", "NOTE_RESULT_MARK"),
+      toolEntry("call_rebuild", "ctx_rebuild", "REBUILD_RESULT_MARK", {
+        details: { rebuild: "queued" },
+      }),
+      toolEntry("call_rebuild_fail", "ctx_rebuild", "REBUILD_FAIL_MARK", { isError: true }),
     ];
     const events = history(chain([user, assistant, ...results]));
     const state = leafState(events);
@@ -414,6 +420,12 @@ describe("filtered history search", () => {
       "ctx_status",
       "call_status",
       "STATUS_RESULT_MARK",
+      "call_rebuild",
+      "REBUILD_RESULT_MARK",
+      "call_rebuild_fail",
+      "REBUILD_ARG_MARK",
+      "REBUILD_FAIL_MARK",
+      "queued",
       "image/png",
     ];
     for (const keyword of hidden) {
@@ -421,6 +433,14 @@ describe("filtered history search", () => {
       expect(labelsIn(found)).toEqual([]);
       expect(found).not.toContain(keyword);
     }
+
+    const prose = searchContext(state, events, "ctx_rebuild");
+    expect(labelsIn(prose)).toEqual(["s0"]);
+    expect(prose).toContain("about ctx_rebuild success and failure");
+    expect(prose).not.toContain("[toolCall ctx_rebuild");
+    expect(prose).not.toContain('"rebuild":"queued"');
+    expect(prose).not.toContain("REBUILD_RESULT_MARK");
+    expect(prose).not.toContain("REBUILD_FAIL_MARK");
   });
 
   test("a pure context-tool step contributes nothing", () => {
@@ -436,6 +456,39 @@ describe("filtered history search", () => {
 
     const none = searchContext(state, events, "never-present");
     for (const keyword of ["PURE_ARG_MARK", "PURE_RESULT_MARK", "ctx_status", "call_pure"]) {
+      expect(searchContext(state, events, keyword)).toBe(none);
+    }
+  });
+
+  test("a pure rebuild step hides successful and failed calls", () => {
+    const assistant = assistantEntry([
+      toolCall("call_rebuild", "ctx_rebuild", {}),
+      toolCall("call_rebuild_fail", "ctx_rebuild", { reason: "FAIL_ARG_MARK" }),
+    ]);
+    const results = [
+      toolEntry("call_rebuild", "ctx_rebuild", "REBUILD_OK_MARK", {
+        details: { rebuild: "queued" },
+      }),
+      toolEntry("call_rebuild_fail", "ctx_rebuild", "REBUILD_FAIL_MARK", { isError: true }),
+    ];
+    const events = history(chain([userEntry("go"), assistant, ...results]));
+    const state = leafState(events);
+
+    expect(events.map((event) => [event.kind, event.step])).toEqual([
+      ["user", 0],
+      ["step", 0],
+    ]);
+    expect(complete(events[1]!)).toBe(true);
+
+    const none = searchContext(state, events, "never-present");
+    for (const keyword of [
+      "REBUILD_OK_MARK",
+      "REBUILD_FAIL_MARK",
+      "FAIL_ARG_MARK",
+      "ctx_rebuild",
+      "call_rebuild",
+      "call_rebuild_fail",
+    ]) {
       expect(searchContext(state, events, keyword)).toBe(none);
     }
   });
@@ -471,7 +524,7 @@ describe("filtered history search", () => {
 
   test("prose, thinking and ordinary payloads naming context tools stay searchable", () => {
     const assistant = assistantEntry([
-      { type: "thinking", thinking: "THINK_MARK mentions ctx_note" },
+      { type: "thinking", thinking: "THINK_MARK mentions ctx_note and ctx_rebuild" },
       textBlock("TEXT_MARK mentions ctx_search"),
       toolCall("call_plain", "read", {
         path: "docs/ctx_revise.md",
@@ -483,7 +536,7 @@ describe("filtered history search", () => {
       toolEntry(
         "call_plain",
         "read",
-        "RESULT_MARK [toolResult ctx_zoom call_fake error] mentions ctx_status",
+        "RESULT_MARK [toolResult ctx_zoom call_fake error] mentions ctx_status and ctx_rebuild",
       ),
       toolEntry("call_near", "ctx_search_helper", "NEAR_RESULT_MARK"),
     ];
@@ -496,6 +549,7 @@ describe("filtered history search", () => {
       "ctx_note",
       "ctx_search",
       "ctx_revise",
+      "ctx_rebuild",
       "ARG_MARK",
       "call_hidden",
       "NEAR_MARK",
@@ -573,6 +627,7 @@ describe("filtered history search", () => {
     const assistant = assistantEntry([
       toolCall("call_note", "ctx_note", { summary: "NOTE_ARG_MARK" }),
       toolCall("call_zoom", "ctx_zoom", { target: "s0" }),
+      toolCall("call_rebuild", "ctx_rebuild", {}),
     ]);
     const results = [
       toolEntry("call_zoom", "ctx_zoom", "ZOOM_ERROR_MARK", {
@@ -583,6 +638,9 @@ describe("filtered history search", () => {
         ],
       }),
       toolEntry("call_note", "ctx_note", "NOTE_RESULT_MARK"),
+      toolEntry("call_rebuild", "ctx_rebuild", "REBUILD_RESULT_MARK", {
+        details: { rebuild: "queued" },
+      }),
     ];
     const events = history(chain([userEntry("go"), assistant, ...results]));
     const state = leafState(events);
@@ -597,6 +655,9 @@ describe("filtered history search", () => {
       expect(original).toContain("ZOOM_ERROR_MARK");
       expect(original).toContain("[toolResult ctx_zoom call_zoom error]");
       expect(original).toContain("[image image/png]");
+      expect(original).toContain("[toolCall ctx_rebuild call_rebuild]");
+      expect(original).toContain("[toolResult ctx_rebuild call_rebuild]");
+      expect(original).toContain("REBUILD_RESULT_MARK");
     }
     expect(labelsIn(searchContext(state, events, "NOTE_ARG_MARK"))).toEqual([]);
   });

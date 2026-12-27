@@ -744,6 +744,47 @@ describe("Store", () => {
     fork.close();
   });
 
+  test("copies a checkpoint into a fork without writing back to the previous session", () => {
+    const previous = realSession("previous-with-view");
+    const events = timeline(10);
+    const view = checkpoint("provider/model", 1_000, {
+      consumedSteps: 5,
+      stage: 2,
+      forceThreshold: 160_000,
+      operations: 1,
+      rebuiltBy: "model",
+    });
+    const source = new Store(previous);
+    source.load(events);
+    source.saveView(view);
+    source.close();
+
+    const destination = join(root, "forked-view.jsonl");
+    const fork = new Store(destination, { previousSessionFile: previous });
+    fork.load(events);
+    expect(fork.loadView()).toEqual(view);
+    const forked = checkpoint("provider/model", 2_000, {
+      consumedSteps: 5,
+      stage: 4,
+      forceThreshold: 184_000,
+      operations: 1,
+      rebuiltBy: "forced",
+    });
+    fork.saveView(forked);
+    expect(fork.loadView()).toEqual(forked);
+    fork.close();
+
+    const sourceAgain = new Store(previous);
+    sourceAgain.load(events);
+    expect(sourceAgain.loadView()).toEqual(view);
+    sourceAgain.close();
+
+    const destinationAgain = new Store(destination);
+    destinationAgain.load(events);
+    expect(destinationAgain.loadView()).toEqual(forked);
+    destinationAgain.close();
+  });
+
   test("skips an unowned previous database when forking", () => {
     const previous = join(root, "unowned-previous.jsonl");
     const previousDatabase = dbPath(previous);
@@ -780,17 +821,17 @@ function checkpoint(
   overrides: Partial<ViewCheckpoint> = {},
 ): ViewCheckpoint {
   return {
-    version: 1,
+    version: 2,
     model,
     timestamp,
     consumedSteps: 0,
     threshold: 128_000,
+    stage: 0,
+    forceThreshold: 192_000,
     visible: [],
     reminders: [],
     displayed: [],
     protectedUsers: [],
-    pressure: false,
-    waiting: false,
     awaitingUsage: false,
     usageFloor: 0,
     reminderAnchor: 0,
@@ -823,14 +864,17 @@ describe("checkpoints", () => {
     const view = checkpoint("provider/model-a", 1_700_000_000_000, {
       consumedSteps: 10,
       visible,
-      reminders: [{ after: 10, text: "compress earlier steps" }],
-      pressure: true,
-      waiting: true,
+      reminders: [
+        { after: 10, text: "compress earlier steps" },
+        { after: -1, text: "staged rebuild hint", atGapEnd: true },
+      ],
+      stage: 3,
+      forceThreshold: 176_000,
       awaitingUsage: true,
-      usageFloor: 120_000,
+      usageFloor: 7,
       reminderAnchor: 7,
       operations: 3,
-      rebuiltBy: "threshold",
+      rebuiltBy: "forced",
     });
     const store = new Store(sessionFile);
     store.load(events);
@@ -846,9 +890,28 @@ describe("checkpoints", () => {
     reopened.close();
   });
 
-  test("rejects an inline checkpoint payload with an unsupported version", () => {
+  test("round-trips reminders without atGapEnd", () => {
+    const sessionFile = join(root, "views-no-gap-anchor.jsonl");
+    const events = timeline(20);
+    const view = checkpoint("provider/model-a", 1_700_000_000_001, {
+      consumedSteps: 4,
+      reminders: [{ after: 4, text: "compress earlier steps" }],
+    });
+    const store = new Store(sessionFile);
+    store.load(events.slice(0, 10));
+    store.saveView(view);
+    store.close();
+
+    const reopened = new Store(sessionFile);
+    reopened.load(events.slice(0, 10));
+    expect(reopened.loadView()).toEqual(view);
+    reopened.close();
+  });
+
+  test("ignores an existing version-1 checkpoint while branch operations still load", () => {
     const sessionFile = join(root, "view-inline-version.jsonl");
     const events = timeline(20);
+    const operation = leaf("n0", 0, 4, "zero", rid(5));
     const view = checkpoint("provider/model-a", 1_000, {
       consumedSteps: 10,
       visible: [{ id: "n0", start: 0, end: 4, level: 1, summary: "zero" }],
@@ -857,6 +920,7 @@ describe("checkpoints", () => {
     });
     const store = new Store(sessionFile);
     store.load(events.slice(0, 10));
+    store.commit(operation);
     store.saveView(view);
     store.close();
 
@@ -866,12 +930,12 @@ describe("checkpoints", () => {
       .get() as { hash: string; body: string };
     const payload = JSON.parse(stored.body) as Record<string, unknown>;
     expect(payload.envelope).toBeUndefined();
-    payload.version = 2;
+    payload.version = 1;
     raw.query("UPDATE step_view_blobs SET body = ? WHERE hash = ?").run(JSON.stringify(payload), stored.hash);
     raw.close();
 
     const reopened = new Store(sessionFile);
-    reopened.load(events.slice(0, 10));
+    expect(reopened.load(events.slice(0, 10))).toEqual([operation]);
     expect(reopened.loadView()).toBeUndefined();
 
     const repair = new Database(dbPath(sessionFile));
@@ -881,7 +945,7 @@ describe("checkpoints", () => {
     reopened.close();
 
     const again = new Store(sessionFile);
-    again.load(events.slice(0, 10));
+    expect(again.load(events.slice(0, 10))).toEqual([operation]);
     expect(again.loadView()).toEqual(view);
     again.close();
   });
@@ -907,7 +971,7 @@ describe("checkpoints", () => {
       .get() as { hash: string; body: string };
     const payload = JSON.parse(stored.body) as { envelope: number; scalars: Record<string, unknown> };
     expect(payload.envelope).toBe(1);
-    payload.scalars.version = 2;
+    payload.scalars.version = 1;
     raw.query("UPDATE step_view_blobs SET body = ? WHERE hash = ?").run(JSON.stringify(payload), stored.hash);
     raw.close();
 
@@ -925,6 +989,123 @@ describe("checkpoints", () => {
     again.load(events.slice(0, 10));
     expect(again.loadView()).toEqual(view);
     again.close();
+  });
+
+  test("accepts every rebuild reason and stage", () => {
+    const sessionFile = join(root, "view-rebuild-reasons.jsonl");
+    const events = timeline(10);
+    const store = new Store(sessionFile);
+    store.load(events);
+    const reasons = ["initial", "manual", "model", "resume", "agent", "forced"] as const;
+    for (const [index, rebuiltBy] of reasons.entries()) {
+      for (let stage = 0; stage <= 4; stage += 1) {
+        const view = checkpoint("model", index, {
+          stage,
+          forceThreshold: 160_000 + stage,
+          rebuiltBy,
+        });
+        store.saveView(view);
+        expect(store.loadView()).toEqual(view);
+      }
+    }
+    store.close();
+  });
+
+  test("rejects inline checkpoints with invalid rebuild scalars", () => {
+    const sessionFile = join(root, "view-inline-rebuild-scalars.jsonl");
+    const events = timeline(20);
+    const view = checkpoint("provider/model-a", 1_000, {
+      consumedSteps: 10,
+      visible: [{ id: "n0", start: 0, end: 4, level: 1, summary: "zero" }],
+      displayed: ["n0"],
+    });
+    const store = new Store(sessionFile);
+    store.load(events.slice(0, 10));
+    store.saveView(view);
+    store.close();
+
+    const readStored = (): { hash: string; body: string } => {
+      const raw = new Database(dbPath(sessionFile), { readonly: true });
+      try {
+        return raw
+          .query("SELECT v.blob_hash AS hash, b.body AS body FROM step_views v JOIN step_view_blobs b ON b.hash = v.blob_hash")
+          .get() as { hash: string; body: string };
+      } finally {
+        raw.close();
+      }
+    };
+    const writeBody = (hash: string, body: string): void => {
+      const raw = new Database(dbPath(sessionFile));
+      try {
+        raw.query("UPDATE step_view_blobs SET body = ? WHERE hash = ?").run(body, hash);
+      } finally {
+        raw.close();
+      }
+    };
+    const stored = readStored();
+    const reject = (mutate: (payload: Record<string, unknown>) => void): void => {
+      const payload = JSON.parse(stored.body) as Record<string, unknown>;
+      mutate(payload);
+      writeBody(stored.hash, JSON.stringify(payload));
+      const probe = new Store(sessionFile);
+      probe.load(events.slice(0, 10));
+      expect(probe.loadView()).toBeUndefined();
+      probe.close();
+      writeBody(stored.hash, stored.body);
+    };
+    reject((payload) => { payload.stage = 5; });
+    reject((payload) => { payload.stage = -1; });
+    reject((payload) => { payload.stage = 1.5; });
+    reject((payload) => { delete payload.stage; });
+    reject((payload) => { delete payload.forceThreshold; });
+    reject((payload) => { payload.forceThreshold = "192000"; });
+    reject((payload) => { payload.rebuiltBy = "threshold"; });
+    reject((payload) => { payload.rebuiltBy = "compression"; });
+
+    const reopened = new Store(sessionFile);
+    reopened.load(events.slice(0, 10));
+    expect(reopened.loadView()).toEqual(view);
+    reopened.close();
+  });
+
+  test("rejects an interned checkpoint with an invalid stage", () => {
+    const sessionFile = join(root, "view-interned-stage.jsonl");
+    const events = timeline(20);
+    const view = checkpoint("provider/model-a", 2_000, {
+      consumedSteps: 10,
+      stage: 2,
+      forceThreshold: 160_000,
+      visible: [{ id: "n0", start: 0, end: 4, level: 1, summary: "x".repeat(2_500) }],
+      displayed: ["n0"],
+    });
+    const store = new Store(sessionFile);
+    store.load(events.slice(0, 10));
+    store.saveView(view);
+    expect(viewRowCounts(sessionFile)).toEqual({ views: 1, blobs: 2 });
+    store.close();
+
+    const raw = new Database(dbPath(sessionFile));
+    const stored = raw
+      .query("SELECT v.blob_hash AS hash, b.body AS body FROM step_views v JOIN step_view_blobs b ON b.hash = v.blob_hash")
+      .get() as { hash: string; body: string };
+    const payload = JSON.parse(stored.body) as { envelope: number; scalars: Record<string, unknown> };
+    expect(payload.envelope).toBe(1);
+    payload.scalars.stage = 5;
+    raw.query("UPDATE step_view_blobs SET body = ? WHERE hash = ?").run(JSON.stringify(payload), stored.hash);
+    raw.close();
+
+    const rejected = new Store(sessionFile);
+    rejected.load(events.slice(0, 10));
+    expect(rejected.loadView()).toBeUndefined();
+    rejected.close();
+
+    const repair = new Database(dbPath(sessionFile));
+    repair.query("UPDATE step_view_blobs SET body = ? WHERE hash = ?").run(stored.body, stored.hash);
+    repair.close();
+    const reopened = new Store(sessionFile);
+    reopened.load(events.slice(0, 10));
+    expect(reopened.loadView()).toEqual(view);
+    reopened.close();
   });
 
   test("returns one canonical frozen instance for repeated reads", () => {
@@ -986,7 +1167,7 @@ describe("checkpoints", () => {
   test("ignores checkpoints from other branches and after a reset", () => {
     const sessionFile = join(root, "view-branches.jsonl");
     const events = timeline(20);
-    const view = checkpoint("model", 1);
+    const view = checkpoint("model", 1, { stage: 4, forceThreshold: 184_000 });
     const store = new Store(sessionFile);
     store.load(events.slice(0, 10));
     store.saveView(view);
@@ -1014,7 +1195,7 @@ describe("checkpoints", () => {
   test("keeps checkpoints while the path is extended and forks after the prefix", () => {
     const sessionFile = join(root, "view-append.jsonl");
     const events = timeline(20);
-    const view = checkpoint("model", 1, { consumedSteps: 4 });
+    const view = checkpoint("model", 1, { consumedSteps: 4, stage: 2, forceThreshold: 160_000 });
     const store = new Store(sessionFile);
     store.load(events.slice(0, 5));
     store.saveView(view);
@@ -1251,6 +1432,8 @@ describe("checkpoint metadata", () => {
     });
     const later = checkpoint("model", 2, {
       consumedSteps: 10,
+      stage: 3,
+      forceThreshold: 160_000,
       visible,
       displayed: ["n0", "n1"],
       protectedUsers: ["u0", "u1"],
@@ -1261,6 +1444,48 @@ describe("checkpoint metadata", () => {
     store.load(events.slice(0, 10));
     store.saveView(later);
     expect(viewRowCounts(sessionFile)).toEqual({ views: 2, blobs: 4 });
+
+    expect(store.loadView()).toEqual(later);
+    store.load(events.slice(0, 5));
+    expect(store.loadView()).toEqual(early);
+    store.close();
+
+    const reopened = new Store(sessionFile);
+    reopened.load(events.slice(0, 10));
+    expect(reopened.loadView()).toEqual(later);
+    reopened.load(events.slice(0, 5));
+    expect(reopened.loadView()).toEqual(early);
+    reopened.close();
+  });
+
+  test("keeps rebuild scalars separate from a shared interned selection", () => {
+    const sessionFile = join(root, "view-metadata-rebuild-scalars.jsonl");
+    const events = timeline(20);
+    const large = "x".repeat(2_500);
+    const visible: SummaryNode[] = [{ id: "n0", start: 0, end: 4, level: 1, summary: large }];
+    const early = checkpoint("model", 1, {
+      consumedSteps: 5,
+      stage: 1,
+      forceThreshold: 160_000,
+      visible,
+      displayed: ["n0"],
+      protectedUsers: ["u0"],
+    });
+    const later = checkpoint("model", 2, {
+      consumedSteps: 10,
+      stage: 4,
+      forceThreshold: 184_000,
+      visible,
+      displayed: ["n0"],
+      protectedUsers: ["u0"],
+      rebuiltBy: "forced",
+    });
+    const store = new Store(sessionFile);
+    store.load(events.slice(0, 5));
+    store.saveView(early);
+    store.load(events.slice(0, 10));
+    store.saveView(later);
+    expect(viewRowCounts(sessionFile)).toEqual({ views: 2, blobs: 3 });
 
     expect(store.loadView()).toEqual(later);
     store.load(events.slice(0, 5));

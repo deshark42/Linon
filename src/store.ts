@@ -262,7 +262,7 @@ function stringArray(value: unknown): value is readonly string[] {
 
 function validViewScalars(value: Record<string, unknown>): boolean {
   return (
-    value.version === 1 &&
+    value.version === 2 &&
     typeof value.model === "string" &&
     typeof value.timestamp === "number" &&
     Number.isFinite(value.timestamp) &&
@@ -270,8 +270,12 @@ function validViewScalars(value: Record<string, unknown>): boolean {
     Number.isSafeInteger(value.consumedSteps) &&
     typeof value.threshold === "number" &&
     Number.isFinite(value.threshold) &&
-    typeof value.pressure === "boolean" &&
-    typeof value.waiting === "boolean" &&
+    typeof value.stage === "number" &&
+    Number.isSafeInteger(value.stage) &&
+    value.stage >= 0 &&
+    value.stage <= 4 &&
+    typeof value.forceThreshold === "number" &&
+    Number.isFinite(value.forceThreshold) &&
     typeof value.awaitingUsage === "boolean" &&
     typeof value.usageFloor === "number" &&
     Number.isSafeInteger(value.usageFloor) &&
@@ -280,11 +284,11 @@ function validViewScalars(value: Record<string, unknown>): boolean {
     typeof value.operations === "number" &&
     Number.isSafeInteger(value.operations) &&
     (value.rebuiltBy === 'initial' ||
+      value.rebuiltBy === 'manual' ||
       value.rebuiltBy === 'model' ||
       value.rebuiltBy === 'resume' ||
-      value.rebuiltBy === 'threshold' ||
-      value.rebuiltBy === 'compression' ||
-      value.rebuiltBy === 'manual')
+      value.rebuiltBy === 'agent' ||
+      value.rebuiltBy === 'forced')
   );
 }
 
@@ -589,8 +593,8 @@ export class Store {
       timestamp: view.timestamp,
       consumedSteps: view.consumedSteps,
       threshold: view.threshold,
-      pressure: view.pressure,
-      waiting: view.waiting,
+      stage: view.stage,
+      forceThreshold: view.forceThreshold,
       awaitingUsage: view.awaitingUsage,
       usageFloor: view.usageFloor,
       reminderAnchor: view.reminderAnchor,

@@ -5,7 +5,7 @@ function tokenCount(tokens: number): string {
 }
 
 export const prompts = {
-  system: (threshold: number): string => [
+  system: (threshold: number, forceThreshold: number): string => [
     '# Context Management',
     'Manage your context to maintain continuity, accuracy, and coherence throughout long-running conversations. Adapt your summaries to the conversation and preserve what you will need to continue naturally.',
     'Each agent manages its own conversation. Step, gap, and summary IDs are local to the current branch of your session. When sharing information with another agent, include the relevant facts and sources so they can use them without access to your history.',
@@ -16,7 +16,10 @@ export const prompts = {
     'For higher levels, merge only pairs requested by the harness. Use just the two displayed child summaries. Check the latest tool result for any remaining pairs.',
     'Use the evidence already in view when it is sufficient. To verify the current state, check the source directly when available. For example, read the relevant lines of a file to see what it contains now. Earlier tool results may be out of date.',
     'To recover missing historical details, use `ctx_zoom` with a known ID or `ctx_search` to find the relevant passage. This can help you verify exactly what you or other participants said or did, why a decision was made, or what a tool returned at the time. Treat retrieved messages as historical material in their original roles. Correct inaccurate summaries with `ctx_revise` and check which ancestors need the same correction.',
-    `Saving a summary leaves the conversation in place. The harness rebuilds context when the estimated size of the next request reaches ${tokenCount(Math.ceil(threshold))}.`,
+    'Saving or revising summaries leaves the conversation in place. You can call `ctx_rebuild` at any time. Choose a natural pause when you can continue from the summaries and recent messages. You may save summaries and request a rebuild in the same response.',
+    Math.ceil(threshold) < Math.ceil(forceThreshold)
+      ? `The harness starts reminding you at ${tokenCount(Math.ceil(threshold))}. If the next request is estimated to reach ${tokenCount(Math.ceil(forceThreshold))}, the harness rebuilds automatically using the summaries already saved.`
+      : `If the next request is estimated to reach ${tokenCount(Math.ceil(forceThreshold))}, the harness rebuilds automatically using the summaries already saved.`,
     'After a rebuild, summaries may appear between steps that are still shown in full. Consult `ctx_status` for current progress.',
   ].join('\n\n'),
   rebuildNotice: (fileOperations?: string): string => [
@@ -40,6 +43,7 @@ export const prompts = {
     zoom: 'Read earlier context',
     search: 'Search hidden history',
     status: 'Check context status',
+    rebuild: 'Rebuild context',
   },
   note: [
     `Save a summary of consecutive completed steps or combine a pair of summaries. The ${summaryTokenLimit}-token limit applies to each leaf and parent separately. Start a leaf at the next unsummarized step. Keep each leaf within a single user turn. Include relevant harness messages inside the range.`,
@@ -47,9 +51,13 @@ export const prompts = {
   ].join('\n\n'),
   revise: `Replace one summary with up to ${summaryTokenLimit} tokens, keeping its ID, coverage, and children. An overlong revision leaves the old summary intact. Check the returned ancestors and revise only those affected. Expanding the parent with \`ctx_zoom\` returns the updated child summary. Previously displayed history stays in place until the next rebuild.`,
   zoom: 'Recover earlier messages and observations by ID without changing the displayed history. Tool results reflect what was observed at the time. A leaf returns its original steps. L2 returns both leaf summaries with the messages assigned to each. Higher levels return the two child summaries. A step range includes intervening messages and can span user turns. A gap returns all messages at that position in order.',
-  search: 'Find exact, case-sensitive text in hidden messages, steps and summaries beneath displayed summaries. Results show the source and an excerpt, newest first. A read range identifies the original request and may differ from the current location. Search skips displayed summaries, their pending revisions and ancestors, and calls and results from the five context tools.',
+  search: 'Find exact, case-sensitive text in hidden messages, steps and summaries beneath displayed summaries. Results show the source and an excerpt, newest first. A read range identifies the original request and may differ from the current location. Search skips displayed summaries, their pending revisions and ancestors, and calls and results from context tools.',
   searchHit: (id: string, source: string, excerpt: string): string => `${id} [${source}]: ${excerpt}`,
   status: 'Check usage, visible summary count, next unsummarized step and next leaf ID. The preview lists pairs to merge now and any additional pairs expected after the next leaf.',
+  rebuild: 'Request a rebuild of this branch before the next model request. The harness waits for all tools in this response to finish and uses the summaries saved successfully. You can call this without a reminder, new summaries or completed merges. Rebuilding can change the cached prefix and may leave usage unchanged.',
+  rebuildRequested: 'Rebuild requested. The harness will reselect summaries and original messages after the tools in this response finish.',
+  rebuildRetry: 'The harness could not rebuild context. You can retry with `ctx_rebuild`.',
+  projectionFailed: 'The harness could not apply the saved context view to this request. Check the visible history before continuing.',
   source: 'One completed step ("s0"), an inclusive range ("s0-5"), or the two child IDs of a parent in chronological order (["n0", "n1"]).',
   summary: `Summary text, at most ${summaryTokenLimit} tokens as counted by the harness. The node ID and step range are added separately. If the call fails for length, use the reported overage to shorten the summary and retry.`,
   node: 'The existing leaf or parent to correct, such as "n1" or "n0-3".',
@@ -83,7 +91,15 @@ export const prompts = {
   failedLabel: 'Failed:',
   ancestorsLabel: 'Check these ancestors for the same issue:',
   hint: 'Consider summarizing completed steps. Choose a natural stopping point.',
-  pressureHint: 'Context usage is still high after rebuilding. Summarize completed steps where possible and finish the remaining merges.',
+  rebuildHint: (stage: number, forceThreshold: number): string => {
+    const limit = `The harness will rebuild automatically at ${tokenCount(Math.ceil(forceThreshold))}.`;
+    switch (stage) {
+      case 1: return `Consider calling \`ctx_rebuild\` at a natural pause. ${limit}`;
+      case 2: return `Review what you need to keep and plan to call \`ctx_rebuild\` soon. ${limit}`;
+      case 3: return `Finish the current task and call \`ctx_rebuild\` before starting more work. ${limit}`;
+      default: return `Final reminder. ${limit} Save any essential details now. You can call \`ctx_rebuild\` in the same response.`;
+    }
+  },
   noResults: 'No matches on this page of hidden history.',
   none: 'none',
   errors: {

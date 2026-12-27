@@ -8,4 +8,5 @@ export const CONTEXT_TOOLS: Readonly<Record<string, true>> = {
   ctx_zoom: true,
   ctx_search: true,
   ctx_status: true,
+  ctx_rebuild: true,
 };

@@ -10,6 +10,7 @@ import type {
   ToolResultMessage,
   UserMessage,
 } from "@oh-my-pi/pi-ai";
+import { prompts } from "../../src/prompts.ts";
 
 let stamp = 1_700_000_000_000;
 let sequence = 0;
@@ -100,6 +101,12 @@ export function toolEntry(
   options: Partial<ToolResultMessage> = {},
 ): SessionMessageEntry {
   return messageEntry(toolResultMessage(toolCallId, toolName, text, options));
+}
+
+export function rebuildResultEntry(callId: string): SessionMessageEntry {
+  return toolEntry(callId, "ctx_rebuild", prompts.rebuildRequested, {
+    details: { rebuild: "queued" },
+  });
 }
 
 export function customEntry(customType: string, data?: unknown): CustomEntry {

@@ -26,6 +26,7 @@ export function estimateContext(
   snapshot: HistorySnapshot,
   state: State,
   threshold: number,
+  forceThreshold: number,
   /**
    * The guidance block the previous prompt turn registered. An idle rebuild
    * still sees that block as the retained system prompt; it is replaced by the
@@ -34,7 +35,7 @@ export function estimateContext(
   previousGuidance?: string,
 ): number {
   const tokenizer = session.agent.tokenizer;
-  const guidance = prompts.system(threshold);
+  const guidance = prompts.system(threshold, forceThreshold);
   const active = session.systemPrompt.includes(guidance);
   const stale =
     previousGuidance !== undefined &&

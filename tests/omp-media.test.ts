@@ -116,7 +116,7 @@ function decompress(target: string, snapshot: QuerySnapshot): Promise<AgentToolR
 
 function snapshotOf(entries: SessionEntry[]): QuerySnapshot {
   const events = history(entries);
-  return { entries, events, ops: [], state: restore(events, []), pressure: false };
+  return { entries, events, ops: [], state: restore(events, []) };
 }
 
 function entryMessages(entries: readonly SessionEntry[]): AgentMessage[] {
@@ -386,7 +386,6 @@ describe("ctx_zoom media", () => {
       events: history(entries),
       ops: [],
       state: restore(history(entries), []),
-      pressure: false,
     };
 
     const result = await decompress("s0", snapshot);

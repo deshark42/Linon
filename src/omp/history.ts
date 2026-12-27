@@ -15,6 +15,7 @@ import {
   renderSummary,
   type HistoryEvent,
   type RecordInput,
+  type Reminder,
   type State,
   type SummaryNode,
 } from '../core.ts';
@@ -94,7 +95,7 @@ export function stepMarkerMessage(step: number, timestamp: number): AgentMessage
  * `snapshot`, when given, must be the one `events` came from.
  */
 export function project(
-  messages: AgentMessage[],
+  messages: readonly AgentMessage[],
   events: readonly HistoryEvent[],
   state: State,
   entries: readonly SessionEntry[],
@@ -112,7 +113,16 @@ export function project(
             left.end - right.end ||
             (left.id < right.id ? -1 : left.id > right.id ? 1 : 0),
         );
-  const reminders = [...state.reminders].sort((left, right) => left.after - right.after);
+  // Staged reminders belong to the message gap, not to a Step marker: they
+  // stay after newer user input and before the assistant that answers it.
+  const anchored: Reminder[] = [];
+  const gaps: Reminder[] = [];
+  for (const reminder of state.reminders) {
+    if (reminder.atGapEnd === true) gaps.push(reminder);
+    else anchored.push(reminder);
+  }
+  const reminders = anchored.sort((left, right) => left.after - right.after);
+  const gapReminders = gaps.sort((left, right) => left.after - right.after);
   // A summary is emitted only after the last live message of its final Step.
   // Any protected user inside it has already been passed, so it cannot be
   // moved behind the summary.
@@ -139,18 +149,33 @@ export function project(
   const pending: AgentMessage[] = [];
   let nodeAt = 0;
   let reminderAt = 0;
+  let gapAt = 0;
   let expectedAt = 0;
+  const gapStarted = new Set<number>();
 
+  const emitReminder = (reminder: Reminder): void => {
+    output.push({
+      role: 'developer',
+      content: reminder.text,
+      synthetic: true,
+      timestamp: now,
+    });
+  };
   const flushReminders = (through: number): void => {
     while (reminderAt < reminders.length && (reminders[reminderAt]?.after ?? Infinity) <= through) {
       const reminder = reminders[reminderAt++];
       if (reminder === undefined) break;
-      output.push({
-        role: 'developer',
-        content: reminder.text,
-        synthetic: true,
-        timestamp: now,
-      });
+      emitReminder(reminder);
+    }
+  };
+  // `after` is the last Step before the gap. Emit at the first assistant of
+  // the next Step, after any user and held messages, so later projections
+  // keep the same position rather than moving after that Step's marker.
+  const flushGaps = (step: number): void => {
+    while (gapAt < gapReminders.length && (gapReminders[gapAt]!.after + 1) <= step) {
+      const reminder = gapReminders[gapAt++];
+      if (reminder === undefined) break;
+      emitReminder(reminder);
     }
   };
   const emitNode = (node: SummaryNode): void => {
@@ -252,13 +277,18 @@ export function project(
     flushPending(event.step);
     const left = (remaining.get(item.eventIndex) ?? 1) - 1;
     remaining.set(item.eventIndex, left);
+    const startsAssistant =
+      event.kind === 'step' && message.role === 'assistant' && !gapStarted.has(event.step);
+    if (startsAssistant) gapStarted.add(event.step);
     const node = coveredBy[item.eventIndex];
     if (node !== undefined) {
       emitBefore(node.start);
+      if (startsAssistant) flushGaps(event.step);
       if (event.kind === 'step' && event.step === node.end && left === 0) emitNode(node);
       continue;
     }
     emitBefore(event.step);
+    if (startsAssistant) flushGaps(event.step);
     output.push(message);
     if (event.kind !== 'step' || left > 0 || event.complete === false) continue;
     if (marked.has(item.eventIndex)) continue;
@@ -272,6 +302,9 @@ export function project(
     nodeAt += 1;
     if (node !== undefined) emitNode(node);
   }
+  // A gap whose Step never appears (or was fully replaced by a summary) still
+  // ends after the last held message.
+  flushGaps(Infinity);
   flushReminders(Infinity);
   return output;
 }

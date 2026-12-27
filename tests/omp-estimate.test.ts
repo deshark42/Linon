@@ -74,9 +74,10 @@ function expectedTokens(
   session: AgentSession,
   messages: readonly AgentMessage[],
   threshold: number,
+  forceThreshold: number,
 ): number {
   const tokenizer = session.agent.tokenizer;
-  const guidance = prompts.system(threshold);
+  const guidance = prompts.system(threshold, forceThreshold);
   const promptParts = [...(session.systemPrompt ?? [])];
   const plugin = promptParts.includes(guidance) ? 0 : tokenizer.countTokens(guidance);
   const tools = session.agent.state?.tools ?? [];
@@ -116,6 +117,7 @@ describe("estimateContext", () => {
     const model = scriptedModel("http://127.0.0.1:1");
     const tokenizer = new RealTokenizer(model);
     const threshold = 96_000;
+    const force = 192_000;
     const session = stubSession({
       tokenizer,
       model,
@@ -132,19 +134,19 @@ describe("estimateContext", () => {
       entries,
       snapshot,
     );
-    const full = estimateContext(session, entries, snapshot, restore(events, []), threshold);
+    const full = estimateContext(session, entries, snapshot, restore(events, []), threshold, force);
 
     const oldOnlyOps = [leaf(oldAssistant.id, "call_old", "n0", 0, "old summary")];
     const oldOnlyState = selectedState(oldOnlyOps, events);
     const oldOnlyProjection = project(session.messages, events, oldOnlyState, entries, snapshot);
-    const oldOnly = estimateContext(session, entries, snapshot, oldOnlyState, threshold);
+    const oldOnly = estimateContext(session, entries, snapshot, oldOnlyState, threshold, force);
 
     const bothOps = [oldOnlyOps[0]!, leaf(newAssistant.id, "call_new", "n1", 1, "new summary")];
     const bothState = selectedState(bothOps, events);
-    const both = estimateContext(session, entries, snapshot, bothState, threshold);
+    const both = estimateContext(session, entries, snapshot, bothState, threshold, force);
 
-    expect(full).toBe(expectedTokens(session, fullProjection, threshold));
-    expect(oldOnly).toBe(expectedTokens(session, oldOnlyProjection, threshold));
+    expect(full).toBe(expectedTokens(session, fullProjection, threshold, force));
+    expect(oldOnly).toBe(expectedTokens(session, oldOnlyProjection, threshold, force));
     expect(full - oldOnly).toBeGreaterThan(tokenizer.countTokens(oldText) / 2);
     expect(oldOnly - both).toBeGreaterThan(tokenizer.countTokens(newText) / 2);
   });
@@ -158,6 +160,7 @@ describe("estimateContext", () => {
     const model = scriptedModel("http://127.0.0.1:1");
     const tokenizer = new RealTokenizer(model);
     const threshold = 96_000;
+    const force = 192_000;
     const session = stubSession({
       tokenizer,
       model,
@@ -173,12 +176,12 @@ describe("estimateContext", () => {
     ].join("\n\n");
     state.reminders = [{ after: 0, text: prompts.rebuildNotice(working) }];
 
-    const withSet = estimateContext(session, entries, snapshot, state, threshold);
+    const withSet = estimateContext(session, entries, snapshot, state, threshold, force);
     const projected = project(session.messages, events, state, entries, snapshot);
-    expect(withSet).toBe(expectedTokens(session, projected, threshold));
+    expect(withSet).toBe(expectedTokens(session, projected, threshold, force));
 
     state.reminders = [{ after: 0, text: prompts.rebuildNotice() }];
-    const withoutSet = estimateContext(session, entries, snapshot, state, threshold);
+    const withoutSet = estimateContext(session, entries, snapshot, state, threshold, force);
     expect(withSet - withoutSet).toBe(
       tokenizer.countTokens(prompts.rebuildNotice(working)) -
         tokenizer.countTokens(prompts.rebuildNotice()),
@@ -191,6 +194,7 @@ describe("estimateContext", () => {
     const tokenizer = new RealTokenizer(model);
     const basePrompt = "You are a concise coding assistant.";
     const threshold = 96_000;
+    const force = 192_000;
     const description = "Return the requested file exactly as it appears on disk. ".repeat(120);
     const tool: ContextTool = {
       name: "inspect",
@@ -207,24 +211,25 @@ describe("estimateContext", () => {
     const embeddedPlugin = stubSession({
       tokenizer,
       model,
-      systemPrompt: [basePrompt, prompts.system(threshold)],
+      systemPrompt: [basePrompt, prompts.system(threshold, force)],
       tools: [tool],
     });
 
     const empty = collectHistory([]);
-    const promptOnly = estimateContext(withoutTools, [], empty, restore([], []), threshold);
+    const promptOnly = estimateContext(withoutTools, [], empty, restore([], []), threshold, force);
     expect(promptOnly).toBe(
-      tokenizer.countTokens([basePrompt]) + tokenizer.countTokens(prompts.system(threshold)),
+      tokenizer.countTokens([basePrompt]) +
+        tokenizer.countTokens(prompts.system(threshold, force)),
     );
 
     const withSchema = estimateContextToolSchemaTokens([tool], tokenizer, model);
     expect(withSchema).toBeGreaterThan(tokenizer.countTokens(description) / 2);
-    expect(estimateContext(withTool, [], empty, restore([], []), threshold)).toBe(
+    expect(estimateContext(withTool, [], empty, restore([], []), threshold, force)).toBe(
       promptOnly + withSchema,
     );
-    expect(estimateContext(embeddedPlugin, [], empty, restore([], []), threshold)).toBe(
-      promptOnly + withSchema,
-    );
+    expect(
+      estimateContext(embeddedPlugin, [], empty, restore([], []), threshold, force),
+    ).toBe(promptOnly + withSchema);
   });
 
   test("counts the active guidance exactly once when present, absent, or stale", () => {
@@ -232,7 +237,8 @@ describe("estimateContext", () => {
     const tokenizer = new RealTokenizer(model);
     const basePrompt = "You are a concise coding assistant.";
     const threshold = 96_000;
-    const previous = prompts.system(128_000);
+    const force = 192_000;
+    const previous = prompts.system(128_000, force);
     const empty = collectHistory([]);
     const estimate = (systemPrompt: string[], previousGuidance?: string): number =>
       estimateContext(
@@ -241,10 +247,11 @@ describe("estimateContext", () => {
         empty,
         restore([], []),
         threshold,
+        force,
         previousGuidance,
       );
 
-    const current = prompts.system(threshold);
+    const current = prompts.system(threshold, force);
     const absent = estimate([basePrompt]);
     const present = estimate([basePrompt, current]);
     const stale = estimate([basePrompt, previous], previous);
@@ -254,6 +261,18 @@ describe("estimateContext", () => {
     expect(present).toBe(absent);
     expect(stale).toBe(present);
     expect(reset).toBe(absent);
+  });
+
+  test("prices a manual estimate with the provided forced cap", () => {
+    const model = scriptedModel("http://127.0.0.1:1");
+    const tokenizer = new RealTokenizer(model);
+    const basePrompt = "You are a concise coding assistant.";
+    const session = stubSession({ tokenizer, model, systemPrompt: [basePrompt] });
+    const empty = collectHistory([]);
+
+    const estimate = estimateContext(session, [], empty, restore([], []), 60_000, 72_000);
+
+    expect(estimate).toBe(expectedTokens(session, [], 60_000, 72_000));
   });
 
   test("uses the session tokenizer rather than stale provider usage", () => {
@@ -286,9 +305,16 @@ describe("estimateContext", () => {
     });
 
     const projected = project(session.messages, events, state, entries, snapshot);
-    const estimated = estimateContext(session, entries, snapshot, state, threshold);
+    const estimated = estimateContext(
+      session,
+      entries,
+      snapshot,
+      state,
+      threshold,
+      192_000,
+    );
 
-    expect(estimated).toBe(expectedTokens(session, projected, threshold));
+    expect(estimated).toBe(expectedTokens(session, projected, threshold, 192_000));
     expect(estimated).toBeLessThan(10_000);
   });
 });

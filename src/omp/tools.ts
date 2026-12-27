@@ -19,8 +19,6 @@ export interface QuerySnapshot {
   events: HistoryEvent[];
   ops: Operation[];
   state: State;
-  /** Whether the applied view is in its post-rebuild pressure state. */
-  pressure: boolean;
 }
 
 export interface ToolHost {
@@ -85,6 +83,7 @@ export function registerTools(pi: ExtensionAPI, host: ToolHost): void {
     page: z.number().int().positive().optional().describe(prompts.page),
   });
   const statusParameters = z.object({});
+  const rebuildParameters = z.object({});
 
   pi.registerTool<typeof compressParameters>({
     name: "ctx_note",
@@ -182,6 +181,18 @@ export function registerTools(pi: ExtensionAPI, host: ToolHost): void {
     },
   });
 
+  pi.registerTool<typeof rebuildParameters>({
+    name: "ctx_rebuild",
+    label: prompts.labels.rebuild,
+    description: prompts.rebuild,
+    loadMode: "essential",
+    approval: "write",
+    parameters: rebuildParameters,
+    async execute() {
+      return textResult(prompts.rebuildRequested, { rebuild: "queued" });
+    },
+  });
+
   pi.registerTool<typeof statusParameters>({
     name: "ctx_status",
     label: prompts.labels.status,
@@ -192,7 +203,7 @@ export function registerTools(pi: ExtensionAPI, host: ToolHost): void {
     async execute(toolCallId, _params, _signal, _onUpdate, ctx) {
       try {
         const snapshot = await host.snapshot(toolCallId, ctx);
-        return textResult(status(snapshot.state, snapshot.pressure));
+        return textResult(status(snapshot.state));
       } catch (error) {
         return failure(error);
       }
