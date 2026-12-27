@@ -594,6 +594,23 @@ export function decompress(
   throw new Error(prompts.error(`${prompts.errors.invalidTarget} ${value}`));
 }
 
+/**
+ * Whether a displayed summary node hides a history event from the projection.
+ *
+ * A Step is hidden across the node's whole range. A user or independent gap
+ * event at step K sits between Steps K - 1 and K, so it is hidden only strictly
+ * inside the range. This is the interval `project` applies when it rewrites
+ * the provider-bound history.
+ */
+export function nodeCovers(
+  node: Pick<SummaryNode, 'start' | 'end'>,
+  step: number,
+  kind: HistoryEvent['kind'],
+): boolean {
+  if (step > node.end) return false;
+  return kind === 'step' ? node.start <= step : node.start < step;
+}
+
 export function searchContext(
   state: State,
   events: readonly HistoryEvent[],
@@ -606,6 +623,7 @@ export function searchContext(
   if (!Number.isInteger(page) || page < 1) {
     throw new Error(prompts.error(prompts.errors.page));
   }
+  if (state.visible.length === 0) return prompts.noResults;
 
   const offset = (page - 1) * SEARCH_PAGE_SIZE;
   const selected: string[] = [];
@@ -622,25 +640,44 @@ export function searchContext(
     if (selected.length >= SEARCH_PAGE_SIZE) done = true;
   };
 
-  const nodesByEnd = new Map<number, SummaryNode[]>();
-  for (const node of state.nodes.values()) {
-    const bucket = nodesByEnd.get(node.end);
-    if (bucket === undefined) nodesByEnd.set(node.end, [node]);
-    else bucket.push(node);
-  }
-  for (const bucket of nodesByEnd.values()) {
-    bucket.sort(
-      (left, right) =>
-        right.start - left.start || (left.id < right.id ? -1 : left.id > right.id ? 1 : 0),
-    );
+  // Search descends only from each displayed summary. The displayed text is
+  // already in context, ancestors are out of reach, and a stored revision of a
+  // displayed node waits for the next rebuild. Hidden descendants below it are
+  // eligible with their latest stored bodies.
+  const descendants = new Map<number, SummaryNode[]>();
+  for (const node of state.visible) {
+    if (node.children === undefined) continue;
+    const pending = [...node.children];
+    for (let index = 0; index < pending.length; index += 1) {
+      const child = state.nodes.get(pending[index]);
+      if (child === undefined) continue;
+      const bucket = descendants.get(child.end);
+      if (bucket === undefined) descendants.set(child.end, [child]);
+      else bucket.push(child);
+      if (child.children !== undefined) pending.push(...child.children);
+    }
   }
 
+  // `state.visible` is a chronological, disjoint cover, so one reverse pointer
+  // finds the only node that can hide an event's original position.
+  let shown = state.visible.length - 1;
   for (let index = events.length - 1; index >= 0 && !done; index -= 1) {
     const event = events[index];
-    consider(event.kind === 'step' ? `s${event.step}` : `g${event.step}`, event.read());
+    const step = event.step;
+    while (shown >= 0 && state.visible[shown].start > step) shown -= 1;
+    const cover = shown >= 0 ? state.visible[shown] : undefined;
+    if (cover !== undefined && nodeCovers(cover, step, event.kind)) {
+      consider(event.kind === 'step' ? `s${step}` : `g${step}`, event.read());
+    }
     if (event.kind !== 'step') continue;
-    const bucket = nodesByEnd.get(event.step);
+    const bucket = descendants.get(step);
     if (bucket === undefined) continue;
+    if (bucket.length > 1) {
+      bucket.sort(
+        (left, right) =>
+          right.start - left.start || (left.id < right.id ? -1 : left.id > right.id ? 1 : 0),
+      );
+    }
     for (const node of bucket) consider(node.id, node.summary);
   }
 

@@ -181,6 +181,23 @@ function labelsIn(text: string): string[] {
   return [...text.matchAll(/^(s\d+|g\d+|n[\d-]+):/gm)].map(match => match[1]!);
 }
 
+/** The frozen summaries a checkpoint would display for these node ids. */
+function viewOf(state: State, ...ids: string[]): SummaryNode[] {
+  return ids.map((id) => {
+    const node = state.nodes.get(id);
+    if (node === undefined) throw new Error(`missing node ${id}`);
+    const copy: SummaryNode = {
+      id: node.id,
+      start: node.start,
+      end: node.end,
+      level: node.level,
+      summary: node.summary,
+    };
+    if (node.children !== undefined) copy.children = [node.children[0], node.children[1]];
+    return copy;
+  });
+}
+
 describe("groupEvents", () => {
   test("groups a response with its parallel tool results into one complete step", () => {
     const records: RecordInput[] = [
@@ -300,8 +317,9 @@ describe("restore", () => {
     expect([...state.nodes.keys()]).toEqual(["n0"]);
     expect(state.nextStep).toBe(5);
     expect(state.nextLeaf).toBe(1);
+    state.visible = viewOf(state, "n0");
     expect(() => decompress(state, events, "n9")).toThrow();
-    expect(searchContext(state, events, "elsewhere")).not.toContain("n9");
+    expect(searchContext(state, events, "elsewhere")).toBe(prompts.noResults);
   });
 
   test("keeps persisted merges that a fresh request would no longer create", () => {
@@ -831,10 +849,13 @@ describe("revision", () => {
 
   test("replaces a leaf summary in place and reports its ancestors", () => {
     const { events, ops, state } = tree();
+    const view = viewOf(state, "n0-3");
+    state.visible = view;
     const before = state.nodes.size;
     const { results, added, next } = run(ops, events, rid(25), [
       { callId: "fix", source: "n0", summary: "zero corrected", revision: true },
     ]);
+    next.visible = view;
     const result = results.get("fix")!;
     expect(nodeOf(result).id).toBe("n0");
     expect(nodeOf(result).summary).toBe("zero corrected");
@@ -850,8 +871,8 @@ describe("revision", () => {
     expect(result.report).toContain("root draft");
     expect(result.report).toContain(`${prompts.pendingLabel} ${prompts.none}`);
     expect(decompress(next, events, "n0-1")).toContain("zero corrected");
-    expect(searchContext(next, events, "zero corrected")).toContain("n0");
-    expect(searchContext(next, events, "zero draft")).not.toContain("n0");
+    expect(labelsIn(searchContext(next, events, "zero corrected"))).toEqual(["n0"]);
+    expect(searchContext(next, events, "zero draft")).toBe(prompts.noResults);
   });
 
   test("revises a parent without touching its children", () => {
@@ -1013,14 +1034,17 @@ describe("decompress", () => {
       ...stepRecords(3),
       ...stepRecords(4),
       ...stepRecords(5),
-      userRecord("u0", "the rollout stalled", "user"),
-      harnessRecord("h0", "keep the migration reversible", "developer"),
+      userRecord("u0", "the rollout needs approval", "user"),
+      harnessRecord("h0", "the rollout must stay reversible", "developer"),
       ...stepRecords(6),
     ];
     const events = groupEvents(records);
-    const state = restore(events, []);
+    const ops: Operation[] = [];
+    leaf(ops, "n0", 0, 6, rid(6), "gap coverage");
+    const state = restore(events, ops);
+    state.visible = viewOf(state, "n0");
     expect(decompress(state, events, "g6")).toBe(
-      "[user]\nthe rollout stalled\n\n[developer]\nkeep the migration reversible",
+      "[user]\nthe rollout needs approval\n\n[developer]\nthe rollout must stay reversible",
     );
 
     const span = decompress(state, events, "s5-6");
@@ -1029,8 +1053,9 @@ describe("decompress", () => {
     expect(span.indexOf("[user]")).toBeLessThan(span.indexOf("[developer]"));
     expect(span.indexOf("[developer]")).toBeLessThan(span.indexOf(body(6)));
 
-    const hit = searchContext(state, events, "rollout stalled");
-    expect(hit).toContain("g6");
+    const hit = searchContext(state, events, "rollout");
+    expect(labelsIn(hit)).toEqual(["g6", "g6"]);
+    expect(hit).toContain("approval");
     expect(hit).not.toContain("[user]");
   });
 
@@ -1081,80 +1106,279 @@ describe("decompress", () => {
 });
 
 describe("searchContext", () => {
-  test("returns step hits from newest to oldest with step labels", () => {
+  test("returns covered step hits from newest to oldest with step labels", () => {
     const records: RecordInput[] = [];
     for (let index = 0; index < 5; index += 1) {
       records.push(...stepRecords(index, { text: index % 2 === 0 ? "alpha" : "beta" }));
     }
     const events = groupEvents(records);
-    const state = restore(events, []);
+    const ops: Operation[] = [];
+    leaf(ops, "n0", 0, 4, rid(4), "visible leaf");
+    const state = restore(events, ops);
+    state.visible = viewOf(state, "n0");
     expect(labelsIn(searchContext(state, events, "alpha"))).toEqual(["s4", "s2", "s0"]);
+    expect(searchContext(state, events, "Alpha")).toBe(prompts.noResults);
+    expect(searchContext(state, events, "visible leaf")).toBe(prompts.noResults);
   });
 
-  test("labels every message in one gap with the same gap number", () => {
-    const records: RecordInput[] = [];
-    for (let index = 0; index < 6; index += 1) records.push(...stepRecords(index));
-    records.push(
-      harnessRecord("h0", "both mention the rollout"),
-      userRecord("u0", "the rollout needs approval"),
-      ...stepRecords(6),
-    );
+  test("returns nothing when the displayed history is entirely raw", () => {
+    let reads = 0;
+    const records: RecordInput[] = [
+      {
+        id: rid(0),
+        kind: "assistant",
+        read: () => {
+          reads += 1;
+          return "raw first";
+        },
+      },
+      userRecord("u0", "raw gap note"),
+      {
+        id: rid(1),
+        kind: "assistant",
+        read: () => {
+          reads += 1;
+          return "raw second";
+        },
+      },
+    ];
     const events = groupEvents(records);
     const state = restore(events, []);
-    const output = searchContext(state, events, "rollout");
-    expect(labelsIn(output)).toEqual(["g6", "g6"]);
-    expect(output).toContain("approval");
-    expect(decompress(state, events, "g6")).toContain("needs approval");
+    for (const keyword of ["raw first", "raw gap note", "raw second"]) {
+      expect(searchContext(state, events, keyword)).toBe(prompts.noResults);
+    }
+    expect(reads).toBe(0);
+  });
+
+  test("does not search summary nodes whose originals are still displayed raw", () => {
+    const events = timeline(20);
+    const ops: Operation[] = [];
+    leaf(ops, "n0", 0, 4, rid(5), "stored original phrase");
+    leaf(ops, "n1", 5, 9, rid(10), "shown leaf phrase");
+    leaf(ops, "n2", 10, 14, rid(15), "suffix summary phrase");
+    const state = restore(events, ops);
+    state.visible = viewOf(state, "n1");
+    expect(searchContext(state, events, "stored original phrase")).toBe(prompts.noResults);
+    expect(searchContext(state, events, "suffix summary phrase")).toBe(prompts.noResults);
+    expect(searchContext(state, events, body(2))).toBe(prompts.noResults);
+    expect(searchContext(state, events, "shown leaf phrase")).toBe(prompts.noResults);
+    expect(labelsIn(searchContext(state, events, body(7)))).toEqual(["s7"]);
+    expect(searchContext(state, events, body(12))).toBe(prompts.noResults);
+  });
+
+  test("finds hidden descendants and covered originals under a displayed parent", () => {
+    const events = timeline(30);
+    const ops: Operation[] = [];
+    leaf(ops, "n0", 0, 4, rid(5), "leaf zero");
+    leaf(ops, "n1", 5, 9, rid(10), "leaf one");
+    leaf(ops, "n2", 10, 14, rid(15), "leaf two");
+    leaf(ops, "n3", 15, 19, rid(20), "leaf three");
+    merge(ops, "n0-1", "n0", "n1", 0, 9, 2, rid(11), "left body");
+    merge(ops, "n2-3", "n2", "n3", 10, 19, 2, rid(21), "right body");
+    merge(ops, "n0-3", "n0-1", "n2-3", 0, 19, 3, rid(22), "root body");
+    const state = restore(events, ops);
+    state.visible = viewOf(state, "n0-3");
+    expect(labelsIn(searchContext(state, events, "leaf zero"))).toEqual(["n0"]);
+    expect(labelsIn(searchContext(state, events, "leaf two"))).toEqual(["n2"]);
+    expect(labelsIn(searchContext(state, events, "left body"))).toEqual(["n0-1"]);
+    expect(labelsIn(searchContext(state, events, "right body"))).toEqual(["n2-3"]);
+    expect(searchContext(state, events, "root body")).toBe(prompts.noResults);
+    for (const step of [2, 7, 12, 17]) {
+      expect(labelsIn(searchContext(state, events, body(step)))).toEqual([`s${step}`]);
+    }
+    expect(searchContext(state, events, body(25))).toBe(prompts.noResults);
+  });
+
+  test("does not search ancestors above displayed summaries", () => {
+    const events = timeline(30);
+    const ops: Operation[] = [];
+    leaf(ops, "n0", 0, 4, rid(5), "leaf zero");
+    leaf(ops, "n1", 5, 9, rid(10), "leaf one");
+    leaf(ops, "n2", 10, 14, rid(15), "leaf two");
+    leaf(ops, "n3", 15, 19, rid(20), "leaf three");
+    merge(ops, "n0-1", "n0", "n1", 0, 9, 2, rid(11), "left parent");
+    merge(ops, "n2-3", "n2", "n3", 10, 19, 2, rid(21), "right parent");
+    merge(ops, "n0-3", "n0-1", "n2-3", 0, 19, 3, rid(22), "root body");
+    const state = restore(events, ops);
+
+    state.visible = viewOf(state, "n0-1", "n2-3");
+    expect(labelsIn(searchContext(state, events, "leaf zero"))).toEqual(["n0"]);
+    expect(labelsIn(searchContext(state, events, "leaf two"))).toEqual(["n2"]);
+    expect(labelsIn(searchContext(state, events, "leaf three"))).toEqual(["n3"]);
+    expect(searchContext(state, events, "left parent")).toBe(prompts.noResults);
+    expect(searchContext(state, events, "root body")).toBe(prompts.noResults);
+    for (const step of [2, 7, 12, 17]) {
+      expect(labelsIn(searchContext(state, events, body(step)))).toEqual([`s${step}`]);
+    }
+
+    state.visible = viewOf(state, "n0-1", "n2");
+    expect(labelsIn(searchContext(state, events, "leaf zero"))).toEqual(["n0"]);
+    expect(searchContext(state, events, "leaf two")).toBe(prompts.noResults);
+    expect(searchContext(state, events, "leaf three")).toBe(prompts.noResults);
+    expect(searchContext(state, events, "right parent")).toBe(prompts.noResults);
+    expect(searchContext(state, events, "root body")).toBe(prompts.noResults);
+    for (const step of [15, 17, 19]) {
+      expect(searchContext(state, events, body(step))).toBe(prompts.noResults);
+    }
+    expect(labelsIn(searchContext(state, events, body(12)))).toEqual(["s12"]);
   });
 
   test("finds hidden child summaries and the latest revision text", () => {
-    const events = timeline(40);
+    const events = timeline(20);
     const ops: Operation[] = [];
     leaf(ops, "n0", 0, 4, rid(5), "release freeze");
     leaf(ops, "n1", 5, 9, rid(10), "hidden detail phrase");
-    leaf(ops, "n2", 10, 14, rid(15), "two");
     merge(ops, "n0-1", "n0", "n1", 0, 9, 2, rid(11), "merged without the phrase");
-    ops.push({
-      ...leafOp("n1", 5, 9, "hidden detail phrase", rid(10)),
-      callId: "fix",
-      revision: true,
-      node: { id: "n1", start: 5, end: 9, level: 1, summary: "hidden detail phrase revised" },
-    });
     const state = restore(events, ops);
+    const view = viewOf(state, "n0-1");
+    state.visible = view;
     expect(labelsIn(searchContext(state, events, "hidden detail"))).toEqual(["n1"]);
-    expect(searchContext(state, events, "detail phrase revised")).toContain("n1");
-    expect(searchContext(state, events, "merged without")).toContain("n0-1");
-    expect(searchContext(state, events, "release freeze")).toContain("n0");
+    expect(searchContext(state, events, "merged without")).toBe(prompts.noResults);
+    expect(labelsIn(searchContext(state, events, "release freeze"))).toEqual(["n0"]);
+
+    const { next } = run(ops, events, rid(15), [
+      { callId: "fix", source: "n1", summary: "hidden detail phrase revised", revision: true },
+    ]);
+    next.visible = view;
+    expect(labelsIn(searchContext(next, events, "detail phrase revised"))).toEqual(["n1"]);
   });
 
-  test("finds the original steps even after they were summarized", () => {
+  test("excludes a revised displayed summary before and after a rebuild", () => {
+    const events = timeline(40);
+    const ops: Operation[] = [];
+    leaf(ops, "n0", 0, 4, rid(5), "zero draft");
+    leaf(ops, "n1", 5, 9, rid(10), "one draft");
+    leaf(ops, "n2", 10, 14, rid(15), "two draft");
+    leaf(ops, "n3", 15, 19, rid(20), "three draft");
+    merge(ops, "n0-1", "n0", "n1", 0, 9, 2, rid(11), "left draft");
+    merge(ops, "n2-3", "n2", "n3", 10, 19, 2, rid(21), "right draft");
+    merge(ops, "n0-3", "n0-1", "n2-3", 0, 19, 3, rid(22), "root body");
+    const state = restore(events, ops);
+    const view = viewOf(state, "n0-1");
+    state.visible = view;
+    const { next } = run(ops, events, rid(25), [
+      { callId: "fix", source: "n0-1", summary: "left corrected", revision: true },
+    ]);
+
+    next.visible = view;
+    expect(searchContext(next, events, "left corrected")).toBe(prompts.noResults);
+    expect(searchContext(next, events, "left draft")).toBe(prompts.noResults);
+    expect(decompress(next, events, "n0-3")).toContain("left corrected");
+    expect(decompress(next, events, "n0-3")).not.toContain("left draft");
+    expect(labelsIn(searchContext(next, events, body(2)))).toEqual(["s2"]);
+    expect(labelsIn(searchContext(next, events, "zero draft"))).toEqual(["n0"]);
+    expect(labelsIn(searchContext(next, events, "one draft"))).toEqual(["n1"]);
+
+    next.visible = viewOf(next, "n0-1");
+    expect(searchContext(next, events, "left corrected")).toBe(prompts.noResults);
+    expect(searchContext(next, events, "left draft")).toBe(prompts.noResults);
+    expect(decompress(next, events, "n0-3")).toContain("left corrected");
+    expect(labelsIn(searchContext(next, events, "zero draft"))).toEqual(["n0"]);
+    expect(labelsIn(searchContext(next, events, "one draft"))).toEqual(["n1"]);
+
+    next.visible = viewOf(next, "n0-3");
+    expect(labelsIn(searchContext(next, events, "left corrected"))).toEqual(["n0-1"]);
+    expect(searchContext(next, events, "left draft")).toBe(prompts.noResults);
+  });
+
+  test("keeps gaps between adjacent displayed ranges visible", () => {
+    const records: RecordInput[] = [];
+    records.push(userRecord("u0", "boundary zero"));
+    for (let index = 0; index <= 2; index += 1) records.push(...stepRecords(index));
+    records.push(userRecord("u1", "inside three"));
+    for (let index = 3; index <= 4; index += 1) records.push(...stepRecords(index));
+    records.push(userRecord("u2", "boundary five"));
+    for (let index = 5; index <= 7; index += 1) records.push(...stepRecords(index));
+    records.push(harnessRecord("h0", "inside eight", "developer"));
+    for (let index = 8; index <= 9; index += 1) records.push(...stepRecords(index));
+    records.push(userRecord("u3", "boundary ten"));
+    records.push(...stepRecords(10));
+    const events = groupEvents(records);
+    const ops: Operation[] = [];
+    leaf(ops, "n0", 0, 4, rid(5), "first leaf");
+    leaf(ops, "n1", 5, 9, rid(10), "second leaf");
+    const state = restore(events, ops);
+    state.visible = viewOf(state, "n0", "n1");
+    expect(labelsIn(searchContext(state, events, "inside three"))).toEqual(["g3"]);
+    expect(labelsIn(searchContext(state, events, "inside eight"))).toEqual(["g8"]);
+    for (const keyword of ["boundary zero", "boundary five", "boundary ten"]) {
+      expect(searchContext(state, events, keyword)).toBe(prompts.noResults);
+    }
+  });
+
+  test("returns each hidden source even when two summaries share the text", () => {
     const events = timeline(20);
     const ops: Operation[] = [];
-    leaf(ops, "n0", 0, 4, rid(5), "summary without the phrase");
+    leaf(ops, "n0", 0, 4, rid(5), "duplicate phrase");
+    leaf(ops, "n1", 5, 9, rid(10), "duplicate phrase");
+    merge(ops, "n0-1", "n0", "n1", 0, 9, 2, rid(11), "parent text");
     const state = restore(events, ops);
-    const output = searchContext(state, events, body(2));
-    expect(labelsIn(output)).toContain("s2");
+    state.visible = viewOf(state, "n0-1");
+    expect(labelsIn(searchContext(state, events, "duplicate phrase")).sort()).toEqual(["n0", "n1"]);
   });
 
-  test("pages 23 hits in tens without duplicates or omissions", () => {
-    const records = Array.from({ length: 23 }, (_, index) =>
+  test("pages only hidden hits", () => {
+    const records = Array.from({ length: 20 }, (_, index) =>
       stepRecords(index, { text: `hit number ${index}` }),
     ).flat();
     const events = groupEvents(records);
-    const state = restore(events, []);
+    const ops: Operation[] = [];
+    leaf(ops, "n0", 0, 4, rid(5), "hidden");
+    leaf(ops, "n1", 5, 9, rid(10), "hidden");
+    merge(ops, "n0-1", "n0", "n1", 0, 9, 2, rid(11), "hidden");
+    leaf(ops, "n2", 10, 11, rid(12), "hidden");
+    const state = restore(events, ops);
+    state.visible = viewOf(state, "n0-1", "n2");
     const labels = (page: number) => labelsIn(searchContext(state, events, "hit", page));
-    const first = labels(1);
-    const second = labels(2);
-    const third = labels(3);
-    expect(first).toEqual(["s22", "s21", "s20", "s19", "s18", "s17", "s16", "s15", "s14", "s13"]);
-    expect(second).toEqual(["s12", "s11", "s10", "s9", "s8", "s7", "s6", "s5", "s4", "s3"]);
-    expect(third).toEqual(["s2", "s1", "s0"]);
-    expect(new Set([...first, ...second, ...third]).size).toBe(23);
-    expect(labels(4)).toEqual([]);
-    expect(searchContext(state, events, "hit", 4)).toBe(prompts.noResults);
+    expect(labels(1)).toEqual(["s11", "s10", "s9", "s8", "s7", "s6", "s5", "s4", "s3", "s2"]);
+    expect(labels(2)).toEqual(["s1", "s0"]);
+    expect(labels(3)).toEqual([]);
+    expect(searchContext(state, events, "hit", 3)).toBe(prompts.noResults);
   });
 
-  test("matches literally and keeps astral characters intact in an excerpt", () => {
+  test("splits a step from same-end summaries across pages after filtering", () => {
+    const records: RecordInput[] = Array.from({ length: 25 }, (_, index) =>
+      stepRecords(index, { text: index >= 10 ? `split hit ${index}` : body(index) }),
+    ).flat();
+    const events = groupEvents(records);
+    const ops: Operation[] = [];
+    leaf(ops, "n0", 0, 7, rid(8), "other zero");
+    leaf(ops, "n1", 8, 10, rid(11), "split child");
+    merge(ops, "n0-1", "n0", "n1", 0, 10, 2, rid(12), "split parent");
+    leaf(ops, "n2", 11, 15, rid(16), "other middle");
+    leaf(ops, "n3", 16, 19, rid(20), "other right");
+    merge(ops, "n2-3", "n2", "n3", 11, 19, 2, rid(21), "other half");
+    merge(ops, "n0-3", "n0-1", "n2-3", 0, 19, 3, rid(24), "split visible summary");
+    const state = restore(events, ops);
+    state.visible = viewOf(state, "n0-3");
+    const labels = (page: number) => labelsIn(searchContext(state, events, "split", page));
+    expect(labels(1)).toEqual([
+      "s19", "s18", "s17", "s16", "s15", "s14", "s13", "s12", "s11", "s10",
+    ]);
+    expect(labels(2)).toEqual(["n1", "n0-1"]);
+    expect(searchContext(state, events, "split", 3)).toBe(prompts.noResults);
+  });
+
+  test("does not read originals still visible in the displayed history", () => {
+    const records: RecordInput[] = Array.from({ length: 15 }, (_, index) => ({
+      id: rid(index),
+      kind: "assistant" as const,
+      read: () => {
+        if (index >= 10) throw new Error("visible original read");
+        return body(index);
+      },
+    }));
+    const events = groupEvents(records);
+    const ops: Operation[] = [];
+    leaf(ops, "n0", 0, 4, rid(5), "hidden phrase");
+    leaf(ops, "n1", 5, 9, rid(10), "other");
+    merge(ops, "n0-1", "n0", "n1", 0, 9, 2, rid(11), "parent summary");
+    const state = restore(events, ops);
+    state.visible = viewOf(state, "n0-1");
+    expect(labelsIn(searchContext(state, events, "hidden phrase"))).toEqual(["n0"]);
+  });
+
+  test("matches literally, case-sensitively, and keeps astral characters intact", () => {
     const keyword = "𠮷暂停上线𠀀";
     const text = `${"𠮷".repeat(200)}${keyword}${"𠀀".repeat(200)}`;
     const records = [
@@ -1163,8 +1387,12 @@ describe("searchContext", () => {
       ...stepRecords(2, { text }),
     ];
     const events = groupEvents(records);
-    const state = restore(events, []);
+    const ops: Operation[] = [];
+    leaf(ops, "n0", 0, 2, rid(2), "summary text");
+    const state = restore(events, ops);
+    state.visible = viewOf(state, "n0");
     expect(labelsIn(searchContext(state, events, "."))).toEqual(["s0"]);
+    expect(searchContext(state, events, "Marker")).toBe(prompts.noResults);
 
     const output = searchContext(state, events, keyword);
     const line = output.split("\n").find(item => item.includes(keyword))!;

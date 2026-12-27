@@ -580,7 +580,7 @@ describe("omp extension", () => {
 
       const searched = findResult(session, "ctx_search");
       expect(searched.isError).not.toBe(true);
-      expect(messageText(searched)).toMatch(/\bg2\b/);
+      expect(messageText(searched)).toBe(prompts.noResults);
 
       const status = findResult(session, "ctx_status");
       expect(messageText(status)).toContain(prompts.nextLeafLabel);
@@ -589,7 +589,236 @@ describe("omp extension", () => {
       const final = serializedBody(server, 8);
       expect(final).toContain("alpha done");
       expect(final).toContain("bravo done");
+      expect(final).toContain("boundary bravo");
       expect(final).not.toContain("[n0-1 | s0-3]");
+    },
+    30_000,
+  );
+
+  test(
+    "searches only hidden history across a rebuild and a frozen revision",
+    async () => {
+      await withEnv(
+        {
+          OMP_CONTEXT_VISIBLE_SUMMARIES: "1",
+          OMP_CONTEXT_EXTRA_ORIGINAL_TOKENS: "0",
+        },
+        async () => {
+          const { session, server } = await startHarness(
+            [
+              reply("RAW_ZERO_MARK alpha"),
+              reply("RAW_ONE_MARK shared_mark"),
+              calls(
+                { name: "ctx_note", arguments: { source: "s0", summary: "leaf zero mark" } },
+                { name: "ctx_note", arguments: { source: "s1", summary: "leaf one mark" } },
+              ),
+              calls({
+                name: "ctx_note",
+                arguments: {
+                  source: ["n0", "n1"],
+                  summary: "ROOT_SUMMARY_MARK shared_mark root summary",
+                },
+              }),
+              reply("notes complete"),
+              calls(
+                { name: "ctx_search", arguments: { keyword: "shared_mark" } },
+                { name: "ctx_search", arguments: { keyword: "boundary_mark" } },
+                { name: "ctx_search", arguments: { keyword: "leaf one mark" } },
+                { name: "ctx_zoom", arguments: { target: "s1" } },
+              ),
+              calls({
+                name: "ctx_revise",
+                arguments: { node: "n0-1", summary: "REVISED_ROOT_MARK" },
+              }),
+              calls(
+                { name: "ctx_search", arguments: { keyword: "REVISED_ROOT_MARK" } },
+                { name: "ctx_search", arguments: { keyword: "ROOT_SUMMARY_MARK" } },
+              ),
+              reply("inspected"),
+              calls({ name: "ctx_search", arguments: { keyword: "REVISED_ROOT_MARK" } }),
+              reply("after complete"),
+              calls(
+                { name: "ctx_search", arguments: { keyword: "REVISED_ROOT_MARK" } },
+                { name: "ctx_search", arguments: { keyword: "shared_mark" } },
+                { name: "ctx_search", arguments: { keyword: "leaf one mark" } },
+              ),
+              reply("post complete"),
+            ],
+            { mode: "tui", ui: recordingUi([]) },
+          );
+
+          await session.prompt("alpha visible_boundary_mark");
+          await session.prompt("bravo");
+          await session.prompt("note leaves");
+          expect(server.requestCount).toBe(5);
+          const notes = toolResults(session).filter((result) => result.toolName === "ctx_note");
+          expect(notes.every((result) => result.isError !== true)).toBe(true);
+          expect(notes.map((result) => details(result).node)).toEqual(["n0", "n1", "n0-1"]);
+
+          const runner = session.extensionRunner;
+          if (runner === undefined) throw new Error("extension runner missing");
+          expect((await runner.emitInput("/compact", undefined, "interactive")).handled).toBe(true);
+          expect(server.requestCount).toBe(5);
+
+          await session.prompt("inspect");
+          expect(server.requestCount).toBe(9);
+          const rebuilt = serializedBody(server, 5);
+          expect(rebuilt).toContain(
+            "[n0-1 | s0-1]\\n\\nROOT_SUMMARY_MARK shared_mark root summary",
+          );
+          expect(count(rebuilt, "[n0-1 | s0-1]")).toBe(1);
+          expect(rebuilt).not.toContain("RAW_ZERO_MARK");
+          expect(rebuilt).not.toContain("RAW_ONE_MARK");
+          expect(rebuilt).toContain("alpha visible_boundary_mark");
+          expect(rebuilt).toContain("note leaves");
+
+          await session.prompt("after");
+          expect(server.requestCount).toBe(11);
+          const beforeRebuild = serializedBody(server, 9);
+          expect(beforeRebuild).toContain(
+            "[n0-1 | s0-1]\\n\\nROOT_SUMMARY_MARK shared_mark root summary",
+          );
+          expect(beforeRebuild).not.toContain("[n0-1 | s0-1]\\n\\nREVISED_ROOT_MARK");
+
+          expect((await runner.emitInput("/compact", undefined, "interactive")).handled).toBe(true);
+          expect(server.requestCount).toBe(11);
+          await session.prompt("post");
+          expect(server.requestCount).toBe(13);
+          const afterRebuild = serializedBody(server, 11);
+          expect(afterRebuild).toContain("[n0-1 | s0-1]\\n\\nREVISED_ROOT_MARK");
+          expect(afterRebuild).not.toContain(
+            "[n0-1 | s0-1]\\n\\nROOT_SUMMARY_MARK shared_mark root summary",
+          );
+          expect(count(afterRebuild, "[n0-1 | s0-1]")).toBe(1);
+
+          const searches = toolResults(session).filter(
+            (result) => result.toolName === "ctx_search",
+          );
+          expect(searches.map((result) => messageText(result))).toEqual([
+            "s1: RAW_ONE_MARK shared_mark",
+            prompts.noResults,
+            "n1: leaf one mark",
+            prompts.noResults,
+            prompts.noResults,
+            prompts.noResults,
+            prompts.noResults,
+            "s1: RAW_ONE_MARK shared_mark",
+            "n1: leaf one mark",
+          ]);
+          const shared = messageText(searches[0]!);
+          expect(count(shared, "shared_mark")).toBe(1);
+          expect(shared).not.toContain("ROOT_SUMMARY_MARK");
+          expect(shared).not.toContain("RAW_ZERO_MARK");
+          expect(messageText(findResult(session, "ctx_zoom"))).toContain(
+            "RAW_ONE_MARK shared_mark",
+          );
+        },
+      );
+    },
+    30_000,
+  );
+
+  test(
+    "searches below displayed leaves but not hidden ancestors for summaries or raw originals",
+    async () => {
+      const leavesShown = {
+        env: {
+          OMP_CONTEXT_VISIBLE_SUMMARIES: "2",
+          OMP_CONTEXT_EXTRA_ORIGINAL_TOKENS: "0",
+        },
+        body: ["[n0 | s0]\\n\\nleaf zero mark", "[n1 | s1]\\n\\nleaf one mark"],
+        hidden: ["[n0-1", "RAW_ZERO_MARK", "RAW_ONE_MARK"],
+        searches: [
+          prompts.noResults,
+          prompts.noResults,
+          "s1: RAW_ONE_MARK shared_mark",
+          prompts.noResults,
+          prompts.noResults,
+          "s1: RAW_ONE_MARK shared_mark",
+        ],
+      };
+      const rawShown = {
+        env: {
+          OMP_CONTEXT_VISIBLE_SUMMARIES: "2",
+          OMP_CONTEXT_EXTRA_ORIGINAL_TOKENS: "8000",
+        },
+        body: ["RAW_ZERO_MARK", "RAW_ONE_MARK"],
+        hidden: ["[n0 | s0]", "[n1 | s1]", "[n0-1"],
+        searches: [
+          prompts.noResults,
+          prompts.noResults,
+          prompts.noResults,
+          prompts.noResults,
+          prompts.noResults,
+          prompts.noResults,
+        ],
+      };
+      for (const scenario of [leavesShown, rawShown]) {
+        await withEnv(scenario.env, async () => {
+          const { session, server } = await startHarness(
+            [
+              reply("RAW_ZERO_MARK alpha", { input: 100, output: 500 }),
+              reply("RAW_ONE_MARK shared_mark", { input: 100, output: 500 }),
+              calls(
+                { name: "ctx_note", arguments: { source: "s0", summary: "leaf zero mark" } },
+                { name: "ctx_note", arguments: { source: "s1", summary: "leaf one mark" } },
+              ),
+              calls({
+                name: "ctx_note",
+                arguments: {
+                  source: ["n0", "n1"],
+                  summary: "ROOT_SUMMARY_MARK shared_mark root summary",
+                },
+              }),
+              reply("notes complete"),
+              calls(
+                { name: "ctx_search", arguments: { keyword: "ROOT_SUMMARY_MARK" } },
+                { name: "ctx_search", arguments: { keyword: "leaf zero mark" } },
+                { name: "ctx_search", arguments: { keyword: "RAW_ONE_MARK" } },
+                { name: "ctx_zoom", arguments: { target: "n0-1" } },
+              ),
+              reply("inspected"),
+              calls(
+                { name: "ctx_search", arguments: { keyword: "ROOT_SUMMARY_MARK" } },
+                { name: "ctx_search", arguments: { keyword: "leaf one mark" } },
+                { name: "ctx_search", arguments: { keyword: "shared_mark" } },
+              ),
+              reply("done"),
+            ],
+            { mode: "tui", ui: recordingUi([]) },
+          );
+
+          await session.prompt("alpha");
+          await session.prompt("bravo");
+          await session.prompt("note leaves");
+          expect(server.requestCount).toBe(5);
+          const notes = toolResults(session).filter((result) => result.toolName === "ctx_note");
+          expect(notes.map((result) => details(result).node)).toEqual(["n0", "n1", "n0-1"]);
+
+          const runner = session.extensionRunner;
+          if (runner === undefined) throw new Error("extension runner missing");
+          expect((await runner.emitInput("/compact", undefined, "interactive")).handled).toBe(true);
+          expect(server.requestCount).toBe(5);
+
+          await session.prompt("inspect");
+          expect(server.requestCount).toBe(7);
+          const body = serializedBody(server, 5);
+          for (const text of scenario.body) expect(body).toContain(text);
+          for (const text of scenario.hidden) expect(body).not.toContain(text);
+
+          await session.prompt("after");
+          expect(server.requestCount).toBe(9);
+          const searches = toolResults(session).filter(
+            (result) => result.toolName === "ctx_search",
+          );
+          expect(searches.map((result) => messageText(result))).toEqual(scenario.searches);
+          const zoom = findResult(session, "ctx_zoom");
+          expect(messageText(zoom)).toContain("[n0 | s0]");
+          expect(messageText(zoom)).toContain("leaf zero mark");
+          expect(messageText(zoom)).toContain("[n1 | s1]");
+          expect(messageText(zoom)).toContain("leaf one mark");
+        });
+      }
     },
     30_000,
   );
@@ -2414,50 +2643,57 @@ describe("omp extension summary token limits", () => {
   test(
     "rejects overlong notes and revisions while keeping the saved summary",
     async () => {
-      const longSummary = "overflow ".repeat(400).trim();
-      const retrySummary = " detail".repeat(summaryTokenLimit);
-      const { session, server } = await startHarness([
-        reply("alpha reply"),
-        calls({ name: "ctx_note", arguments: { source: "s0", summary: longSummary } }),
-        calls({ name: "ctx_note", arguments: { source: "s0", summary: retrySummary } }),
-        calls({ name: "ctx_revise", arguments: { node: "n0", summary: longSummary } }),
-        calls({ name: "ctx_search", arguments: { keyword: "detail" } }),
-        reply("done"),
-      ]);
+      await withEnv({ OMP_CONTEXT_EXTRA_ORIGINAL_TOKENS: "0" }, async () => {
+        const longSummary = "overflow ".repeat(400).trim();
+        const retrySummary = " detail".repeat(summaryTokenLimit);
+        const { session, server } = await startHarness(
+          [
+            reply("alpha reply", { input: 100, output: 5_000 }),
+            calls({ name: "ctx_note", arguments: { source: "s0", summary: longSummary } }),
+            calls({ name: "ctx_note", arguments: { source: "s0", summary: retrySummary } }),
+            calls({ name: "ctx_revise", arguments: { node: "n0", summary: longSummary } }),
+            reply("revision rejected"),
+            reply("shown"),
+          ],
+          { mode: "tui", ui: recordingUi([]) },
+        );
 
-      await session.prompt("alpha");
-      await session.prompt("bravo");
-      expect(server.requestCount).toBe(6);
+        await session.prompt("alpha");
+        await session.prompt("bravo");
+        expect(server.requestCount).toBe(5);
 
-      const tokenizer = new Tokenizer(scriptedModel(server.url));
-      expect(tokenizer.countTokens(retrySummary, "strict")).toBe(summaryTokenLimit);
-      const tokens = tokenizer.countTokens(longSummary, "strict");
-      expect(tokens).toBeGreaterThan(summaryTokenLimit);
-      const excess = tokens - summaryTokenLimit;
-      const expected = `Context error: Summary has ${tokens} tokens, ${excess} tokens over the ${summaryTokenLimit}-token limit. Shorten it and retry.`;
+        const tokenizer = new Tokenizer(scriptedModel(server.url));
+        expect(tokenizer.countTokens(retrySummary, "strict")).toBe(summaryTokenLimit);
+        const tokens = tokenizer.countTokens(longSummary, "strict");
+        expect(tokens).toBeGreaterThan(summaryTokenLimit);
+        const excess = tokens - summaryTokenLimit;
+        const expected = `Context error: Summary has ${tokens} tokens, ${excess} tokens over the ${summaryTokenLimit}-token limit. Shorten it and retry.`;
 
-      const failedNote = findResult(session, "ctx_note", (result) => result.isError === true);
-      expect(details(failedNote).error).toBe(expected);
-      expect(messageText(failedNote)).toContain(expected);
-      expect(serializedBody(server, 2)).toContain(expected);
+        const failedNote = findResult(session, "ctx_note", (result) => result.isError === true);
+        expect(details(failedNote).error).toBe(expected);
+        expect(messageText(failedNote)).toContain(expected);
+        expect(serializedBody(server, 2)).toContain(expected);
 
-      const saved = findResult(session, "ctx_note", (result) => result.isError !== true);
-      expect(details(saved).node).toBe("n0");
-      expect(messageText(saved)).toContain(prompts.success("n0"));
+        const saved = findResult(session, "ctx_note", (result) => result.isError !== true);
+        expect(details(saved).node).toBe("n0");
+        expect(messageText(saved)).toContain(prompts.success("n0"));
 
-      const failedRevision = findResult(session, "ctx_revise");
-      expect(failedRevision.isError).toBe(true);
-      expect(details(failedRevision).error).toBe(expected);
-      expect(messageText(failedRevision)).toContain(expected);
+        const failedRevision = findResult(session, "ctx_revise");
+        expect(failedRevision.isError).toBe(true);
+        expect(details(failedRevision).error).toBe(expected);
+        expect(messageText(failedRevision)).toContain(expected);
 
-      const searched = findResult(session, "ctx_search");
-      expect(searched.isError).not.toBe(true);
-      const summaryLine = messageText(searched)
-        .split("\n")
-        .find((line) => line.startsWith("n0: "));
-      if (summaryLine === undefined) throw new Error("missing n0 search line");
-      expect(summaryLine).toContain("detail");
-      expect(summaryLine).not.toContain("overflow");
+        const runner = session.extensionRunner;
+        if (runner === undefined) throw new Error("extension runner missing");
+        expect((await runner.emitInput("/compact", undefined, "interactive")).handled).toBe(true);
+        expect(server.requestCount).toBe(5);
+
+        await session.prompt("show");
+        expect(server.requestCount).toBe(6);
+        const body = serializedBody(server, 5);
+        expect(body).toContain(`[n0 | s0]\\n\\n${retrySummary}`);
+        expect(count(body, "[n0 | s0]")).toBe(1);
+      });
     },
     30_000,
   );

@@ -11,6 +11,7 @@ import { getOpenAiRemoteCompactionPayload } from '@oh-my-pi/pi-coding-agent/sess
 import type { SessionEntry } from '@oh-my-pi/pi-coding-agent/session/session-entries';
 import {
   groupEvents,
+  nodeCovers,
   renderSummary,
   type HistoryEvent,
   type RecordInput,
@@ -260,8 +261,7 @@ function eventCoverage(
     while (at < nodes.length && (nodes[at]?.end ?? Infinity) < step) at += 1;
     const node = nodes[at];
     if (node === undefined) continue;
-    const inside = event.kind === 'step' ? node.start <= step : node.start < step;
-    if (inside) coverage[index] = node;
+    if (nodeCovers(node, step, event.kind)) coverage[index] = node;
   }
   return coverage;
 }
