@@ -5,19 +5,20 @@ import {
   createCompactionSummaryMessage,
   createCustomMessage,
 } from '@oh-my-pi/pi-agent-core/compaction/messages';
-import type { AssistantMessage } from '@oh-my-pi/pi-ai';
+import type { AssistantMessage, ToolCall } from '@oh-my-pi/pi-ai';
 import { isEmptyErrorTurn } from '@oh-my-pi/pi-coding-agent/session/messages';
 import { getOpenAiRemoteCompactionPayload } from '@oh-my-pi/pi-coding-agent/session/session-context';
 import type { SessionEntry } from '@oh-my-pi/pi-coding-agent/session/session-entries';
 import {
+  eventCoverage,
   groupEvents,
-  nodeCovers,
   renderSummary,
   type HistoryEvent,
   type RecordInput,
   type State,
   type SummaryNode,
 } from '../core.ts';
+import { toolResultSearch } from './search-sources.ts';
 import { isRecord, messageTimestamp, prefixRead, serializeMessage } from './serialize.ts';
 
 const DATE_CWD_REMINDER_CUSTOM_TYPE = 'date-cwd-reminder';
@@ -102,14 +103,21 @@ export function project(
   const collected = snapshot ?? collectHistory(entries);
   const expected = expectedMessages(collected, events);
   const skipped = collected.skipped;
-  const nodes = [...state.visible].sort(
-    (left, right) =>
-      left.start - right.start ||
-      left.end - right.end ||
-      (left.id < right.id ? -1 : left.id > right.id ? 1 : 0),
-  );
+  const nodes =
+    state.visible.length === 0
+      ? []
+      : [...state.visible].sort(
+          (left, right) =>
+            left.start - right.start ||
+            left.end - right.end ||
+            (left.id < right.id ? -1 : left.id > right.id ? 1 : 0),
+        );
   const reminders = [...state.reminders].sort((left, right) => left.after - right.after);
-  const coveredBy = eventCoverage(events, nodes);
+  // A summary is emitted only after the last live message of its final Step.
+  // Any protected user inside it has already been passed, so it cannot be
+  // moved behind the summary.
+  const coveredBy: (SummaryNode | undefined)[] =
+    nodes.length === 0 ? [] : eventCoverage(events, { ...state, visible: nodes });
   const stepStartedAt = new Map<number, number>();
   const remaining = new Map<number, number>();
   const toolCallAt = new Map<string, number>();
@@ -128,6 +136,7 @@ export function project(
   const output: AgentMessage[] = [];
   const emitted = new Set<string>();
   const marked = new Set<number>();
+  const pending: AgentMessage[] = [];
   let nodeAt = 0;
   let reminderAt = 0;
   let expectedAt = 0;
@@ -161,6 +170,17 @@ export function project(
   const flushStep = (step: number): void => {
     output.push(stepMarkerMessage(step, now));
     flushReminders(step);
+  };
+  // An unmatched provider message has no Step to compare against. Hold it
+  // until the next matched message: when that message is past a pending
+  // summary's last Step, the summary must precede the held message; otherwise
+  // the message is still inside the covered range and precedes the summary.
+  const flushPending = (step: number): void => {
+    if (pending.length === 0) return;
+    const next = nodes[nodeAt];
+    if (next !== undefined && next.end < step) emitBefore(step);
+    output.push(...pending);
+    pending.length = 0;
   };
 
   const findExpected = (message: AgentMessage): number => {
@@ -214,7 +234,8 @@ export function project(
     const match = findExpected(message);
     if (match < 0) {
       if (skipped.some((entryMessage) => sameMessage(entryMessage, message))) continue;
-      output.push(message);
+      if (nodes.length === 0) output.push(message);
+      else pending.push(message);
       continue;
     }
     const item = expected[match];
@@ -228,12 +249,13 @@ export function project(
       output.push(message);
       continue;
     }
+    flushPending(event.step);
     const left = (remaining.get(item.eventIndex) ?? 1) - 1;
     remaining.set(item.eventIndex, left);
     const node = coveredBy[item.eventIndex];
     if (node !== undefined) {
       emitBefore(node.start);
-      if (!emitted.has(node.id)) emitNode(node);
+      if (event.kind === 'step' && event.step === node.end && left === 0) emitNode(node);
       continue;
     }
     emitBefore(event.step);
@@ -244,26 +266,14 @@ export function project(
     flushStep(event.step);
   }
 
-  emitBefore(Infinity);
+  flushPending(Infinity);
+  while (nodeAt < nodes.length) {
+    const node = nodes[nodeAt];
+    nodeAt += 1;
+    if (node !== undefined) emitNode(node);
+  }
   flushReminders(Infinity);
   return output;
-}
-
-function eventCoverage(
-  events: readonly HistoryEvent[],
-  nodes: readonly SummaryNode[],
-): (SummaryNode | undefined)[] {
-  const coverage: (SummaryNode | undefined)[] = new Array(events.length);
-  if (nodes.length === 0) return coverage;
-  let at = 0;
-  for (const [index, event] of events.entries()) {
-    const step = event.step;
-    while (at < nodes.length && (nodes[at]?.end ?? Infinity) < step) at += 1;
-    const node = nodes[at];
-    if (node === undefined) continue;
-    if (nodeCovers(node, step, event.kind)) coverage[index] = node;
-  }
-  return coverage;
 }
 
 function collect(entries: readonly SessionEntry[]): HistorySnapshot {
@@ -274,10 +284,16 @@ function collect(entries: readonly SessionEntry[]): HistorySnapshot {
   const compaction = compactionEntry?.type === 'compaction' ? compactionEntry : undefined;
   const rawByEntry = new Map<string, AgentMessage[]>();
   const records: RecordInput[] = [];
+  const calls = new Map<string, ToolCall>();
 
   const addRecord = (entry: SessionEntry, message: AgentMessage): void => {
     rawByEntry.set(entry.id, [message]);
     const tokens = message.role === 'assistant' ? tokenCount(message) : undefined;
+    if (message.role === 'assistant') {
+      for (const block of message.content) {
+        if (block.type === 'toolCall') calls.set(block.id, block);
+      }
+    }
     records.push({
       id: entry.id,
       kind:
@@ -292,7 +308,12 @@ function collect(entries: readonly SessionEntry[]): HistorySnapshot {
       ...(message.role === 'assistant'
         ? { calls: message.content.flatMap((block) => (block.type === 'toolCall' ? [block.id] : [])) }
         : {}),
-      ...(message.role === 'toolResult' ? { callId: message.toolCallId } : {}),
+      ...(message.role === 'toolResult'
+        ? {
+            callId: message.toolCallId,
+            search: () => toolResultSearch(message, calls.get(message.toolCallId)),
+          }
+        : {}),
       ...(tokens === undefined ? {} : { tokens }),
       read: (mode) => serializeMessage(message, mode),
     });
@@ -375,6 +396,14 @@ function collect(entries: readonly SessionEntry[]): HistorySnapshot {
     if (message === undefined) continue;
     const read = event.read;
     event.read = (mode) => prefixRead(message, reminder, read, mode);
+    // The date reminder is part of what a user sees, so searching the turn
+    // must find it too. Only a non-Step event carries one prefix.
+    if (event.kind === 'step') continue;
+    const prefixed = event.read;
+    event.search = () => {
+      const text = prefixed('search');
+      return text === '' ? [] : [{ source: event.role ?? event.kind, text }];
+    };
   }
 
   const controls: { id: string; reminder: string; anchor: HistoryEvent }[] = [];

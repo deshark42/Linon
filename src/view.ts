@@ -1,5 +1,6 @@
-import { pendingMerges, status } from './core.ts';
+import { pendingMerges, protectedUsers, status } from './core.ts';
 import type { HistoryEvent, Operation, Reminder, State, SummaryNode } from './core.ts';
+import { defaultVisibleSummaries, planCover } from './plan.ts';
 import { prompts } from './prompts.ts';
 import { selectOriginals, type RetentionMeter } from './retention.ts';
 
@@ -24,7 +25,7 @@ export type ViewConfig = {
 export const defaultConfig: ViewConfig = {
   extraOriginalTokens: 8_000,
   retentionHorizon: 100,
-  visibleSummaries: 96,
+  visibleSummaries: defaultVisibleSummaries,
   reminderSteps: 25,
   thresholdRatio: 0.75,
   thresholdTokens: 128_000,
@@ -58,6 +59,13 @@ export type ViewCheckpoint = {
   visible: readonly SummaryNode[];
   /** Frozen reminders currently displayed, by Step number. */
   reminders: readonly Reminder[];
+  /**
+   * Summary IDs a real request actually displayed, cumulative and branch
+   * scoped. A manual preview does not extend this list.
+   */
+  displayed: readonly string[];
+  /** User message IDs protected when the display was last rebuilt. */
+  protectedUsers: readonly string[];
   /** Last threshold evaluation (estimate or post-rebuild usage) was over the threshold. */
   pressure: boolean;
   /** A pressure reminder was sent; wait for a durable compression batch with an empty merge path. */
@@ -75,138 +83,10 @@ export type ViewCheckpoint = {
 };
 
 const IDLE_LIMIT_MS = 72 * 60 * 60 * 1000;
-const COVER_STEPS = 60;
 
 /** `min(available input budget × trigger ratio, absolute token cap)`. */
 export function adjustmentThreshold(inputBudget: number, config: ViewConfig): number {
   return Math.min(inputBudget * config.thresholdRatio, config.thresholdTokens);
-}
-
-type CoverNode = {
-  first: number;
-  last: number;
-  left?: CoverNode;
-  right?: CoverNode;
-};
-
-function block(first: number, size: number): CoverNode {
-  if (size === 1) return { first, last: first };
-  const half = size / 2;
-  return {
-    first,
-    last: first + size - 1,
-    left: block(first, half),
-    right: block(first + half, half),
-  };
-}
-
-/** The complete binary-summary forest for leaves `0..count-1`, in order. */
-function coverRoots(count: number): CoverNode[] {
-  const roots: CoverNode[] = [];
-  let first = 0;
-  while (first < count) {
-    let size = 1;
-    while (size * 2 <= count - first && first % (size * 2) === 0) size *= 2;
-    roots.push(block(first, size));
-    first += size;
-  }
-  return roots;
-}
-
-/**
- * Compute the logical cover first: the summary tree is laid out from leaf
- * ordinals alone, so a missing parent never changes the shape chosen for its
- * siblings. Selected missing nodes are expanded afterwards.
- */
-function selectCover(
-  node: CoverNode,
-  alpha: number,
-  rangeEnd: number,
-  out: CoverNode[],
-): void {
-  const width = node.last - node.first + 1;
-  const age = rangeEnd - node.first;
-  if (width <= alpha * age) {
-    out.push(node);
-    return;
-  }
-  if (node.left !== undefined && node.right !== undefined) {
-    selectCover(node.left, alpha, rangeEnd, out);
-    selectCover(node.right, alpha, rangeEnd, out);
-    return;
-  }
-  out.push(node);
-}
-
-function materialize(
-  node: CoverNode,
-  state: State,
-  out: SummaryNode[],
-): void {
-  const id =
-    node.first === node.last
-      ? `n${node.first}`
-      : `n${node.first}-${node.last}`;
-  const existing = state.nodes.get(id);
-  if (existing !== undefined) {
-    out.push(existing);
-    return;
-  }
-  if (node.left !== undefined && node.right !== undefined) {
-    materialize(node.left, state, out);
-    materialize(node.right, state, out);
-    return;
-  }
-  out.push(state.nodes.get(`n${node.first}`)!);
-}
-
-function cover(state: State, rangeEnd: number, budget: number): SummaryNode[] {
-  if (rangeEnd <= 0 || budget <= 0) return [];
-  // Every leaf fits the soft budget, so no parent can improve the cover.
-  if (rangeEnd <= budget) {
-    const visible: SummaryNode[] = [];
-    for (let index = 0; index < rangeEnd; index += 1) {
-      visible.push(state.nodes.get(`n${index}`)!);
-    }
-    return visible;
-  }
-  const roots = coverRoots(rangeEnd);
-  const choose = (alpha: number): CoverNode[] => {
-    const selected: CoverNode[] = [];
-    for (const root of roots) selectCover(root, alpha, rangeEnd, selected);
-    return selected;
-  };
-
-  let low = 0;
-  let high = 1;
-  for (let iteration = 0; iteration < COVER_STEPS; iteration += 1) {
-    const middle = (low + high) / 2;
-    if (choose(middle).length > budget) low = middle;
-    else high = middle;
-  }
-
-  let selected = choose(high);
-  if (selected.length > budget) selected = choose(1);
-
-  // Spend spare slots on the most recent logical parents before expanding any
-  // missing summaries. Expanding after materialization would coarsen the wrong
-  // part of the tree whenever a selected parent is absent.
-  while (selected.length < budget) {
-    let index = -1;
-    for (let cursor = selected.length - 1; cursor >= 0; cursor -= 1) {
-      if (selected[cursor]!.left !== undefined) {
-        index = cursor;
-        break;
-      }
-    }
-    if (index < 0) break;
-    const node = selected[index]!;
-    selected.splice(index, 1, node.left!, node.right!);
-  }
-
-  const visible: SummaryNode[] = [];
-  for (const node of selected) materialize(node, state, visible);
-  return visible;
 }
 
 /**
@@ -225,7 +105,8 @@ export function selectVisible(
 ): SummaryNode[] {
   if (completedSteps <= 0 || state.nextLeaf <= 0) return [];
 
-  const base = cover(state, state.nextLeaf, config.visibleSummaries);
+  const base = planCover(state, config.visibleSummaries).visible;
+  if (base.length === 0) return [];
   const originals = selectOriginals(base, completedSteps, config, meter, previous);
   if (originals.size === 0) return base;
   return base.filter((node) => !originals.has(node.id));
@@ -296,6 +177,20 @@ function freezeReminder(reminder: Reminder): Reminder {
   return Object.freeze({ after: reminder.after, text: reminder.text });
 }
 
+function sameIdSet(ids: readonly string[], values: ReadonlySet<string>): boolean {
+  if (ids.length !== values.size) return false;
+  for (const id of ids) if (!values.has(id)) return false;
+  return true;
+}
+
+function sameIdList(left: readonly string[], right: readonly string[]): boolean {
+  if (left.length !== right.length) return false;
+  for (let index = 0; index < left.length; index += 1) {
+    if (left[index] !== right[index]) return false;
+  }
+  return true;
+}
+
 function displayedNodes(
   selected: readonly SummaryNode[],
   previous: ViewCheckpoint | undefined,
@@ -331,10 +226,22 @@ export function applyView(state: State, view: ViewCheckpoint | undefined): void 
   if (view === undefined) {
     state.visible = [];
     state.reminders = [];
+    state.displayed = undefined;
+    state.protectedUsers = undefined;
     return;
   }
   state.visible = [...view.visible];
   state.reminders = [...view.reminders];
+  const displayed = new Set<string>(view.displayed);
+  // A non-manual checkpoint is saved only after its projection succeeded, so
+  // its current visible nodes were sent even though the checkpoint's
+  // `displayed` deliberately excludes the request that just selected them.
+  // Query/compression snapshots in that same response must still see them.
+  if (view.rebuiltBy !== 'manual') {
+    for (const node of view.visible) displayed.add(node.id);
+  }
+  state.displayed = displayed;
+  state.protectedUsers = [...view.protectedUsers];
 }
 
 /**
@@ -386,6 +293,30 @@ export function prepareView(
           current.end !== node.end
         );
       }));
+
+  // The saved display is what the model saw. A manual checkpoint's visible
+  // nodes have not been sent yet, so they become displayed only when a real
+  // request reuses them. A stale checkpoint belongs to an incompatible branch
+  // or generation and contributes no display evidence.
+  const displayed = new Set<string>();
+  if (previous === undefined) {
+    if (state.displayed !== undefined) {
+      for (const id of state.displayed) displayed.add(id);
+    } else {
+      for (const node of state.visible) displayed.add(node.id);
+    }
+  } else if (!stale) {
+    for (const id of previous.displayed) {
+      if (state.nodes.has(id)) displayed.add(id);
+    }
+    if (previous.rebuiltBy !== 'manual') {
+      for (const node of previous.visible) displayed.add(node.id);
+    }
+  }
+
+  state.visibleBudget = config.visibleSummaries;
+  if (previous !== undefined && !stale) applyView(state, previous);
+  state.displayed = displayed;
 
   const reusable = previous !== undefined && !stale;
   const newOperations = reusable ? operations.slice(previous.operations) : [];
@@ -447,6 +378,21 @@ export function prepareView(
     reason = 'threshold';
   }
 
+  const protectedAtRebuild =
+    reason !== undefined ? protectedUsers(events) : previous!.protectedUsers;
+  if (reason === undefined && previous?.rebuiltBy === 'manual') {
+    for (const node of previous.visible) displayed.add(node.id);
+  }
+  const displayedValue =
+    previous !== undefined && sameIdSet(previous.displayed, displayed)
+      ? previous.displayed
+      : Object.freeze([...displayed]);
+  const protectedValue =
+    previous !== undefined &&
+    sameIdList(previous.protectedUsers, protectedAtRebuild)
+      ? previous.protectedUsers
+      : Object.freeze([...protectedAtRebuild]);
+
   if (reason !== undefined) {
     const selected = selectVisible(
       state,
@@ -463,6 +409,9 @@ export function prepareView(
     pressure = reason === 'threshold';
 
     state.visible = [...visible];
+    for (const node of visible) displayed.add(node.id);
+    state.displayed = displayed;
+    state.protectedUsers = protectedValue;
 
     const reminders: Reminder[] = [];
     if (reason !== 'initial') {
@@ -506,6 +455,8 @@ export function prepareView(
       threshold,
       visible,
       reminders: Object.freeze(reminders),
+      displayed: displayedValue,
+      protectedUsers: protectedValue,
       pressure,
       waiting,
       awaitingUsage,
@@ -518,7 +469,9 @@ export function prepareView(
 
   // Reuse the displayed prefix. Projection appends new raw content after it.
   const base = previous!;
-  applyView(state, base);
+  for (const node of base.visible) displayed.add(node.id);
+  state.displayed = displayed;
+  state.protectedUsers = protectedValue;
   const reminders = [...base.reminders];
 
   if (observed !== undefined && pressure) {
@@ -545,6 +498,8 @@ export function prepareView(
     threshold,
     visible: base.visible,
     reminders: Object.freeze(reminders),
+    displayed: displayedValue,
+    protectedUsers: protectedValue,
     pressure,
     waiting,
     awaitingUsage,

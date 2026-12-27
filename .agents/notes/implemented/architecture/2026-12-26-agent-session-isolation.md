@@ -8,7 +8,7 @@ Status: implemented
 
 ## 决策
 
-插件按独立的 `AgentSession` 管理上下文。这个边界覆盖主 Agent 和各层任务子代理，扩展了 [omp 适配](2026-12-24-omp-context-adapter.md)中自动管理的适用范围。每个会话都使用[同一套 Step 与展示规则](2026-12-25-step-based-context-compression.md)。交互式命令和用量显示仍归终端主会话。
+插件按独立的 `AgentSession` 管理上下文。这个边界覆盖主 Agent 和各层任务子代理，扩展了 [omp 适配](2026-12-24-omp-context-adapter.md)中自动管理的适用范围。每个会话都使用[同一套 Step 与展示规则](2026-12-25-step-based-context-compression.md)。手动重建和重建后的用量估算归终端主会话。[使用统计](../feature/2026-12-27-context-usage-statistics.md)跟随用户当前查看的会话。
 
 omp 向子会话传递扩展工厂，再用子会话自己的扩展接口创建实例。每个实例按当前分支维护编号、摘要、待处理的工具调用和已展示的历史。模型、用量、请求间隔和提醒计数也取自该会话。子代理在等待合并时，父会话和其他子代理仍可各自重建。
 

@@ -21,30 +21,12 @@ import type { ViewCheckpoint } from "./view.ts";
 const DATABASE_NAME = "context.sqlite";
 const SIDECAR_SUFFIXES = ["-wal", "-shm", "-journal"] as const;
 const APPLICATION_ID = 1_329_812_562;
-const SCHEMA_VERSION = 3;
+const SCHEMA_VERSION = 4;
 const SQLITE_MAGIC = "SQLite format 3\u0000";
 const STAGING_RE = /^\.(.+)\.[0-9a-f]{16}\.tmp$/;
 const VIEW_DIGEST_SEED = "step-view-v1";
 
-const LEGACY_TABLES = ["event_ids", "operations", "operation_events"] as const;
 const STEP_TABLES = ["step_operations", "step_view_blobs", "step_views"] as const;
-
-const LEGACY_COLUMNS: Record<string, readonly string[]> = {
-  event_ids: ["event_id", "record_id"],
-  operations: [
-    "seq",
-    "anchor",
-    "call_id",
-    "node_id",
-    "level",
-    "start_index",
-    "end_index",
-    "summary",
-    "left_id",
-    "right_id",
-  ],
-  operation_events: ["operation_seq", "position", "event_primary"],
-};
 
 const STEP_COLUMNS: Record<string, readonly string[]> = {
   step_operations: [
@@ -143,8 +125,8 @@ type RestoredOperation = {
   operation: Operation;
 };
 
-type ViewSelection = Pick<ViewCheckpoint, "visible" | "reminders">;
-type ViewScalars = Omit<ViewCheckpoint, "visible" | "reminders">;
+type ViewSelection = Pick<ViewCheckpoint, "visible" | "reminders" | "displayed" | "protectedUsers">;
+type ViewScalars = Omit<ViewCheckpoint, "visible" | "reminders" | "displayed" | "protectedUsers">;
 
 const INLINE_VIEW_LIMIT = 2048;
 const INTERN_LIMIT = 32;
@@ -243,22 +225,24 @@ function sessionFilePresent(file: string): boolean {
 }
 
 function copyNode(node: SummaryNode): SummaryNode {
-  return node.children === undefined
-    ? {
-        id: node.id,
-        start: node.start,
-        end: node.end,
-        level: node.level,
-        summary: node.summary,
-      }
-    : {
-        id: node.id,
-        start: node.start,
-        end: node.end,
-        level: node.level,
-        summary: node.summary,
-        children: [node.children[0], node.children[1]],
-      };
+  const copy: SummaryNode =
+    node.children === undefined
+      ? {
+          id: node.id,
+          start: node.start,
+          end: node.end,
+          level: node.level,
+          summary: node.summary,
+        }
+      : {
+          id: node.id,
+          start: node.start,
+          end: node.end,
+          level: node.level,
+          summary: node.summary,
+          children: [node.children[0], node.children[1]] as [string, string],
+        };
+  return copy;
 }
 
 function sameNodeShape(left: SummaryNode, right: SummaryNode): boolean {
@@ -269,6 +253,38 @@ function sameNodeShape(left: SummaryNode, right: SummaryNode): boolean {
     left.level === right.level &&
     left.children?.[0] === right.children?.[0] &&
     left.children?.[1] === right.children?.[1]
+  );
+}
+
+function stringArray(value: unknown): value is readonly string[] {
+  return Array.isArray(value) && value.every((item) => typeof item === "string");
+}
+
+function validViewScalars(value: Record<string, unknown>): boolean {
+  return (
+    value.version === 1 &&
+    typeof value.model === "string" &&
+    typeof value.timestamp === "number" &&
+    Number.isFinite(value.timestamp) &&
+    typeof value.consumedSteps === "number" &&
+    Number.isSafeInteger(value.consumedSteps) &&
+    typeof value.threshold === "number" &&
+    Number.isFinite(value.threshold) &&
+    typeof value.pressure === "boolean" &&
+    typeof value.waiting === "boolean" &&
+    typeof value.awaitingUsage === "boolean" &&
+    typeof value.usageFloor === "number" &&
+    Number.isSafeInteger(value.usageFloor) &&
+    typeof value.reminderAnchor === "number" &&
+    Number.isSafeInteger(value.reminderAnchor) &&
+    typeof value.operations === "number" &&
+    Number.isSafeInteger(value.operations) &&
+    (value.rebuiltBy === 'initial' ||
+      value.rebuiltBy === 'model' ||
+      value.rebuiltBy === 'resume' ||
+      value.rebuiltBy === 'threshold' ||
+      value.rebuiltBy === 'compression' ||
+      value.rebuiltBy === 'manual')
   );
 }
 
@@ -557,7 +573,12 @@ export class Store {
   }
 
   #encodeView(view: ViewCheckpoint): { body: string; content: string | null; contentHash: string | null } {
-    const content = JSON.stringify({ visible: view.visible, reminders: view.reminders });
+    const content = JSON.stringify({
+      visible: view.visible,
+      reminders: view.reminders,
+      displayed: view.displayed,
+      protectedUsers: view.protectedUsers,
+    });
     if (content.length <= INLINE_VIEW_LIMIT) {
       return { body: JSON.stringify(view), content: null, contentHash: null };
     }
@@ -592,12 +613,16 @@ export class Store {
     }
     if (parsed === null || typeof parsed !== "object") return undefined;
     const record = parsed as Record<string, unknown>;
-    if (record.envelope !== 1) {
+    if (record.envelope === undefined) {
+      if (!validViewScalars(record)) return undefined;
       if (!Array.isArray(record.visible) || !Array.isArray(record.reminders)) return undefined;
+      if (!stringArray(record.displayed) || !stringArray(record.protectedUsers)) return undefined;
       return deepFreeze(parsed as ViewCheckpoint);
     }
+    if (record.envelope !== 1) return undefined;
     if (typeof record.content !== "string") return undefined;
     if (record.scalars === null || typeof record.scalars !== "object") return undefined;
+    if (!validViewScalars(record.scalars as Record<string, unknown>)) return undefined;
 
     let selection = this.#internedSelections.get(record.content);
     if (selection === undefined) {
@@ -610,11 +635,19 @@ export class Store {
         return undefined;
       }
       if (contentParsed === null || typeof contentParsed !== "object") return undefined;
-      const contentRecord = contentParsed as { visible?: unknown; reminders?: unknown };
+      const contentRecord = contentParsed as {
+        visible?: unknown;
+        reminders?: unknown;
+        displayed?: unknown;
+        protectedUsers?: unknown;
+      };
       if (!Array.isArray(contentRecord.visible) || !Array.isArray(contentRecord.reminders)) return undefined;
+      if (!stringArray(contentRecord.displayed) || !stringArray(contentRecord.protectedUsers)) return undefined;
       selection = deepFreeze({
         visible: contentRecord.visible,
         reminders: contentRecord.reminders,
+        displayed: contentRecord.displayed,
+        protectedUsers: contentRecord.protectedUsers,
       }) as ViewSelection;
       this.#remember(this.#internedSelections, record.content, selection);
     }
@@ -622,8 +655,7 @@ export class Store {
     const scalars = record.scalars as ViewScalars;
     return deepFreeze({
       ...scalars,
-      visible: selection.visible,
-      reminders: selection.reminders,
+      ...selection,
     }) as ViewCheckpoint;
   }
 
@@ -1146,20 +1178,18 @@ export class Store {
       if (!existed) {
         database.exec("PRAGMA journal_mode = DELETE");
         database.exec(`PRAGMA application_id = ${APPLICATION_ID}`);
+        database.exec(STEP_SCHEMA);
+        database.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
+      } else {
+        const version = (database.query("PRAGMA user_version").get() as { user_version?: number } | null)?.user_version ?? 0;
+        if (version > SCHEMA_VERSION) {
+          throw new Error(`context database schema ${version} is newer than supported ${SCHEMA_VERSION}`);
+        }
+        if (version !== SCHEMA_VERSION) {
+          throw new Error(`context database schema ${version} is not supported; expected ${SCHEMA_VERSION}`);
+        }
+        this.#assertStepSchema(database);
       }
-      const version = (database.query("PRAGMA user_version").get() as { user_version?: number } | null)?.user_version ?? 0;
-      if (version > SCHEMA_VERSION) {
-        throw new Error(`context database schema ${version} is newer than supported ${SCHEMA_VERSION}`);
-      }
-      if (existed && version < SCHEMA_VERSION) {
-        const hasStep = this.#hasTables(database, STEP_TABLES);
-        const hasLegacy = this.#hasTables(database, LEGACY_TABLES);
-        if (hasLegacy || !hasStep) this.#assertLegacySchema(database);
-      }
-      if (existed && version >= SCHEMA_VERSION) this.#assertStepSchema(database);
-      database.exec(STEP_SCHEMA);
-      this.#assertStepSchema(database);
-      if (version !== SCHEMA_VERSION) database.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
       const info = statSync(this.#databasePath);
       identity = { dev: info.dev, ino: info.ino };
     } catch (error) {
@@ -1175,39 +1205,11 @@ export class Store {
     return database;
   }
 
-  #hasTables(database: Database, tables: readonly string[]): boolean {
-    const found = database
-      .query(`SELECT name FROM sqlite_master WHERE type = 'table' AND name IN (${tables.map(() => "?").join(", ")})`)
-      .all(...tables) as { name: string }[];
-    return found.length > 0;
-  }
-
   #missingColumns(database: Database, table: string, required: readonly string[]): string[] {
     const actual = new Set(
       (database.query(`PRAGMA table_info(${table})`).all() as { name: string }[]).map(column => column.name),
     );
     return required.filter(column => !actual.has(column)).map(column => `${table}.${column}`);
-  }
-
-  #assertLegacySchema(database: Database): void {
-    const present = new Set(
-      (database
-        .query(
-          "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('event_ids', 'operations', 'operation_events')",
-        )
-        .all() as { name: string }[]).map(table => table.name),
-    );
-    const missing = LEGACY_TABLES.filter(table => !present.has(table)) as string[];
-    if (missing.length === 0) {
-      for (const [table, required] of Object.entries(LEGACY_COLUMNS)) {
-        missing.push(...this.#missingColumns(database, table, required));
-      }
-    }
-    if (missing.length > 0) {
-      throw new Error(
-        `context database is corrupt at ${this.#databasePath}: missing ${missing.join(", ")}; refusing to rebuild it`,
-      );
-    }
   }
 
   #assertStepSchema(database: Database): void {

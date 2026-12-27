@@ -5,6 +5,7 @@ import {
   decompress,
   renderSummary,
   restore,
+  searchContext,
   type HistoryEvent,
   type Operation,
   type State,
@@ -270,15 +271,26 @@ describe("projection", () => {
       live.push(synthetic, genuine, ...entryMessages([second]));
 
       const projected = project(live, events, state, entries);
+      const body = projectedText(projected);
+      const summaryAt = projected.findIndex(
+        (message) => message.role === "assistant" && summaryText(message).includes("covered turn"),
+      );
+      const genuineAt = projected.indexOf(genuine);
 
+      const syntheticAt = projected.indexOf(synthetic);
       expect(projected).toContain(synthetic);
-      expect(projected).not.toContain(genuine);
-      expect(projectedText(projected)).toContain("covered turn");
-      expect(projectedText(projected).split("same words").length - 1).toBe(1);
+      expect(projected).toContain(genuine);
+      expect(body).toContain("covered turn");
+      expect(body.split("same words").length - 1).toBe(2);
+      expect(syntheticAt).toBeGreaterThan(-1);
+      expect(genuineAt).toBeGreaterThan(syntheticAt);
+      expect(genuineAt).toBeLessThan(summaryAt);
+      expect(body).not.toContain("first");
+      expect(body).not.toContain("second");
     }
   });
 
-  test("drops an explicit journaled date/cwd control covered by a parent", () => {
+  test("drops a journaled date control but keeps the first user's words", () => {
     const first = assistantEntry([textBlock("first")]);
     const user = userEntry("hello");
     const second = assistantEntry([textBlock("second")]);
@@ -311,11 +323,135 @@ describe("projection", () => {
     const projected = project(live, events, state, entries);
     const body = projectedText(projected);
 
+    const summaryAt = body.indexOf("covered turn");
     expect(body).toContain("covered turn");
     expect(body).not.toContain("date reminder");
-    expect(body).not.toContain("hello");
+    expect(body).toContain("hello");
+    expect(body.split("hello").length - 1).toBe(1);
+    expect(body.indexOf("hello")).toBeLessThan(summaryAt);
     expect(body).not.toContain("first");
     expect(body).not.toContain("second");
+  });
+
+  test("keeps the first and latest ten users but hides an older user under one parent", () => {
+    const users: ReturnType<typeof userEntry>[] = [];
+    const entries: SessionEntry[] = [];
+    for (let index = 0; index < 12; index += 1) {
+      const user = userEntry(`USER_${index}_MARK`);
+      users.push(user);
+      entries.push(user, assistantEntry([textBlock(`ANSWER_${index}_MARK`)]));
+    }
+    const events = history(chain(entries));
+    const node: SummaryNode = {
+      id: "n0-11",
+      start: 0,
+      end: 11,
+      level: 2,
+      summary: "covered every turn",
+    };
+    const state = restore(events, []);
+    state.visible = [node];
+
+    const projected = project(entryMessages(entries), events, state, entries);
+    const body = projectedText(projected);
+    const summaryAt = body.indexOf("covered every turn");
+
+    expect(summaryAt).toBeGreaterThan(-1);
+    expect(body.split("covered every turn").length - 1).toBe(1);
+    expect(body).toContain("USER_0_MARK");
+    expect(body).not.toContain("USER_1_MARK");
+    for (let index = 2; index < 12; index += 1) {
+      expect(body.split(`USER_${index}_MARK`).length - 1).toBe(1);
+      expect(body.indexOf(`USER_${index}_MARK`)).toBeLessThan(summaryAt);
+    }
+    for (let index = 0; index < 12; index += 1) {
+      expect(body).not.toContain(`ANSWER_${index}_MARK`);
+    }
+    expect(projected.filter((message) => message.role === "user")).toHaveLength(11);
+  });
+
+  test("hides a leading gap for L2 and above but leaves it raw for L1", () => {
+    const build = () => {
+      const firstUser = userEntry("FIRST_USER_MARK");
+      const first = assistantEntry([textBlock("FIRST_REPLY_MARK")]);
+      const secondUser = userEntry("SECOND_USER_MARK");
+      const second = assistantEntry([textBlock("SECOND_REPLY_MARK")]);
+      const leadUser = userEntry("LEAD_GAP_USER_MARK");
+      const leadHarness = messageEntry({
+        role: "developer",
+        content: "LEAD_GAP_HARNESS_MARK",
+        timestamp: 1,
+      });
+      const third = assistantEntry([textBlock("THIRD_REPLY_MARK")]);
+      const innerUser = userEntry("INNER_GAP_USER_MARK");
+      const fourth = assistantEntry([textBlock("FOURTH_REPLY_MARK")]);
+      const entries = chain([
+        firstUser,
+        first,
+        secondUser,
+        second,
+        leadUser,
+        leadHarness,
+        third,
+        innerUser,
+        fourth,
+      ]);
+      return { entries, events: history(entries) };
+    };
+
+    for (const level of [1, 2, 3]) {
+      const { entries, events } = build();
+      const state = restore(events, []);
+      state.protectedUsers = [];
+      state.nodes.set("n2", { id: "n2", start: 2, end: 2, level: 1, summary: "leaf two" });
+      state.nodes.set("n3", { id: "n3", start: 3, end: 3, level: 1, summary: "leaf three" });
+      const node: SummaryNode = {
+        id: "n2-3",
+        start: 2,
+        end: 3,
+        level,
+        summary: "merged leaves",
+        ...(level >= 2 ? { children: ["n2", "n3"] } : {}),
+      };
+      state.visible = [node];
+
+      const body = projectedText(project(entryMessages(entries), events, state, entries));
+
+      expect(body).toContain("FIRST_USER_MARK");
+      expect(body).toContain("SECOND_USER_MARK");
+      expect(body).toContain("FIRST_REPLY_MARK");
+      expect(body).toContain("SECOND_REPLY_MARK");
+      expect(body).toContain("merged leaves");
+      expect(body).not.toContain("THIRD_REPLY_MARK");
+      expect(body).not.toContain("FOURTH_REPLY_MARK");
+      expect(body).not.toContain("INNER_GAP_USER_MARK");
+      if (level === 1) {
+        expect(body).toContain("LEAD_GAP_USER_MARK");
+        expect(body).toContain("LEAD_GAP_HARNESS_MARK");
+      } else {
+        expect(body).not.toContain("LEAD_GAP_USER_MARK");
+        expect(body).not.toContain("LEAD_GAP_HARNESS_MARK");
+      }
+    }
+  });
+
+  test("keeps the first genuine user when the protected list is stale", () => {
+    const firstUser = userEntry("first request");
+    const reply = assistantEntry([textBlock("first reply")]);
+    const entries = chain([firstUser, reply]);
+    const events = history(entries);
+    const state = restore(events, [leaf(reply.id, "call_0", "n0", 0, 0, "covered reply")]);
+    state.protectedUsers = [];
+    state.visible = [state.nodes.get("n0")!];
+
+    const projected = project(entryMessages(entries), events, state, entries);
+    const body = projectedText(projected);
+
+    expect(body).toContain("first request");
+    expect(body).toContain("covered reply");
+    expect(searchContext(state, events, "first request")).toBe(prompts.noResults);
+    expect(decompress(state, events, "n0")).not.toContain("first request");
+    expect(decompress(state, events, "g0")).toContain("first request");
   });
 
   test("does not leak covered parallel results beside the summary", () => {
@@ -340,6 +476,44 @@ describe("projection", () => {
     expect(body).not.toContain("a body");
     expect(body).not.toContain("b body");
     expect(body).not.toContain("<step-end");
+  });
+
+  test("puts a summary before a new user after a partially live final covered step", () => {
+    const first = userEntry("begin");
+    const firstReply = assistantEntry([textBlock("first done")]);
+    const final = assistantEntry([
+      textBlock("working"),
+      toolCall("call_late", "read", { path: "late.txt" }),
+    ]);
+    const late = toolEntry("call_late", "read", "late");
+    const entries = chain([first, firstReply, final, late]);
+    const operation: Operation = {
+      anchor: final.id,
+      callId: "call_0",
+      node: { id: "n0-1", start: 0, end: 1, level: 2, summary: "covered work" },
+    };
+    const node = operation.node;
+    const newUser = userEntry("brand new request");
+
+    const projected = projectEntries(
+      entries,
+      [operation],
+      [node],
+      [first.message, firstReply.message, final.message, newUser.message],
+    ).messages;
+    const summaryAt = projected.findIndex(
+      (message) => message.role === "assistant" && summaryText(message).includes("covered work"),
+    );
+    const newAt = projected.findIndex(
+      (message) => message.role === "user" && summaryText(message) === "brand new request",
+    );
+
+    expect(summaryAt).toBeGreaterThanOrEqual(0);
+    expect(newAt).toBeGreaterThan(summaryAt);
+    expect(projected.at(-1)).toEqual(newUser.message);
+    expect(projectedText(projected)).not.toContain("first done");
+    expect(projectedText(projected)).not.toContain("working");
+    expect(projectedText(projected)).not.toContain("<step-end");
   });
 
   test("a step with pending parallel tools has no marker yet", () => {

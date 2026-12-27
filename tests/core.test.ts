@@ -3,8 +3,10 @@ import { Tokenizer } from "@oh-my-pi/pi-agent-core";
 import {
   compressBatch,
   decompress,
+  eventCoverage,
   groupEvents,
   pendingMerges,
+  protectedUsers,
   renderSummary,
   restore,
   searchContext,
@@ -15,6 +17,7 @@ import {
   type State,
   type SummaryNode,
 } from "../src/core.ts";
+import { defaultVisibleSummaries, planCover } from "../src/plan.ts";
 import { prompts } from "../src/prompts.ts";
 
 type Call = { callId: string; source: unknown; summary: unknown; revision?: true };
@@ -104,7 +107,14 @@ function parentOp(
   return {
     anchor,
     callId: `call-${id}-${anchor}`,
-    node: { id, start, end, level, summary, children: [left, right] },
+    node: {
+      id,
+      start,
+      end,
+      level,
+      summary,
+      children: [left, right],
+    },
   };
 }
 
@@ -132,7 +142,16 @@ function merge(
   anchor: string,
   summary = cur,
 ): Operation {
-  const op = parentOp(cur, left, right, start, end, level, summary, anchor);
+  const op = parentOp(
+    cur,
+    left,
+    right,
+    start,
+    end,
+    level,
+    summary,
+    anchor,
+  );
   ops.push(op);
   return op;
 }
@@ -153,6 +172,7 @@ function run(
   anchor: string,
   calls: Call[],
   save?: (op: Operation) => void,
+  prepare?: (state: State) => void,
 ): { results: Results; added: Operation[]; next: State } {
   const added: Operation[] = [];
   const persist =
@@ -160,7 +180,9 @@ function run(
     ((op: Operation): void => {
       added.push(op);
     });
-  const results = compressBatch(restore(events, ops), events, anchor, calls, persist, tokenizer);
+  const state = restore(events, ops);
+  prepare?.(state);
+  const results = compressBatch(state, events, anchor, calls, persist, tokenizer);
   return { results, added, next: restore(events, [...ops, ...added]) };
 }
 
@@ -178,7 +200,14 @@ function seededLeaves(
 }
 
 function labelsIn(text: string): string[] {
-  return [...text.matchAll(/^(s\d+|g\d+|n[\d-]+):/gm)].map(match => match[1]!);
+  return [...text.matchAll(/^(s\d+|g\d+|n[\d-]+)(?= \[)/gm)].map(match => match[1]!);
+}
+
+/** The part of a rendered hit after `id [source]: `. */
+function excerptIn(line: string): string {
+  const match = /^[^ ]+ \[[^\]]*\]: (.*)$/.exec(line);
+  if (match === null) throw new Error(`missing hit prefix in ${line}`);
+  return match[1]!;
 }
 
 /** The frozen summaries a checkpoint would display for these node ids. */
@@ -601,7 +630,7 @@ describe("compressBatch merges", () => {
     expect(restore(events, ops).nodes.size).toBe(4);
   });
 
-  test("creates leaves, parents and the grandparent in one response", () => {
+  test("creates eager L2 parents but rejects an unrequested grandparent", () => {
     const { events, ops } = seededLeaves(4);
     const calls: Call[] = [
       { callId: "a", source: ["n0", "n1"], summary: "zero-one" },
@@ -611,35 +640,24 @@ describe("compressBatch merges", () => {
     const { results, added, next } = run(ops, events, rid(25), calls);
     expect(nodeOf(results.get("a")).id).toBe("n0-1");
     expect(nodeOf(results.get("b")).id).toBe("n2-3");
-    expect(nodeOf(results.get("root"))).toEqual({
-      id: "n0-3",
-      start: 0,
-      end: 19,
-      level: 3,
-      summary: "everything",
-      children: ["n0-1", "n2-3"],
-    });
-    expect(added.map(op => op.node.id)).toEqual(["n0-1", "n2-3", "n0-3"]);
-    expect(next.nodes.size).toBe(7);
+    expect(errorOf(results.get("root"))).toContain(prompts.errors.notNeeded);
+    expect(added.map(op => op.node.id)).toEqual(["n0-1", "n2-3"]);
+    expect(next.nodes.size).toBe(6);
     expect(pendingMerges(next)).toEqual([]);
   });
 
-  test("creates a parent listed before its children in the same response", () => {
-    const { events, ops } = seededLeaves(4);
+  test("creates an L2 listed before the leaves it needs in the same response", () => {
+    const events = timeline(40);
     const calls: Call[] = [
-      { callId: "root", source: ["n0-1", "n2-3"], summary: "everything" },
-      { callId: "right", source: ["n2", "n3"], summary: "right" },
-      { callId: "left", source: ["n0", "n1"], summary: "left" },
+      { callId: "pair", source: ["n0", "n1"], summary: "zero-one" },
+      { callId: "right", source: "s5-9", summary: "one" },
+      { callId: "left", source: "s0-4", summary: "zero" },
     ];
-    const { results, added, next } = run(ops, events, rid(25), calls);
-    expect(nodeOf(results.get("left")).id).toBe("n0-1");
-    expect(nodeOf(results.get("right")).id).toBe("n2-3");
-    expect(nodeOf(results.get("root")).id).toBe("n0-3");
-    expect(next.nodes.get("n0-3")?.children).toEqual(["n0-1", "n2-3"]);
-    const ids = added.map(op => op.node.id);
-    expect(ids[ids.length - 1]).toBe("n0-3");
-    expect(ids.slice(0, 2).sort()).toEqual(["n0-1", "n2-3"]);
-    expect(pendingMerges(next)).toEqual([]);
+    const { results, added } = run([], events, rid(15), calls);
+    expect(nodeOf(results.get("left")).id).toBe("n0");
+    expect(nodeOf(results.get("right")).id).toBe("n1");
+    expect(nodeOf(results.get("pair")).id).toBe("n0-1");
+    expect(added.map(op => op.node.id)).toEqual(["n0", "n1", "n0-1"]);
   });
 
   test("reports an unsatisfied dependency without losing its sibling success", () => {
@@ -657,28 +675,37 @@ describe("compressBatch merges", () => {
     expect(added.map(op => op.node.id)).toEqual(["n0-1"]);
   });
 
-  test("uses a parent created earlier in the same response for its own parent", () => {
-    const { events, ops } = seededLeaves(8);
-    const { results, added } = run(ops, events, rid(45), [
-      { callId: "l", source: ["n0", "n1"], summary: "n01" },
-      { callId: "r", source: ["n2", "n3"], summary: "n23" },
-      { callId: "lr", source: ["n0-1", "n2-3"], summary: "n03" },
-      { callId: "rr", source: ["n4", "n5"], summary: "n45" },
-      { callId: "rrr", source: ["n6", "n7"], summary: "n67" },
-      { callId: "right-root", source: ["n4-5", "n6-7"], summary: "n47" },
-      { callId: "root", source: ["n0-3", "n4-7"], summary: "n07" },
-    ]);
-    expect(nodeOf(results.get("root")).id).toBe("n0-7");
-    expect(added.map(op => op.node.id)).toEqual([
-      "n0-1",
-      "n2-3",
-      "n0-3",
-      "n4-5",
-      "n6-7",
-      "n4-7",
-      "n0-7",
-    ]);
-    expect(pendingMerges(restore(events, [...ops, ...added]))).toEqual([]);
+  test("creates an L3 only once both L2 children are displayed", () => {
+    const events = timeline(40);
+    const ops: Operation[] = [];
+    leaf(ops, "n0", 0, 4, rid(5), "zero");
+    leaf(ops, "n1", 5, 9, rid(10), "one");
+    leaf(ops, "n2", 10, 14, rid(15), "two");
+    leaf(ops, "n3", 15, 19, rid(20), "three");
+    merge(ops, "n0-1", "n0", "n1", 0, 9, 2, rid(11), "zero-one");
+    merge(ops, "n2-3", "n2", "n3", 10, 19, 2, rid(21), "two-three");
+    const calls: Call[] = [{ callId: "root", source: ["n0-1", "n2-3"], summary: "all" }];
+
+    const hidden = run(ops, events, rid(25), calls, undefined, state => {
+      state.visible = viewOf(state, "n0", "n1", "n2", "n3");
+      state.visibleBudget = 1;
+    });
+    expect(errorOf(hidden.results.get("root"))).toContain(prompts.errors.notNeeded);
+    expect(hidden.added).toHaveLength(0);
+
+    const shown = run(ops, events, rid(25), calls, undefined, state => {
+      state.visible = viewOf(state, "n0-1", "n2-3");
+      state.visibleBudget = 1;
+    });
+    expect(nodeOf(shown.results.get("root"))).toEqual({
+      id: "n0-3",
+      start: 0,
+      end: 19,
+      level: 3,
+      summary: "all",
+      children: ["n0-1", "n2-3"],
+    });
+    expect(shown.added.map(op => op.node.id)).toEqual(["n0-3"]);
   });
 
   test("rejects creating a summary that already exists", () => {
@@ -711,19 +738,58 @@ describe("compressBatch merges", () => {
     });
     expect(next.nextLeaf).toBe(8);
   });
+
+  test("lets an earlier leaf call make a higher merge necessary in the same batch", () => {
+    const events = timeline(40);
+    const ops: Operation[] = [];
+    leaf(ops, "n0", 0, 4, rid(5));
+    leaf(ops, "n1", 5, 9, rid(10));
+    leaf(ops, "n2", 10, 14, rid(15));
+    leaf(ops, "n3", 15, 19, rid(20));
+    merge(ops, "n0-1", "n0", "n1", 0, 9, 2, rid(10));
+    merge(ops, "n2-3", "n2", "n3", 10, 19, 2, rid(20));
+    const prepare = (state: State): void => {
+      state.visible = viewOf(state, "n0-1", "n2-3");
+      state.visibleBudget = 2;
+    };
+    const alone = run(
+      ops,
+      events,
+      rid(30),
+      [{ callId: "root", source: ["n0-1", "n2-3"], summary: "all" }],
+      undefined,
+      prepare,
+    );
+    expect(errorOf(alone.results.get("root"))).toContain(prompts.errors.notNeeded);
+
+    const { results, added } = run(
+      ops,
+      events,
+      rid(30),
+      [
+        { callId: "leaf", source: "s20-24", summary: "four" },
+        { callId: "root", source: ["n0-1", "n2-3"], summary: "all" },
+      ],
+      undefined,
+      prepare,
+    );
+    expect(nodeOf(results.get("leaf")).id).toBe("n4");
+    expect(nodeOf(results.get("root")).id).toBe("n0-3");
+    expect(added.map(op => op.node.id)).toEqual(["n4", "n0-3"]);
+  });
+
 });
 
 describe("pendingMerges", () => {
-  test("lists the whole dependency path from the current leaves to the root", () => {
+  test("lists only the aligned L2 pairs that are missing", () => {
     const { state } = seededLeaves(4);
     expect(pendingMerges(state)).toEqual([
       ["n0", "n1", "n0-1"],
       ["n2", "n3", "n2-3"],
-      ["n0-1", "n2-3", "n0-3"],
     ]);
   });
 
-  test("includes future parents that depend on existing summaries", () => {
+  test("includes future L2 parents but no L3 before its children are displayed", () => {
     const events = timeline(40);
     const ops: Operation[] = [];
     leaf(ops, "n0", 0, 4, rid(5));
@@ -731,8 +797,17 @@ describe("pendingMerges", () => {
     leaf(ops, "n2", 10, 14, rid(15));
     leaf(ops, "n3", 15, 19, rid(20));
     merge(ops, "n0-1", "n0", "n1", 0, 9, 2, rid(11));
-    expect(pendingMerges(restore(events, ops))).toEqual([
-      ["n2", "n3", "n2-3"],
+    const state = restore(events, ops);
+    expect(pendingMerges(state)).toEqual([["n2", "n3", "n2-3"]]);
+
+    state.visibleBudget = 1;
+    expect(pendingMerges(state)).toEqual([["n2", "n3", "n2-3"]]);
+
+    merge(ops, "n2-3", "n2", "n3", 10, 19, 2, rid(21));
+    const both = restore(events, ops);
+    both.visibleBudget = 1;
+    both.visible = viewOf(both, "n0-1", "n2-3");
+    expect(pendingMerges(both)).toEqual([
       ["n0-1", "n2-3", "n0-3"],
     ]);
   });
@@ -759,8 +834,103 @@ describe("pendingMerges", () => {
     expect(pending).toEqual([
       ["n0", "n1", "n0-1"],
       ["n2", "n3", "n2-3"],
+    ]);
+  });
+});
+
+describe("planCover", () => {
+  function fourLeavesWithParents(): { events: HistoryEvent[]; state: State } {
+    const events = timeline(40);
+    const ops: Operation[] = [];
+    leaf(ops, "n0", 0, 1, rid(2));
+    leaf(ops, "n1", 2, 3, rid(4));
+    leaf(ops, "n2", 4, 5, rid(6));
+    leaf(ops, "n3", 6, 7, rid(8));
+    merge(ops, "n0-1", "n0", "n1", 0, 3, 2, rid(4));
+    merge(ops, "n2-3", "n2", "n3", 4, 7, 2, rid(8));
+    return { events, state: restore(events, ops) };
+  }
+
+  test("keeps written L2 summaries out until both L1 children displayed", () => {
+    const { state } = fourLeavesWithParents();
+    state.visible = viewOf(state, "n0-1", "n2-3");
+    state.displayed = new Set();
+    state.visibleBudget = 1;
+    const plan = planCover(state, 1);
+    expect(plan.visible.map(node => node.id)).toEqual(["n0", "n1", "n2", "n3"]);
+    expect(plan.pending).toEqual([]);
+  });
+
+  test("uses L2 summaries once their L1 children are displayed, but waits for L3", () => {
+    const { state } = fourLeavesWithParents();
+    state.visible = viewOf(state, "n0", "n1", "n2", "n3");
+    state.visibleBudget = 1;
+    const plan = planCover(state, 1);
+    expect(plan.visible.map(node => node.id)).toEqual(["n0-1", "n2-3"]);
+    expect(plan.pending).toEqual([]);
+  });
+
+  test("offers L3 only after both L2 summaries are displayed", () => {
+    const { state } = fourLeavesWithParents();
+    state.visible = viewOf(state, "n0-1", "n2-3");
+    state.visibleBudget = 1;
+    expect(planCover(state, 1).pending).toEqual([
       ["n0-1", "n2-3", "n0-3"],
     ]);
+
+    state.displayed = new Set(["n0-1", "n2-3"]);
+    expect(planCover(state, 1).pending).toEqual([
+      ["n0-1", "n2-3", "n0-3"],
+    ]);
+  });
+
+  test("defaults displayed to the current visible ids", () => {
+    const { state } = fourLeavesWithParents();
+    state.visible = viewOf(state, "n0-1", "n2-3");
+    state.visibleBudget = 1;
+    expect(state.displayed).toBeUndefined();
+    expect(planCover(state, 1).visible.map(node => node.id)).toEqual(["n0-1", "n2-3"]);
+  });
+
+  test("leaves room for new leaves and reports the missing L2 pairs", () => {
+    const events = timeline(200);
+    const ops: Operation[] = [];
+    for (let index = 0; index < 12; index += 1) leaf(ops, `n${index}`, index, index, rid(index + 1));
+    for (let start = 0; start < 8; start += 2) {
+      merge(ops, `n${start}-${start + 1}`, `n${start}`, `n${start + 1}`, start, start + 1, 2, rid(start + 2));
+    }
+    const state = restore(events, ops);
+    state.visible = viewOf(state, "n0", "n1", "n2", "n3", "n4", "n5", "n6", "n7");
+    const plan = planCover(state, 8);
+    expect(plan.visible.map(node => node.id)).toEqual([
+      "n0-1", "n2-3", "n4-5", "n6-7", "n8", "n9", "n10", "n11",
+    ]);
+    expect(plan.pending).toEqual([
+      ["n8", "n9", "n8-9"],
+      ["n10", "n11", "n10-11"],
+    ]);
+  });
+
+  test("temporarily exceeds the soft budget for 96 displayed leaves plus one", () => {
+    const events = timeline(200);
+    const ops: Operation[] = [];
+    for (let index = 0; index < 145; index += 1) leaf(ops, `n${index}`, index, index, rid(index + 1));
+    for (let start = 0; start < 96; start += 2) {
+      merge(ops, `n${start}-${start + 1}`, `n${start}`, `n${start + 1}`, start, start + 1, 2, rid(start + 2));
+    }
+    const state = restore(events, ops);
+    state.visible = viewOf(state, ...Array.from({ length: 96 }, (_, index) => `n${index}`));
+    const plan = planCover(state, defaultVisibleSummaries);
+    expect(plan.visible).toHaveLength(97);
+    expect(plan.visible.slice(0, 48).map(node => node.id)).toEqual(
+      Array.from({ length: 48 }, (_, index) => `n${index * 2}-${index * 2 + 1}`),
+    );
+    expect(plan.visible.slice(48).map(node => node.id)).toEqual(
+      Array.from({ length: 49 }, (_, index) => `n${96 + index}`),
+    );
+    expect(plan.pending).toHaveLength(24);
+    expect(plan.pending[0]).toEqual(["n96", "n97", "n96-97"]);
+    expect(plan.pending.at(-1)).toEqual(["n142", "n143", "n142-143"]);
   });
 });
 
@@ -789,7 +959,7 @@ describe("same-response reports", () => {
     for (const [, , parent] of remaining) expect(report).toContain(parent);
   });
 
-  test("keeps a failed merge and its ancestors in the remaining path", () => {
+  test("lists only the pairs the next rebuild can still use after a failure", () => {
     const { events, ops } = seededLeaves(8);
     const { results } = run(ops, events, rid(45), [
       { callId: "left", source: ["n0", "n1"], summary: "n01" },
@@ -799,8 +969,10 @@ describe("same-response reports", () => {
     ]);
     const last = results.get("reversed")!;
     expect(errorOf(last).length).toBeGreaterThan(0);
-    expect(last.report).toContain("n4-7");
-    expect(last.report).toContain("n0-7");
+    expect(last.report).toContain("n2, n3");
+    expect(last.report).toContain("n2-3");
+    expect(last.report).not.toContain("n0-7");
+    expect(last.report).not.toContain("n4-7");
   });
 
   test("still reports on the last result when that call failed", () => {
@@ -814,7 +986,7 @@ describe("same-response reports", () => {
     expect(results.get("failed")!.report).toBeDefined();
   });
 
-  test("lists the actual merge path after a leaf is created", () => {
+  test("lists the remaining L2 pair after a leaf is created", () => {
     const events = timeline(30);
     const ops: Operation[] = [];
     leaf(ops, "n0", 0, 4, rid(5));
@@ -927,6 +1099,254 @@ describe("revision", () => {
   });
 });
 
+describe("eventCoverage and leading gaps", () => {
+  function twelveUsers(): { events: HistoryEvent[]; ops: Operation[] } {
+    const records: RecordInput[] = [
+      harnessRecord("h0", "session preamble", "developer"),
+      userRecord("u0", "user message 0", "user"),
+      ...stepRecords(0),
+      userRecord("u1", "user message 1", "user"),
+      ...stepRecords(1),
+      userRecord("u2", "user message 2", "user"),
+      ...stepRecords(2),
+      userRecord("u3", "user message 3", "user"),
+      ...stepRecords(3),
+    ];
+    for (let index = 4; index < 12; index += 1) {
+      records.push(userRecord(`u${index}`, `user message ${index}`, "user"));
+      records.push(...stepRecords(index));
+    }
+    const events = groupEvents(records);
+    const ops: Operation[] = [];
+    leaf(ops, "n0", 0, 0, rid(1), "zero summary");
+    leaf(ops, "n1", 1, 1, rid(2), "one summary");
+    leaf(ops, "n2", 2, 2, rid(3), "two summary");
+    leaf(ops, "n3", 3, 3, rid(4), "three summary");
+    merge(ops, "n0-1", "n0", "n1", 0, 1, 2, rid(2), "left pair");
+    merge(ops, "n2-3", "n2", "n3", 2, 3, 2, rid(4), "right pair");
+    return { events, ops };
+  }
+
+  test("protects the first and latest ten user messages", () => {
+    const records: RecordInput[] = [];
+    for (let index = 0; index < 12; index += 1) {
+      records.push(userRecord(`u${index}`, `message ${index}`, "user"));
+      records.push(...stepRecords(index));
+    }
+    const events = groupEvents(records);
+    expect(protectedUsers(events)).toEqual([
+      "u0", "u2", "u3", "u4", "u5", "u6", "u7", "u8", "u9", "u10", "u11",
+    ]);
+    expect(protectedUsers(timeline(4))).toEqual([]);
+
+    const eight: RecordInput[] = [];
+    for (let index = 0; index < 8; index += 1) {
+      eight.push(userRecord(`u${index}`, `message ${index}`, "user"));
+      eight.push(...stepRecords(index));
+    }
+    expect(protectedUsers(groupEvents(eight))).toEqual([
+      "u0", "u1", "u2", "u3", "u4", "u5", "u6", "u7",
+    ]);
+  });
+
+  test("hides an L2 leading gap except for protected users", () => {
+    const { events, ops } = twelveUsers();
+    const state = restore(events, ops);
+    state.visible = viewOf(state, "n0-1", "n2-3");
+    const coverage = eventCoverage(events, state);
+    const indexOf = (id: string): number => events.findIndex(event => event.ids[0] === id);
+
+    expect(coverage[indexOf("h0")]?.id).toBe("n0-1");
+    expect(coverage[indexOf("u0")]).toBeUndefined();
+    expect(coverage[indexOf("u1")]?.id).toBe("n0-1");
+    expect(coverage[indexOf("u2")]).toBeUndefined();
+    expect(coverage[indexOf("u3")]).toBeUndefined();
+    expect(coverage[indexOf(rid(2))]?.id).toBe("n2-3");
+    expect(coverage[indexOf("u4")]).toBeUndefined();
+    for (const id of protectedUsers(events)) {
+      expect(coverage[indexOf(id)]).toBeUndefined();
+    }
+
+    expect(labelsIn(searchContext(state, events, "session preamble"))).toEqual(["g0"]);
+    expect(labelsIn(searchContext(state, events, "user message 1"))).toEqual(["g1"]);
+    for (const hidden of ["user message 0", "user message 2", "user message 3", "user message 4"]) {
+      expect(searchContext(state, events, hidden)).toBe(prompts.noResults);
+    }
+    expect(labelsIn(searchContext(state, events, body(2)))).toEqual(["s2"]);
+  });
+
+  test("leaves an L1 leading gap in the raw history", () => {
+    const records: RecordInput[] = [
+      harnessRecord("h0", "leading note", "developer"),
+      userRecord("u0", "first request", "user"),
+      ...stepRecords(0),
+      ...stepRecords(1),
+      ...stepRecords(2),
+    ];
+    const events = groupEvents(records);
+    const ops: Operation[] = [];
+    leaf(ops, "n0", 0, 1, rid(2), "leaf summary");
+    const state = restore(events, ops);
+    state.visible = viewOf(state, "n0");
+    const coverage = eventCoverage(events, state);
+    const note = events.findIndex(event => event.ids[0] === "h0");
+    const user = events.findIndex(event => event.ids[0] === "u0");
+    expect(coverage[note]).toBeUndefined();
+    expect(coverage[user]).toBeUndefined();
+    expect(searchContext(state, events, "leading note")).toBe(prompts.noResults);
+    expect(decompress(state, events, "n0")).not.toContain("leading note");
+    expect(decompress(state, events, "g0")).toContain("leading note");
+  });
+
+  test("always keeps the first genuine user visible", () => {
+    const records: RecordInput[] = [
+      userRecord("u0", "first request", "user"),
+      ...stepRecords(0),
+      ...stepRecords(1),
+      ...stepRecords(2),
+      ...stepRecords(3),
+      ...stepRecords(4),
+    ];
+    const events = groupEvents(records);
+    const ops: Operation[] = [];
+    leaf(ops, "n0", 0, 1, rid(2), "zero summary");
+    leaf(ops, "n1", 2, 3, rid(4), "one summary");
+    merge(ops, "n0-1", "n0", "n1", 0, 3, 2, rid(4), "pair summary");
+    const state = restore(events, ops);
+    state.protectedUsers = [];
+    state.visible = viewOf(state, "n0-1");
+    const user = events.findIndex(event => event.ids[0] === "u0");
+    expect(eventCoverage(events, state)[user]).toBeUndefined();
+    expect(searchContext(state, events, "first request")).toBe(prompts.noResults);
+    expect(decompress(state, events, "n0-1")).not.toContain("first request");
+    expect(decompress(state, events, "g0")).toContain("first request");
+  });
+
+  test("handles a g7 user once across s0-3 and s4-6", () => {
+    const records: RecordInput[] = [];
+    for (let index = 0; index < 12; index += 1) {
+      if (index === 7) records.push(userRecord("u0", "one request", "user"));
+      records.push(...stepRecords(index));
+    }
+    const events = groupEvents(records);
+    const ops: Operation[] = [];
+    leaf(ops, "n0", 0, 3, rid(4), "zero three");
+    leaf(ops, "n1", 4, 6, rid(7), "four six");
+    leaf(ops, "n2", 7, 8, rid(9), "seven eight");
+    leaf(ops, "n3", 9, 10, rid(11), "nine ten");
+    merge(ops, "n0-1", "n0", "n1", 0, 6, 2, rid(7), "left pair");
+    merge(ops, "n2-3", "n2", "n3", 7, 10, 2, rid(11), "right pair");
+    const state = restore(events, ops);
+    state.visible = viewOf(state, "n0-1", "n2-3");
+    const userIndex = events.findIndex(event => event.ids[0] === "u0");
+    expect(events[userIndex]!.step).toBe(7);
+    expect(eventCoverage(events, state)[userIndex]).toBeUndefined();
+    expect(searchContext(state, events, "one request")).toBe(prompts.noResults);
+    expect(decompress(state, events, "n2-3")).not.toContain("one request");
+    expect(decompress(state, events, "g7")).toContain("one request");
+  });
+
+  test("restores an L2 leading gap but excludes the first user message", () => {
+    const { events, ops } = twelveUsers();
+    const state = restore(events, ops);
+    state.visible = viewOf(state, "n0-1", "n2-3");
+    const left = decompress(state, events, "n0-1");
+    expect(left).toContain("[developer]\nsession preamble");
+    expect(left).not.toContain("user message 0");
+    expect(left).toContain("user message 1");
+    expect(left.indexOf("session preamble")).toBeLessThan(left.indexOf("zero summary"));
+    expect(left.indexOf("zero summary")).toBeLessThan(left.indexOf("user message 1"));
+    expect(left.indexOf("user message 1")).toBeLessThan(left.indexOf("one summary"));
+
+    const right = decompress(state, events, "n2-3");
+    expect(right.indexOf("user message 2")).toBeLessThan(right.indexOf("two summary"));
+    expect(right.indexOf("two summary")).toBeLessThan(right.indexOf("user message 3"));
+    expect(right.indexOf("user message 3")).toBeLessThan(right.indexOf("three summary"));
+
+    expect(decompress(state, events, "g0")).toContain("user message 0");
+    expect(decompress(state, events, "g1")).toContain("user message 1");
+  });
+
+  test("keeps the first true user out of a later L2 leading gap", () => {
+    const records: RecordInput[] = [];
+    for (let index = 0; index < 8; index += 1) {
+      if (index === 4) records.push(userRecord("u0", "first request", "user"));
+      records.push(...stepRecords(index));
+    }
+    records.push(...stepRecords(8));
+    const events = groupEvents(records);
+    const ops: Operation[] = [];
+    leaf(ops, "n0", 0, 1, rid(2), "zero summary");
+    leaf(ops, "n1", 2, 3, rid(4), "one summary");
+    leaf(ops, "n2", 4, 5, rid(6), "two summary");
+    leaf(ops, "n3", 6, 7, rid(8), "three summary");
+    merge(ops, "n0-1", "n0", "n1", 0, 3, 2, rid(4), "left pair");
+    merge(ops, "n2-3", "n2", "n3", 4, 7, 2, rid(8), "right pair");
+    const state = restore(events, ops);
+    state.visible = viewOf(state, "n0-1", "n2-3");
+    const userIndex = events.findIndex(event => event.ids[0] === "u0");
+    expect(eventCoverage(events, state)[userIndex]).toBeUndefined();
+    expect(decompress(state, events, "n2-3")).not.toContain("first request");
+    expect(decompress(state, events, "g4")).toContain("first request");
+  });
+
+  test("keeps the first true user out of an L2 right boundary", () => {
+    const records: RecordInput[] = [];
+    for (let index = 0; index < 4; index += 1) {
+      if (index === 2) records.push(userRecord("u0", "first request", "user"));
+      records.push(...stepRecords(index));
+    }
+    records.push(...stepRecords(4));
+    const events = groupEvents(records);
+    const ops: Operation[] = [];
+    leaf(ops, "n0", 0, 1, rid(2), "zero summary");
+    leaf(ops, "n1", 2, 3, rid(4), "one summary");
+    merge(ops, "n0-1", "n0", "n1", 0, 3, 2, rid(4), "parent summary");
+    const state = restore(events, ops);
+    state.visible = viewOf(state, "n0-1");
+    const text = decompress(state, events, "n0-1");
+    expect(text).not.toContain("first request");
+    expect(text).toContain("zero summary");
+    expect(text).toContain("one summary");
+    expect(decompress(state, events, "g2")).toContain("first request");
+  });
+
+  test("lets a new higher parent restore only its two direct child summaries", () => {
+    const records: RecordInput[] = [
+      harnessRecord("h0", "session preamble", "developer"),
+      userRecord("u0", "first request", "user"),
+      ...stepRecords(0),
+      ...stepRecords(1),
+      ...stepRecords(2),
+      ...stepRecords(3),
+      userRecord("u4", "later request", "user"),
+      ...stepRecords(4),
+      ...stepRecords(5),
+      ...stepRecords(6),
+      ...stepRecords(7),
+      ...stepRecords(8),
+    ];
+    const events = groupEvents(records);
+    const ops: Operation[] = [];
+    leaf(ops, "n0", 0, 1, rid(2), "zero summary");
+    leaf(ops, "n1", 2, 3, rid(4), "one summary");
+    leaf(ops, "n2", 4, 5, rid(6), "two summary");
+    leaf(ops, "n3", 6, 7, rid(8), "three summary");
+    merge(ops, "n0-1", "n0", "n1", 0, 3, 2, rid(4), "left pair");
+    merge(ops, "n2-3", "n2", "n3", 4, 7, 2, rid(8), "right pair");
+    merge(ops, "n0-3", "n0-1", "n2-3", 0, 7, 3, rid(8), "higher");
+    const state = restore(events, ops);
+    state.visible = viewOf(state, "n0-3");
+    const text = decompress(state, events, "n0-3");
+    expect(text).not.toContain("session preamble");
+    expect(text).not.toContain("first request");
+    expect(text).not.toContain("later request");
+    expect(text).toContain("left pair");
+    expect(text).toContain("right pair");
+    expect(text.indexOf("left pair")).toBeLessThan(text.indexOf("right pair"));
+  });
+});
+
 describe("decompress", () => {
   test("returns a leaf's original steps in order", () => {
     const events = timeline(20);
@@ -943,7 +1363,7 @@ describe("decompress", () => {
   });
 
   test("returns a parent's child summaries with the user message between them", () => {
-    const records: RecordInput[] = [];
+    const records: RecordInput[] = [userRecord("ufirst", "original request", "user")];
     for (let index = 0; index < 4; index += 1) {
       records.push(...stepRecords(index));
       if (index === 1) records.push(userRecord("u0", "keep the old endpoint", "user"));
@@ -960,6 +1380,7 @@ describe("decompress", () => {
     expect(text).toContain("zero summary");
     expect(text).toContain("one summary");
     expect(text).toContain("[user]\nkeep the old endpoint");
+    expect(text).not.toContain("original request");
     expect(text.indexOf("zero summary")).toBeLessThan(text.indexOf("keep the old endpoint"));
     expect(text.indexOf("keep the old endpoint")).toBeLessThan(text.indexOf("one summary"));
     expect(text).not.toContain(body(0));
@@ -1054,9 +1475,9 @@ describe("decompress", () => {
     expect(span.indexOf("[developer]")).toBeLessThan(span.indexOf(body(6)));
 
     const hit = searchContext(state, events, "rollout");
-    expect(labelsIn(hit)).toEqual(["g6", "g6"]);
-    expect(hit).toContain("approval");
-    expect(hit).not.toContain("[user]");
+    expect(labelsIn(hit)).toEqual(["g6"]);
+    expect(hit).toBe(prompts.searchHit("g6", "developer", "the rollout must stay reversible"));
+    expect(hit).not.toContain("needs approval");
   });
 
   test("returns the initial gap before the first step", () => {
@@ -1106,6 +1527,105 @@ describe("decompress", () => {
 });
 
 describe("searchContext", () => {
+  test("labels hits with the source of each tool batch slice lazily", () => {
+    const assistant = assistantRecord(rid(0), "assistant body", { calls: ["t0", "t1"] });
+    assistant.search = () => [{ source: "assistant", text: "alpha slice" }];
+    let toolSearches = 0;
+    const first = toolRecord("t0-result", "t0", "first");
+    first.search = () => {
+      toolSearches += 1;
+      return [{ source: "read a.txt:1-2", text: "beta slice" }];
+    };
+    const second = toolRecord("t1-result", "t1", "second");
+    second.search = () => [{ source: "bash", text: "gamma slice" }];
+    const events = groupEvents([assistant, first, second, ...stepRecords(1)]);
+    expect(toolSearches).toBe(0);
+    const ops: Operation[] = [];
+    leaf(ops, "n0", 0, 0, rid(1), "visible");
+    const state = restore(events, ops);
+    state.visible = viewOf(state, "n0");
+
+    expect(searchContext(state, events, "alpha")).toBe(
+      prompts.searchHit("s0", "assistant", "alpha slice"),
+    );
+    expect(searchContext(state, events, "beta")).toBe(
+      prompts.searchHit("s0", "read a.txt:1-2", "beta slice"),
+    );
+    expect(searchContext(state, events, "gamma")).toBe(
+      prompts.searchHit("s0", "bash", "gamma slice"),
+    );
+    expect(toolSearches).toBeGreaterThan(0);
+  });
+
+  test("uses the first matching slice per event and falls back to record roles", () => {
+    const assistant = assistantRecord(rid(0), "assistant fallback", { calls: ["t0"] });
+    assistant.search = () => [
+      { source: "first slice", text: "duplicate marker first" },
+      { source: "second slice", text: "duplicate marker second" },
+    ];
+    const tool = toolRecord("t0-result", "t0", "tool fallback");
+    const records: RecordInput[] = [
+      assistant,
+      tool,
+      userRecord("u0", "user fallback", "user"),
+      harnessRecord("h0", "developer fallback", "developer"),
+      harnessRecord("h1", "other fallback"),
+      ...stepRecords(1, { text: "second step fallback" }),
+      ...stepRecords(2, { text: "third step" }),
+    ];
+    const events = groupEvents(records);
+    const ops: Operation[] = [];
+    leaf(ops, "n0", 0, 1, rid(2), "visible");
+    const state = restore(events, ops);
+    state.visible = viewOf(state, "n0");
+
+    expect(searchContext(state, events, "duplicate marker second")).toBe(
+      prompts.searchHit("s0", "second slice", "duplicate marker second"),
+    );
+    expect(searchContext(state, events, "duplicate marker")).toBe(
+      prompts.searchHit("s0", "first slice", "duplicate marker first"),
+    );
+    expect(searchContext(state, events, "tool fallback")).toBe(
+      prompts.searchHit("s0", "toolResult", "tool fallback"),
+    );
+    expect(searchContext(state, events, "user fallback")).toBe(prompts.noResults);
+    expect(searchContext(state, events, "developer fallback")).toBe(
+      prompts.searchHit("g1", "developer", "developer fallback"),
+    );
+    expect(searchContext(state, events, "other fallback")).toBe(
+      prompts.searchHit("g1", "other", "other fallback"),
+    );
+    expect(searchContext(state, events, "second step fallback")).toBe(
+      prompts.searchHit("s1", "assistant", "second step fallback"),
+    );
+  });
+
+  test("keeps a 200-code-point excerpt independent of the source label", () => {
+    const keyword = "needle";
+    const text = `${"𠮷".repeat(300)}${keyword}${"𠀀".repeat(300)}`;
+    const short = assistantRecord(rid(0), "first");
+    short.search = () => [{ source: "read a", text }];
+    const long = assistantRecord(rid(1), "second");
+    long.search = () => [{ source: "read src/session.ts:120-350", text }];
+    const events = groupEvents([short, long, ...stepRecords(2)]);
+    const ops: Operation[] = [];
+    leaf(ops, "n0", 0, 1, rid(2), "visible");
+    const state = restore(events, ops);
+    state.visible = viewOf(state, "n0");
+
+    const lines = searchContext(state, events, keyword).split("\n");
+    expect(lines).toHaveLength(2);
+    expect(lines[0]!.startsWith("s1 [read src/session.ts:120-350]: ")).toBe(true);
+    expect(lines[1]!.startsWith("s0 [read a]: ")).toBe(true);
+    const shortExcerpt = excerptIn(lines[1]!);
+    const longExcerpt = excerptIn(lines[0]!);
+    expect(shortExcerpt).toBe(longExcerpt);
+    expect(Array.from(shortExcerpt)).toHaveLength(200);
+    expect(shortExcerpt.startsWith("…")).toBe(true);
+    expect(shortExcerpt.endsWith("…")).toBe(true);
+    expect([...shortExcerpt].filter(char => char === "…")).toHaveLength(2);
+  });
+
   test("returns covered step hits from newest to oldest with step labels", () => {
     const records: RecordInput[] = [];
     for (let index = 0; index < 5; index += 1) {
@@ -1285,9 +1805,9 @@ describe("searchContext", () => {
     const records: RecordInput[] = [];
     records.push(userRecord("u0", "boundary zero"));
     for (let index = 0; index <= 2; index += 1) records.push(...stepRecords(index));
-    records.push(userRecord("u1", "inside three"));
+    records.push(harnessRecord("h1", "inside three", "developer"));
     for (let index = 3; index <= 4; index += 1) records.push(...stepRecords(index));
-    records.push(userRecord("u2", "boundary five"));
+    records.push(harnessRecord("h2", "boundary five", "developer"));
     for (let index = 5; index <= 7; index += 1) records.push(...stepRecords(index));
     records.push(harnessRecord("h0", "inside eight", "developer"));
     for (let index = 8; index <= 9; index += 1) records.push(...stepRecords(index));
@@ -1396,11 +1916,12 @@ describe("searchContext", () => {
 
     const output = searchContext(state, events, keyword);
     const line = output.split("\n").find(item => item.includes(keyword))!;
-    expect(line.startsWith("s2: …")).toBe(true);
-    expect(line.endsWith("…")).toBe(true);
-    expect(Array.from(line).length).toBeLessThanOrEqual(240);
-    expect([...line].filter(char => char === "…")).toHaveLength(2);
-    for (const char of [...line]) {
+    expect(line.startsWith("s2 [assistant]: …")).toBe(true);
+    const excerpt = excerptIn(line);
+    expect(Array.from(excerpt)).toHaveLength(200);
+    expect(excerpt.endsWith("…")).toBe(true);
+    expect([...excerpt].filter(char => char === "…")).toHaveLength(2);
+    for (const char of [...excerpt]) {
       const code = char.codePointAt(0)!;
       expect(code >= 0xd800 && code <= 0xdfff).toBe(false);
     }
@@ -1458,6 +1979,49 @@ describe("renderSummary and status", () => {
     expect(output).not.toContain(prompts.predictedLabel);
     expect(status(state, true)).toContain(prompts.pressureHint);
   });
+
+  test("separates remaining merges from the next leaf's preview", () => {
+    const events = timeline(30);
+    const ops: Operation[] = [];
+    for (let index = 0; index < 5; index += 1) {
+      leaf(ops, `n${index}`, index * 5, index * 5 + 4, rid(index * 5 + 5));
+    }
+    const state = restore(events, ops);
+    const output = status(state);
+    expect(output).toContain("n0, n1 → n0-1");
+    expect(output).toContain("n2, n3 → n2-3");
+    expect(output).toContain(prompts.predictedLabel);
+    expect(output).toContain("n4, n5 → n4-5");
+    expect(output.indexOf(prompts.predictedLabel)).toBeGreaterThan(
+      output.lastIndexOf("n2, n3 → n2-3"),
+    );
+    expect(output.split(prompts.pendingLabel)).toHaveLength(2);
+    expect(output.split(prompts.predictedLabel)).toHaveLength(2);
+  });
+
+  test("reports a higher merge when the visible budget needs it and omits it from the preview", () => {
+    const events = timeline(21);
+    const ops: Operation[] = [];
+    leaf(ops, "n0", 0, 4, rid(5));
+    leaf(ops, "n1", 5, 9, rid(10));
+    leaf(ops, "n2", 10, 14, rid(15));
+    leaf(ops, "n3", 15, 19, rid(20));
+    merge(ops, "n0-1", "n0", "n1", 0, 9, 2, rid(10));
+    merge(ops, "n2-3", "n2", "n3", 10, 19, 2, rid(20));
+    const state = restore(events, ops);
+    state.visible = viewOf(state, "n0-1", "n2-3");
+    state.visibleBudget = 1;
+    const output = status(state);
+    expect(output).toContain("n0-1, n2-3 → n0-3");
+    expect(output).not.toContain(prompts.predictedLabel);
+
+    state.visibleBudget = 2;
+    const relaxed = status(state);
+    expect(relaxed).not.toContain(prompts.pendingLabel);
+    expect(relaxed.slice(relaxed.indexOf(prompts.predictedLabel))).toContain(
+      "n0-1, n2-3 → n0-3",
+    );
+  });
 });
 
 describe("independent failures and snapshots", () => {
@@ -1490,6 +2054,8 @@ describe("independent failures and snapshots", () => {
     expect(added.map(op => op.node.id)).toEqual(["n2-3", "n0-1"]);
     const next = restore(events, [...ops, ...added]);
     expect(next.nodes.get("n0-1")?.summary).toBe("left");
+    next.visible = viewOf(next, "n0-1", "n2-3");
+    next.visibleBudget = 1;
     expect(pendingMerges(next)).toEqual([["n0-1", "n2-3", "n0-3"]]);
   });
 

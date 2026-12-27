@@ -620,6 +620,7 @@ describe("omp extension", () => {
                 },
               }),
               reply("notes complete"),
+              reply("leaves shown"),
               calls(
                 { name: "ctx_search", arguments: { keyword: "shared_mark" } },
                 { name: "ctx_search", arguments: { keyword: "boundary_mark" } },
@@ -660,9 +661,23 @@ describe("omp extension", () => {
           expect((await runner.emitInput("/compact", undefined, "interactive")).handled).toBe(true);
           expect(server.requestCount).toBe(5);
 
+          await session.prompt("show leaves");
+          expect(server.requestCount).toBe(6);
+          const firstDisplay = serializedBody(server, 5);
+          expect(firstDisplay).toContain("[n0 | s0]\\n\\nleaf zero mark");
+          expect(firstDisplay).toContain("[n1 | s1]\\n\\nleaf one mark");
+          expect(firstDisplay).not.toContain("[n0-1 | s0-1]");
+          expect(firstDisplay).not.toContain("RAW_ZERO_MARK");
+          expect(firstDisplay).not.toContain("RAW_ONE_MARK");
+          expect(firstDisplay).toContain("alpha visible_boundary_mark");
+          expect(firstDisplay).toContain("bravo");
+
+          expect((await runner.emitInput("/compact", undefined, "interactive")).handled).toBe(true);
+          expect(server.requestCount).toBe(6);
+
           await session.prompt("inspect");
-          expect(server.requestCount).toBe(9);
-          const rebuilt = serializedBody(server, 5);
+          expect(server.requestCount).toBe(10);
+          const rebuilt = serializedBody(server, 6);
           expect(rebuilt).toContain(
             "[n0-1 | s0-1]\\n\\nROOT_SUMMARY_MARK shared_mark root summary",
           );
@@ -670,21 +685,22 @@ describe("omp extension", () => {
           expect(rebuilt).not.toContain("RAW_ZERO_MARK");
           expect(rebuilt).not.toContain("RAW_ONE_MARK");
           expect(rebuilt).toContain("alpha visible_boundary_mark");
+          expect(rebuilt).toContain("bravo");
           expect(rebuilt).toContain("note leaves");
 
           await session.prompt("after");
-          expect(server.requestCount).toBe(11);
-          const beforeRebuild = serializedBody(server, 9);
+          expect(server.requestCount).toBe(12);
+          const beforeRebuild = serializedBody(server, 10);
           expect(beforeRebuild).toContain(
             "[n0-1 | s0-1]\\n\\nROOT_SUMMARY_MARK shared_mark root summary",
           );
           expect(beforeRebuild).not.toContain("[n0-1 | s0-1]\\n\\nREVISED_ROOT_MARK");
 
           expect((await runner.emitInput("/compact", undefined, "interactive")).handled).toBe(true);
-          expect(server.requestCount).toBe(11);
+          expect(server.requestCount).toBe(12);
           await session.prompt("post");
-          expect(server.requestCount).toBe(13);
-          const afterRebuild = serializedBody(server, 11);
+          expect(server.requestCount).toBe(14);
+          const afterRebuild = serializedBody(server, 12);
           expect(afterRebuild).toContain("[n0-1 | s0-1]\\n\\nREVISED_ROOT_MARK");
           expect(afterRebuild).not.toContain(
             "[n0-1 | s0-1]\\n\\nROOT_SUMMARY_MARK shared_mark root summary",
@@ -695,15 +711,15 @@ describe("omp extension", () => {
             (result) => result.toolName === "ctx_search",
           );
           expect(searches.map((result) => messageText(result))).toEqual([
-            "s1: RAW_ONE_MARK shared_mark",
+            "s1 [assistant]: RAW_ONE_MARK shared_mark",
             prompts.noResults,
-            "n1: leaf one mark",
-            prompts.noResults,
-            prompts.noResults,
+            "n1 [summary]: leaf one mark",
             prompts.noResults,
             prompts.noResults,
-            "s1: RAW_ONE_MARK shared_mark",
-            "n1: leaf one mark",
+            prompts.noResults,
+            prompts.noResults,
+            "s1 [assistant]: RAW_ONE_MARK shared_mark",
+            "n1 [summary]: leaf one mark",
           ]);
           const shared = messageText(searches[0]!);
           expect(count(shared, "shared_mark")).toBe(1);
@@ -731,10 +747,10 @@ describe("omp extension", () => {
         searches: [
           prompts.noResults,
           prompts.noResults,
-          "s1: RAW_ONE_MARK shared_mark",
+          "s1 [assistant]: RAW_ONE_MARK shared_mark",
           prompts.noResults,
           prompts.noResults,
-          "s1: RAW_ONE_MARK shared_mark",
+          "s1 [assistant]: RAW_ONE_MARK shared_mark",
         ],
       };
       const rawShown = {
@@ -848,6 +864,7 @@ describe("omp extension", () => {
                 arguments: { source: ["n0", "n1"], summary: "ROOT_SUMMARY_MARK" },
               }),
               reply("noted"),
+              reply("leaves shown"),
               calls(
                 { name: "ctx_search", arguments: { keyword: "FOLDED_QUERY_MARK" } },
                 { name: "ctx_search", arguments: { keyword: "RAW_EVIDENCE_MARK" } },
@@ -875,9 +892,21 @@ describe("omp extension", () => {
           expect((await runner.emitInput("/compact", undefined, "interactive")).handled).toBe(true);
           expect(server.requestCount).toBe(5);
 
+          await session.prompt("show leaves");
+          expect(server.requestCount).toBe(6);
+          const firstDisplay = serializedBody(server, 5);
+          expect(firstDisplay).toContain("[n0 | s0]\\n\\nLEAF_ZERO_MARK");
+          expect(firstDisplay).toContain("[n1 | s1]\\n\\nLEAF_ONE_MARK");
+          expect(firstDisplay).not.toContain("[n0-1 | s0-1]");
+          expect(firstDisplay).not.toContain("RAW_EVIDENCE_MARK");
+          expect(firstDisplay).toContain("alpha");
+
+          expect((await runner.emitInput("/compact", undefined, "interactive")).handled).toBe(true);
+          expect(server.requestCount).toBe(6);
+
           await session.prompt("inspect");
-          expect(server.requestCount).toBe(7);
-          const rebuilt = serializedBody(server, 5);
+          expect(server.requestCount).toBe(8);
+          const rebuilt = serializedBody(server, 6);
           expect(rebuilt).toContain("[n0-1 | s0-1]\\n\\nROOT_SUMMARY_MARK");
           expect(count(rebuilt, "[n0-1 | s0-1]")).toBe(1);
           expect(rebuilt).not.toContain("RAW_EVIDENCE_MARK");
@@ -889,8 +918,8 @@ describe("omp extension", () => {
           expect(searches.map((result) => messageText(result))).toEqual([
             prompts.noResults,
             prompts.noResults,
-            "s0: RAW_EVIDENCE_MARK alpha",
-            "n0: LEAF_ZERO_MARK",
+            "s0 [assistant]: RAW_EVIDENCE_MARK alpha",
+            "n0 [summary]: LEAF_ZERO_MARK",
             prompts.noResults,
             prompts.noResults,
           ]);
@@ -908,6 +937,124 @@ describe("omp extension", () => {
           expect(expandedText).toContain(prompts.noResults);
           expect(expandedText).toContain("[toolCall ctx_zoom ");
           expect(expandedText).toContain("RAW_EVIDENCE_MARK");
+        },
+      );
+    },
+    30_000,
+  );
+
+  test(
+    "reports actual sources for search hits in hidden steps and summaries",
+    async () => {
+      await withEnv(
+        {
+          OMP_CONTEXT_VISIBLE_SUMMARIES: "1",
+          OMP_CONTEXT_EXTRA_ORIGINAL_TOKENS: "0",
+        },
+        async () => {
+          const { session, server, dir } = await startHarness(
+            [
+              {
+                items: [
+                  {
+                    type: "toolCall",
+                    name: "read",
+                    arguments: { path: "src/a.ts", i: "read the source file" },
+                  },
+                  {
+                    type: "toolCall",
+                    name: "read",
+                    arguments: { path: "src/b.ts:2-3", i: "read a source range" },
+                  },
+                ],
+              },
+              reply("ASSISTANT_SOURCE_MARK alpha"),
+              calls({
+                name: "bash",
+                arguments: { command: "cat src/out.txt", i: "print a marker" },
+              }),
+              reply("second command done"),
+              calls(
+                {
+                  name: "ctx_note",
+                  arguments: { source: "s0-1", summary: "LEAF_ZERO_SOURCE_MARK" },
+                },
+                { name: "ctx_note", arguments: { source: "s2-3", summary: "leaf one source" } },
+                {
+                  name: "ctx_note",
+                  arguments: { source: ["n0", "n1"], summary: "ROOT_SOURCE_MARK" },
+                },
+              ),
+              reply("notes complete"),
+              reply("leaves shown"),
+              calls(
+                { name: "ctx_search", arguments: { keyword: "READ_SOURCE_MARK" } },
+                { name: "ctx_search", arguments: { keyword: "ASSISTANT_SOURCE_MARK" } },
+                { name: "ctx_search", arguments: { keyword: "BASH_SOURCE_MARK" } },
+                { name: "ctx_search", arguments: { keyword: "RANGE_SOURCE_MARK" } },
+                { name: "ctx_search", arguments: { keyword: "LEAF_ZERO_SOURCE_MARK" } },
+              ),
+              reply("inspected"),
+            ],
+            { mode: "tui", ui: recordingUi([]) },
+          );
+          mkdirSync(join(dir, "src"), { recursive: true });
+          writeFileSync(join(dir, "src/a.ts"), "READ_SOURCE_MARK\nsecond line\n");
+          writeFileSync(join(dir, "src/b.ts"), "header\nRANGE_SOURCE_MARK here\nfooter\n");
+          writeFileSync(join(dir, "src/out.txt"), "BASH_SOURCE_MARK\n");
+
+          await session.prompt("USER_ONE_MARK first turn");
+          await session.prompt("USER_TWO_MARK second turn");
+          await session.prompt("save sources");
+          expect(server.requestCount).toBe(6);
+          const notes = toolResults(session).filter((result) => result.toolName === "ctx_note");
+          expect(notes.every((result) => result.isError !== true)).toBe(true);
+          expect(notes.map((result) => details(result).node)).toEqual(["n0", "n1", "n0-1"]);
+
+          const runner = session.extensionRunner;
+          if (runner === undefined) throw new Error("extension runner missing");
+          expect((await runner.emitInput("/compact", undefined, "interactive")).handled).toBe(true);
+
+          const leavesAt = server.requestCount;
+          await session.prompt("show leaves");
+          expect(server.requestCount).toBe(leavesAt + 1);
+          const leaves = serializedBody(server, leavesAt);
+          expect(leaves).toContain("[n0 | s0-1]");
+          expect(leaves).toContain("[n1 | s2-3]");
+          expect(leaves).not.toContain("[n0-1 | s0-3]");
+
+          expect((await runner.emitInput("/compact", undefined, "interactive")).handled).toBe(true);
+          const rootAt = server.requestCount;
+          await session.prompt("inspect sources");
+          expect(server.requestCount).toBe(rootAt + 2);
+          const root = serializedBody(server, rootAt);
+          expect(root).toContain("[n0-1 | s0-3]\\n\\nROOT_SOURCE_MARK");
+          expect(root).not.toContain("[n0 | s0-1]");
+          expect(root).not.toContain("READ_SOURCE_MARK");
+          expect(root).toContain("USER_ONE_MARK first turn");
+          expect(root).toContain("USER_TWO_MARK second turn");
+
+          const searches = toolResults(session).filter(
+            (result) => result.toolName === "ctx_search",
+          );
+          expect(searches).toHaveLength(5);
+          const resultFor = (marker: string): string => {
+            const found = searches.find((result) => messageText(result).includes(marker));
+            if (found === undefined) throw new Error(`missing search result for ${marker}`);
+            return messageText(found);
+          };
+          const read = resultFor("READ_SOURCE_MARK");
+          expect(read.startsWith("s0 [read src/a.ts]: ")).toBe(true);
+          expect(read).toContain("READ_SOURCE_MARK");
+          const assistant = resultFor("ASSISTANT_SOURCE_MARK");
+          expect(assistant.startsWith("s1 [assistant]: ")).toBe(true);
+          const bash = resultFor("BASH_SOURCE_MARK");
+          expect(bash.startsWith("s2 [bash]: ")).toBe(true);
+          const range = resultFor("RANGE_SOURCE_MARK");
+          expect(range.startsWith("s0 [read src/b.ts:2-3]: ")).toBe(true);
+          expect(range).toContain("RANGE_SOURCE_MARK");
+          const summary = resultFor("LEAF_ZERO_SOURCE_MARK");
+          expect(summary.startsWith("n0 [summary]: ")).toBe(true);
         },
       );
     },
@@ -2478,10 +2625,6 @@ describe("omp extension original selections", () => {
                 { name: "ctx_note", arguments: { source: ["n2", "n3"], summary: "auto pair two" } },
                 {
                   name: "ctx_note",
-                  arguments: { source: ["n0-1", "n2-3"], summary: "auto parent zero" },
-                },
-                {
-                  name: "ctx_note",
                   arguments: { source: ["n4", "n5"], summary: "auto pressure pair" },
                 },
               ),
@@ -2507,7 +2650,7 @@ describe("omp extension original selections", () => {
           expect(server.requestCount).toBe(9);
           const notes = toolResults(session).filter((result) => result.toolName === "ctx_note");
           expect(notes.every((result) => result.isError !== true)).toBe(true);
-          expect(notes).toHaveLength(10);
+          expect(notes).toHaveLength(9);
           const nodeId = (id: string): string => {
             const found = notes.find((result) => String(details(result).node) === id);
             if (found === undefined) throw new Error(`missing node ${id}`);
@@ -2533,6 +2676,133 @@ describe("omp extension original selections", () => {
           expect(count(body, `[${bigId} | s0]`)).toBe(1);
           expect(body).not.toContain(`[${cheapId} | s2]`);
           expect(markerIds(server, 8).filter((id) => id <= 6)).toEqual([1, 2, 3]);
+        },
+      );
+    },
+    60_000,
+  );
+});
+
+describe("omp extension demand-driven summaries", () => {
+  test(
+    "shows only required merges under a low budget and keeps protected users raw",
+    async () => {
+      await withEnv(
+        {
+          OMP_CONTEXT_VISIBLE_SUMMARIES: "1",
+          OMP_CONTEXT_EXTRA_ORIGINAL_TOKENS: "0",
+        },
+        async () => {
+          const { session, server } = await startHarness(
+            [
+              reply("FIRST_USER_MARK alpha"),
+              reply("SECOND_USER_MARK bravo"),
+              reply("THIRD_USER_MARK charlie"),
+              reply("FOURTH_USER_MARK delta"),
+              calls(
+                { name: "ctx_note", arguments: { source: "s0", summary: "leaf zero" } },
+                { name: "ctx_note", arguments: { source: "s1", summary: "leaf one" } },
+                { name: "ctx_note", arguments: { source: "s2", summary: "leaf two" } },
+                { name: "ctx_note", arguments: { source: "s3", summary: "leaf three" } },
+              ),
+              reply("noted leaves"),
+              reply("leaves shown"),
+              calls(
+                { name: "ctx_note", arguments: { source: ["n0", "n1"], summary: "pair zero" } },
+                { name: "ctx_note", arguments: { source: ["n2", "n3"], summary: "pair two" } },
+                {
+                  name: "ctx_note",
+                  arguments: { source: ["n0-1", "n2-3"], summary: "early parent" },
+                },
+              ),
+              reply("pairs noted"),
+              calls(
+                { name: "ctx_status" },
+                { name: "ctx_search", arguments: { keyword: "leaf zero" } },
+              ),
+              reply("pairs shown"),
+              calls({ name: "ctx_note", arguments: { source: ["n0-1", "n2-3"], summary: "root summary" } }),
+              reply("root noted"),
+              reply("root shown"),
+            ],
+            { mode: "tui", ui: recordingUi([]) },
+          );
+
+          await session.prompt("FIRST_USER_MARK alpha");
+          await session.prompt("SECOND_USER_MARK bravo");
+          await session.prompt("THIRD_USER_MARK charlie");
+          await session.prompt("FOURTH_USER_MARK delta");
+          await session.prompt("save leaves");
+          expect(server.requestCount).toBe(6);
+          const leaves = toolResults(session).filter((result) => result.toolName === "ctx_note");
+          expect(leaves.every((result) => result.isError !== true)).toBe(true);
+          expect(leaves.map((result) => details(result).node)).toEqual(["n0", "n1", "n2", "n3"]);
+
+          const runner = session.extensionRunner;
+          if (runner === undefined) throw new Error("extension runner missing");
+          expect((await runner.emitInput("/compact", undefined, "interactive")).handled).toBe(true);
+
+          const leavesAt = server.requestCount;
+          await session.prompt("show leaves");
+          expect(server.requestCount).toBe(leavesAt + 1);
+          const leafBody = serializedBody(server, leavesAt);
+          expect(leafBody).toContain("[n0 | s0]\\n\\nleaf zero");
+          expect(leafBody).toContain("[n1 | s1]\\n\\nleaf one");
+          expect(leafBody).toContain("[n2 | s2]\\n\\nleaf two");
+          expect(leafBody).toContain("[n3 | s3]\\n\\nleaf three");
+          expect(leafBody).not.toContain("[n0-1 |");
+
+          expect((await runner.emitInput("/compact", undefined, "interactive")).handled).toBe(true);
+          const mergeAt = server.requestCount;
+          await session.prompt("merge pairs");
+          expect(server.requestCount).toBe(mergeAt + 2);
+          const merges = toolResults(session).filter((result) => result.toolName === "ctx_note");
+          const early = merges.filter((result) => result.isError === true);
+          expect(early).toHaveLength(1);
+          expect(messageText(early[0]!)).toContain(prompts.errors.notNeeded);
+          expect(
+            merges
+              .filter((result) => result.isError !== true)
+              .map((result) => details(result).node),
+          ).toEqual(["n0", "n1", "n2", "n3", "n0-1", "n2-3"]);
+
+          expect((await runner.emitInput("/compact", undefined, "interactive")).handled).toBe(true);
+          const pairsAt = server.requestCount;
+          await session.prompt("show pairs");
+          expect(server.requestCount).toBe(pairsAt + 2);
+          const pairBody = serializedBody(server, pairsAt);
+          expect(pairBody).toContain("[n0-1 | s0-1]\\n\\npair zero");
+          expect(pairBody).toContain("[n2-3 | s2-3]\\n\\npair two");
+          expect(pairBody).not.toContain("[n0 | s0]");
+          expect(pairBody).not.toContain("[n3 | s3]");
+          const status = findResult(session, "ctx_status");
+          expect(messageText(status)).toContain("n0-1, n2-3 → n0-3");
+          expect(messageText(status)).not.toContain("n0-3 →");
+          expect(messageText(findResult(session, "ctx_search"))).toContain(
+            "n0 [summary]: leaf zero",
+          );
+
+          expect((await runner.emitInput("/compact", undefined, "interactive")).handled).toBe(true);
+          const rootAt = server.requestCount;
+          await session.prompt("merge root");
+          expect(server.requestCount).toBe(rootAt + 2);
+          const root = findResult(session, "ctx_note");
+          expect(root.isError).not.toBe(true);
+          expect(details(root).node).toBe("n0-3");
+
+          expect((await runner.emitInput("/compact", undefined, "interactive")).handled).toBe(true);
+          const finalAt = server.requestCount;
+          await session.prompt("show root");
+          expect(server.requestCount).toBe(finalAt + 1);
+          const body = serializedBody(server, finalAt);
+          expect(body).toContain("[n0-3 | s0-3]\\n\\nroot summary");
+          expect(body).not.toContain("[n0-1 |");
+          expect(body).not.toContain("[n0 | s0]");
+          expect(body).not.toContain("[n1 | s1]");
+          expect(body).toContain("FIRST_USER_MARK alpha");
+          expect(body).toContain("SECOND_USER_MARK bravo");
+          expect(body).toContain("THIRD_USER_MARK charlie");
+          expect(body).toContain("FOURTH_USER_MARK delta");
         },
       );
     },

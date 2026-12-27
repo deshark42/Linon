@@ -16,7 +16,7 @@ import { restore, type HistoryEvent, type Operation, type SummaryNode } from "..
 import type { RetentionMeter } from "../src/retention.ts";
 import { cleanupSessions, Store } from "../src/store.ts";
 import { prompts } from "../src/prompts.ts";
-import { defaultConfig, prepareView, type ViewCheckpoint } from "../src/view.ts";
+import { applyView, defaultConfig, prepareView, type ViewCheckpoint } from "../src/view.ts";
 
 const scratch = join(homedir(), "tmp", "memory", "behavior-tests");
 let root = "";
@@ -94,70 +94,6 @@ function realSession(name: string): string {
   store.commit(leaf("n0", 0, 4, `${name} summary`, rid(5)));
   store.close();
   return sessionFile;
-}
-
-const LEGACY_APPLICATION_ID = 1_329_812_562;
-
-function legacySession(name: string, rows = true): string {
-  const sessionFile = join(root, `${name}.jsonl`);
-  writeFileSync(sessionFile, "");
-  const directory = sessionFile.slice(0, -".jsonl".length);
-  mkdirSync(directory, { recursive: true });
-  const raw = new Database(dbPath(sessionFile), { create: true, readwrite: true });
-  raw.exec("PRAGMA journal_mode = DELETE");
-  raw.exec(`PRAGMA application_id = ${LEGACY_APPLICATION_ID}`);
-  raw.exec("PRAGMA user_version = 2");
-  raw.exec(`
-    CREATE TABLE event_ids (
-      event_id TEXT NOT NULL,
-      record_id TEXT NOT NULL,
-      PRIMARY KEY (event_id, record_id)
-    );
-    CREATE TABLE operations (
-      seq INTEGER PRIMARY KEY AUTOINCREMENT,
-      anchor TEXT NOT NULL,
-      call_id TEXT NOT NULL,
-      node_id TEXT NOT NULL,
-      level INTEGER NOT NULL,
-      start_index INTEGER NOT NULL,
-      end_index INTEGER NOT NULL,
-      summary TEXT NOT NULL,
-      left_id TEXT,
-      right_id TEXT,
-      UNIQUE(anchor, node_id)
-    );
-    CREATE TABLE operation_events (
-      operation_seq INTEGER NOT NULL,
-      position INTEGER NOT NULL,
-      event_primary TEXT NOT NULL,
-      PRIMARY KEY (operation_seq, position),
-      FOREIGN KEY (operation_seq) REFERENCES operations(seq) ON DELETE CASCADE
-    );
-  `);
-  if (rows) {
-    raw.exec(`
-      INSERT INTO event_ids (event_id, record_id) VALUES ('e0', 'r0'), ('e1', 'r1'), ('e2', 'r2'), ('e3', 'r3'), ('e4', 'r4'), ('e5', 'r5');
-      INSERT INTO operations (anchor, call_id, node_id, level, start_index, end_index, summary, left_id, right_id)
-        VALUES ('r5', 'legacy-call', 'N0', 1, 0, 4, 'legacy summary', NULL, NULL);
-      INSERT INTO operation_events (operation_seq, position, event_primary)
-        VALUES (1, 0, 'e0'), (1, 1, 'e1'), (1, 2, 'e2'), (1, 3, 'e3'), (1, 4, 'e4');
-    `);
-  }
-  raw.close();
-  return sessionFile;
-}
-
-function legacyRows(sessionFile: string): unknown[] {
-  const raw = new Database(dbPath(sessionFile), { readonly: true });
-  try {
-    return [
-      raw.query("SELECT seq, anchor, call_id, node_id, level, start_index, end_index, summary, left_id, right_id FROM operations ORDER BY seq").all(),
-      raw.query("SELECT operation_seq, position, event_primary FROM operation_events ORDER BY operation_seq, position").all(),
-      raw.query("SELECT event_id, record_id FROM event_ids ORDER BY event_id, record_id").all(),
-    ];
-  } finally {
-    raw.close();
-  }
 }
 
 function userVersion(sessionFile: string): number {
@@ -745,7 +681,7 @@ describe("Store", () => {
     const sessionFile = realSession("newer");
     const database = dbPath(sessionFile);
     const raw = new Database(database);
-    raw.exec("PRAGMA user_version = 4");
+    raw.exec("PRAGMA user_version = 5");
     raw.close();
     const before = readFileSync(database);
 
@@ -757,6 +693,20 @@ describe("Store", () => {
     const retry = new Store(sessionFile);
     expect(() => retry.load(timeline(10))).toThrow(/newer than supported/);
     retry.close();
+  });
+
+  test("refuses an older schema without migrating or modifying the database", () => {
+    const sessionFile = realSession("older");
+    const database = dbPath(sessionFile);
+    const raw = new Database(database);
+    raw.exec("PRAGMA user_version = 3");
+    raw.close();
+    const before = readFileSync(database);
+
+    const store = new Store(sessionFile);
+    expect(() => store.load(timeline(10))).toThrow();
+    store.close();
+    expect(readFileSync(database).equals(before)).toBe(true);
   });
 
   test("throws when an open database disappears", () => {
@@ -813,43 +763,6 @@ describe("Store", () => {
     expect(readFileSync(previousDatabase).equals(before)).toBe(true);
   });
 
-  test("upgrades a legacy v2 database without reapplying legacy E nodes", () => {
-    const sessionFile = legacySession("legacy");
-    const before = legacyRows(sessionFile);
-    const events = timeline(20);
-    const store = new Store(sessionFile);
-    expect(store.load(events)).toEqual([]);
-    expect(userVersion(sessionFile)).toBe(3);
-
-    const fresh = leaf("n0", 0, 4, "step summary", rid(5));
-    store.commit(fresh);
-    expect(store.load(events)).toEqual([fresh]);
-    store.close();
-
-    expect(legacyRows(sessionFile)).toEqual(before);
-    const reopened = new Store(sessionFile);
-    expect(reopened.load(events)).toEqual([fresh]);
-    reopened.close();
-    expect(legacyRows(sessionFile)).toEqual(before);
-  });
-
-  test("keeps the legacy E summaries out of the Step state after upgrade", () => {
-    const sessionFile = legacySession("legacy-isolated");
-    const events = timeline(20);
-    const store = new Store(sessionFile);
-    store.load(events);
-    const fresh = leaf("n0", 0, 4, "step summary", rid(5));
-    store.commit(fresh);
-    store.commit(revise(fresh, "step summary revised"));
-    store.close();
-
-    const reopened = new Store(sessionFile);
-    const operations = reopened.load(events);
-    expect(operations).toEqual([fresh, revise(fresh, "step summary revised")]);
-    expect(operations.some(operation => operation.node.id === "N0")).toBe(false);
-    reopened.close();
-  });
-
   test("creates only step tables in a fresh database", () => {
     const sessionFile = join(root, "fresh-tables.jsonl");
     const store = new Store(sessionFile);
@@ -857,22 +770,7 @@ describe("Store", () => {
     store.commit(leaf("n0", 0, 4, "zero", rid(5)));
     store.close();
     expect(tableNames(sessionFile)).toEqual(["step_operations", "step_view_blobs", "step_views"]);
-  });
-
-  test("refuses a legacy v2 database with a missing table before upgrading it", () => {
-    const sessionFile = legacySession("legacy-corrupt");
-    const database = dbPath(sessionFile);
-    const raw = new Database(database);
-    raw.exec("DROP TABLE operation_events");
-    raw.close();
-    const before = readFileSync(database);
-
-    const store = new Store(sessionFile);
-    expect(() => store.load(timeline(10))).toThrow(/corrupt/);
-    store.close();
-    expect(readFileSync(database).equals(before)).toBe(true);
-    expect(userVersion(sessionFile)).toBe(2);
-    expect(tableNames(sessionFile)).not.toContain("step_operations");
+    expect(userVersion(sessionFile)).toBe(4);
   });
 });
 
@@ -889,6 +787,8 @@ function checkpoint(
     threshold: 128_000,
     visible: [],
     reminders: [],
+    displayed: [],
+    protectedUsers: [],
     pressure: false,
     waiting: false,
     awaitingUsage: false,
@@ -944,6 +844,87 @@ describe("checkpoints", () => {
     expect(loaded).toEqual(view);
     expect(JSON.parse(JSON.stringify(loaded))).toEqual(view);
     reopened.close();
+  });
+
+  test("rejects an inline checkpoint payload with an unsupported version", () => {
+    const sessionFile = join(root, "view-inline-version.jsonl");
+    const events = timeline(20);
+    const view = checkpoint("provider/model-a", 1_000, {
+      consumedSteps: 10,
+      visible: [{ id: "n0", start: 0, end: 4, level: 1, summary: "zero" }],
+      displayed: ["n0"],
+      operations: 0,
+    });
+    const store = new Store(sessionFile);
+    store.load(events.slice(0, 10));
+    store.saveView(view);
+    store.close();
+
+    const raw = new Database(dbPath(sessionFile));
+    const stored = raw
+      .query("SELECT v.blob_hash AS hash, b.body AS body FROM step_views v JOIN step_view_blobs b ON b.hash = v.blob_hash")
+      .get() as { hash: string; body: string };
+    const payload = JSON.parse(stored.body) as Record<string, unknown>;
+    expect(payload.envelope).toBeUndefined();
+    payload.version = 2;
+    raw.query("UPDATE step_view_blobs SET body = ? WHERE hash = ?").run(JSON.stringify(payload), stored.hash);
+    raw.close();
+
+    const reopened = new Store(sessionFile);
+    reopened.load(events.slice(0, 10));
+    expect(reopened.loadView()).toBeUndefined();
+
+    const repair = new Database(dbPath(sessionFile));
+    repair.query("UPDATE step_view_blobs SET body = ? WHERE hash = ?").run(stored.body, stored.hash);
+    repair.close();
+    expect(reopened.loadView()).toEqual(view);
+    reopened.close();
+
+    const again = new Store(sessionFile);
+    again.load(events.slice(0, 10));
+    expect(again.loadView()).toEqual(view);
+    again.close();
+  });
+
+  test("rejects an interned checkpoint payload with an unsupported version", () => {
+    const sessionFile = join(root, "view-interned-version.jsonl");
+    const events = timeline(20);
+    const view = checkpoint("provider/model-a", 2_000, {
+      consumedSteps: 10,
+      visible: [{ id: "n0", start: 0, end: 4, level: 1, summary: "x".repeat(2_500) }],
+      displayed: ["n0"],
+      operations: 0,
+    });
+    const store = new Store(sessionFile);
+    store.load(events.slice(0, 10));
+    store.saveView(view);
+    expect(viewRowCounts(sessionFile)).toEqual({ views: 1, blobs: 2 });
+    store.close();
+
+    const raw = new Database(dbPath(sessionFile));
+    const stored = raw
+      .query("SELECT v.blob_hash AS hash, b.body AS body FROM step_views v JOIN step_view_blobs b ON b.hash = v.blob_hash")
+      .get() as { hash: string; body: string };
+    const payload = JSON.parse(stored.body) as { envelope: number; scalars: Record<string, unknown> };
+    expect(payload.envelope).toBe(1);
+    payload.scalars.version = 2;
+    raw.query("UPDATE step_view_blobs SET body = ? WHERE hash = ?").run(JSON.stringify(payload), stored.hash);
+    raw.close();
+
+    const reopened = new Store(sessionFile);
+    reopened.load(events.slice(0, 10));
+    expect(reopened.loadView()).toBeUndefined();
+
+    const repair = new Database(dbPath(sessionFile));
+    repair.query("UPDATE step_view_blobs SET body = ? WHERE hash = ?").run(stored.body, stored.hash);
+    repair.close();
+    expect(reopened.loadView()).toEqual(view);
+    reopened.close();
+
+    const again = new Store(sessionFile);
+    again.load(events.slice(0, 10));
+    expect(again.loadView()).toEqual(view);
+    again.close();
   });
 
   test("returns one canonical frozen instance for repeated reads", () => {
@@ -1175,6 +1156,170 @@ describe("checkpoints", () => {
   });
 });
 
+describe("checkpoint metadata", () => {
+  test("round-trips displayed metadata inline", () => {
+    const sessionFile = join(root, "view-metadata-inline.jsonl");
+    const events = timeline(20);
+    const visible: SummaryNode[] = [
+      { id: "n0", start: 0, end: 4, level: 1, summary: "zero" },
+      {
+        id: "n0-1",
+        start: 0,
+        end: 9,
+        level: 2,
+        summary: "both",
+        children: ["n0", "n1"],
+      },
+    ];
+    const displayed = ["n0", "n1", "n0-1"];
+    const protectedUsers = ["u0"];
+    const view = checkpoint("model", 1, {
+      consumedSteps: 10,
+      visible,
+      displayed,
+      protectedUsers,
+    });
+    const store = new Store(sessionFile);
+    store.load(events.slice(0, 10));
+    store.saveView(view);
+    expect(viewRowCounts(sessionFile)).toEqual({ views: 1, blobs: 1 });
+
+    const loaded = store.loadView();
+    expect(loaded).toEqual(view);
+    expect(Object.isFrozen(loaded?.displayed)).toBe(true);
+    expect(Object.isFrozen(loaded?.protectedUsers)).toBe(true);
+
+    const state = restore(events.slice(0, 10), []);
+    applyView(state, loaded);
+    expect(state.displayed).toEqual(new Set(displayed));
+    expect(state.protectedUsers).toEqual(protectedUsers);
+    store.close();
+
+    const reopened = new Store(sessionFile);
+    reopened.load(events.slice(0, 10));
+    expect(reopened.loadView()).toEqual(view);
+    reopened.close();
+  });
+
+  test("round-trips displayed metadata interned", () => {
+    const sessionFile = join(root, "view-metadata-interned.jsonl");
+    const events = timeline(20);
+    const large = "x".repeat(1_500);
+    const visible: SummaryNode[] = [
+      { id: "n0", start: 0, end: 4, level: 1, summary: large },
+      { id: "n1", start: 5, end: 9, level: 1, summary: large },
+      {
+        id: "n0-1",
+        start: 0,
+        end: 9,
+        level: 2,
+        summary: large,
+        children: ["n0", "n1"],
+      },
+    ];
+    const view = checkpoint("model", 1, {
+      consumedSteps: 10,
+      visible,
+      displayed: ["n0", "n1", "n0-1"],
+      protectedUsers: ["u0"],
+    });
+    const store = new Store(sessionFile);
+    store.load(events.slice(0, 10));
+    store.saveView(view);
+    expect(viewRowCounts(sessionFile)).toEqual({ views: 1, blobs: 2 });
+
+    expect(store.loadView()).toEqual(view);
+    store.close();
+
+    const reopened = new Store(sessionFile);
+    reopened.load(events.slice(0, 10));
+    const loaded = reopened.loadView();
+    expect(loaded).toEqual(view);
+    reopened.close();
+  });
+
+  test("keeps metadata separate for identical interned selections", () => {
+    const sessionFile = join(root, "view-metadata-shared.jsonl");
+    const events = timeline(20);
+    const large = "x".repeat(2_500);
+    const visible: SummaryNode[] = [{ id: "n0", start: 0, end: 4, level: 1, summary: large }];
+    const early = checkpoint("model", 1, {
+      consumedSteps: 5,
+      visible,
+      displayed: ["n0"],
+      protectedUsers: ["u0"],
+    });
+    const later = checkpoint("model", 2, {
+      consumedSteps: 10,
+      visible,
+      displayed: ["n0", "n1"],
+      protectedUsers: ["u0", "u1"],
+    });
+    const store = new Store(sessionFile);
+    store.load(events.slice(0, 5));
+    store.saveView(early);
+    store.load(events.slice(0, 10));
+    store.saveView(later);
+    expect(viewRowCounts(sessionFile)).toEqual({ views: 2, blobs: 4 });
+
+    expect(store.loadView()).toEqual(later);
+    store.load(events.slice(0, 5));
+    expect(store.loadView()).toEqual(early);
+    store.close();
+
+    const reopened = new Store(sessionFile);
+    reopened.load(events.slice(0, 10));
+    expect(reopened.loadView()).toEqual(later);
+    reopened.load(events.slice(0, 5));
+    expect(reopened.loadView()).toEqual(early);
+    reopened.close();
+  });
+
+  test("keeps displayed metadata with its branch and prefix", () => {
+    const sessionFile = join(root, "view-metadata-branches.jsonl");
+    const events = [userEvent("u0", 0), ...timeline(20)];
+    const view = checkpoint("model", 1, {
+      consumedSteps: 6,
+      visible: [{ id: "n0", start: 0, end: 4, level: 1, summary: "zero" }],
+      displayed: ["n0"],
+      protectedUsers: ["u0"],
+    });
+    const store = new Store(sessionFile);
+    store.load(events.slice(0, 7));
+    store.saveView(view);
+
+    store.load(events.slice(0, 11));
+    expect(store.loadView()).toEqual(view);
+
+    const forked = [
+      ...events.slice(0, 3),
+      ...timeline(20).slice(2).map((event, index) => ({
+        ...event,
+        ids: [`f${index + 2}`],
+      })),
+    ];
+    store.load(forked.slice(0, 10));
+    expect(store.loadView()).toBeUndefined();
+
+    store.load(events.slice(0, 6));
+    expect(store.loadView()).toBeUndefined();
+
+    store.load(events.slice(0, 7));
+    const loaded = store.loadView();
+    expect(loaded).toEqual(view);
+    expect(loaded?.displayed).toEqual(["n0"]);
+    expect(loaded?.protectedUsers).toEqual(["u0"]);
+    store.close();
+
+    const reopened = new Store(sessionFile);
+    reopened.load(events.slice(0, 7));
+    expect(reopened.loadView()).toEqual(view);
+    reopened.load(forked.slice(0, 10));
+    expect(reopened.loadView()).toBeUndefined();
+    reopened.close();
+  });
+});
+
 describe("selected view checkpoints", () => {
   const HOUR = 3_600_000;
   const meter: RetentionMeter = {
@@ -1231,6 +1376,90 @@ describe("selected view checkpoints", () => {
     return { events, operations, view, store };
   }
 
+  test("persists request display evidence and keeps a manual selection out of it", () => {
+    const sessionFile = join(root, "view-display-evidence.jsonl");
+    const events = [userEvent("u0", 0), ...timeline(10), userEvent("u9", 9)];
+    const store = new Store(sessionFile);
+    store.load(events);
+    store.commit(leaf("n0", 0, 4, "zero", rid(5)));
+    store.commit(leaf("n1", 5, 9, "one", "u9"));
+    store.commit(merge("n0-1", "n0", "n1", 0, 9, 2, "both", "u9"));
+    const operations = store.load(events);
+    const state = restore(events, operations);
+
+    const first = prepareView(
+      state,
+      events,
+      operations,
+      undefined,
+      request("provider/model", 1_000),
+      tight,
+      meter,
+    );
+    expect(first.visible.map((node) => node.id)).toEqual(["n0", "n1"]);
+    expect(first.displayed).toEqual([]);
+    expect(first.protectedUsers).toEqual(["u0", "u9"]);
+    store.saveView(first);
+    store.close();
+
+    const reopened = new Store(sessionFile);
+    reopened.load(events);
+    const loaded = reopened.loadView();
+    expect(loaded).toEqual(first);
+
+    const second = prepareView(
+      restore(events, operations),
+      events,
+      operations,
+      loaded,
+      request("provider/model", 2_000),
+      tight,
+      meter,
+    );
+    expect(second.visible.map((node) => node.id)).toEqual(["n0", "n1"]);
+    expect(second.displayed).toEqual(["n0", "n1"]);
+    expect(second.protectedUsers).toEqual(["u0", "u9"]);
+    reopened.saveView(second);
+    expect(reopened.loadView()).toEqual(second);
+
+    const manual = prepareView(
+      restore(events, operations),
+      events,
+      operations,
+      second,
+      { ...request("provider/model", 3_000), manual: true },
+      { ...tight, visibleSummaries: 1 },
+      meter,
+    );
+    expect(manual.rebuiltBy).toBe("manual");
+    expect(manual.visible.map((node) => node.id)).toEqual(["n0-1"]);
+    expect(manual.displayed).toEqual(["n0", "n1"]);
+    expect(manual.protectedUsers).toEqual(["u0", "u9"]);
+    reopened.saveView(manual);
+    expect(reopened.loadView()).toEqual(manual);
+
+    const next = prepareView(
+      restore(events, operations),
+      events,
+      operations,
+      manual,
+      request("provider/model", 4_000),
+      { ...tight, visibleSummaries: 1 },
+      meter,
+    );
+    expect(next.visible.map((node) => node.id)).toEqual(["n0-1"]);
+    expect(next.displayed).toEqual(["n0", "n1", "n0-1"]);
+    expect(next.protectedUsers).toEqual(["u0", "u9"]);
+    reopened.saveView(next);
+    expect(reopened.loadView()).toEqual(next);
+    reopened.close();
+
+    const final = new Store(sessionFile);
+    final.load(events);
+    expect(final.loadView()).toEqual(next);
+    final.close();
+  });
+
   test("keeps a displayed parent covered after a resume widens the cover and budget", () => {
     const sessionFile = join(root, "view-parent-resume.jsonl");
     const events = [...timeline(20), userEvent("u19", 19)];
@@ -1244,26 +1473,20 @@ describe("selected view checkpoints", () => {
     store.commit(merge("n2-3", "n2", "n3", 10, 19, 2, "two three", "u19"));
     store.commit(merge("n0-3", "n0-1", "n2-3", 0, 19, 3, "all four", "u19"));
     const operations = store.load(events);
-    const initial = prepareView(
-      restore(events, operations),
-      events,
-      operations,
-      undefined,
-      request("provider/model", 1_000),
-      { ...tight, visibleSummaries: 1 },
-      meter,
-    );
-    expect(initial.rebuiltBy).toBe("initial");
-    expect(initial.visible).toHaveLength(1);
-    expect(initial.visible[0]).toMatchObject({ start: 0, end: 19 });
-    expect(covered(initial)).toEqual(range(0, 19));
-    store.saveView(initial);
+    const parent = checkpoint("provider/model", 1_000, {
+      consumedSteps: 20,
+      visible: [merge("n0-3", "n0-1", "n2-3", 0, 19, 3, "all four", "u19").node],
+      displayed: ["n0", "n1", "n2", "n3", "n0-1", "n2-3", "n0-3"],
+      operations: operations.length,
+    });
+    expect(covered(parent)).toEqual(range(0, 19));
+    store.saveView(parent);
     store.close();
 
     const reopened = new Store(sessionFile);
     const resumedOperations = reopened.load(events);
     const loaded = reopened.loadView();
-    expect(loaded).toEqual(initial);
+    expect(loaded).toEqual(parent);
     const resumed = prepareView(
       restore(events, resumedOperations),
       events,
@@ -1275,6 +1498,7 @@ describe("selected view checkpoints", () => {
     );
     expect(resumed.rebuiltBy).toBe("resume");
     expect(covered(resumed)).toEqual(range(0, 19));
+    expect(resumed.visible.map((node) => node.id)).toEqual(["n0", "n1", "n2", "n3"]);
     reopened.saveView(resumed);
     expect(reopened.loadView()).toEqual(resumed);
     reopened.close();
@@ -1292,21 +1516,17 @@ describe("selected view checkpoints", () => {
     store.commit(merge("n2-3", "n2", "n3", 10, 19, 2, "two three", "u24"));
     store.commit(merge("n0-3", "n0-1", "n2-3", 0, 19, 3, "all four", "u24"));
     const prefixOperations = store.load(prefix);
-    const initial = prepareView(
-      restore(prefix, prefixOperations),
-      prefix,
-      prefixOperations,
-      undefined,
-      request("provider/model", 1_000),
-      { ...tight, visibleSummaries: 2 },
-      meter,
-    );
-    expect(initial.rebuiltBy).toBe("initial");
-    expect(initial.visible).toHaveLength(2);
-    expect(initial.visible[0]).toMatchObject({ start: 0, end: 19 });
-    expect(initial.visible[1]).toMatchObject({ start: 20, end: 24 });
-    expect(covered(initial)).toEqual(range(0, 24));
-    store.saveView(initial);
+    const mixed = checkpoint("provider/model", 1_000, {
+      consumedSteps: 25,
+      visible: [
+        merge("n0-3", "n0-1", "n2-3", 0, 19, 3, "all four", "u24").node,
+        leaf("n4", 20, 24, "leaf 4", "u24").node,
+      ],
+      displayed: ["n0", "n1", "n2", "n3", "n4", "n0-1", "n2-3", "n0-3"],
+      operations: prefixOperations.length,
+    });
+    expect(covered(mixed)).toEqual(range(0, 24));
+    store.saveView(mixed);
     store.close();
 
     const events = [...prefix, ...timeline(40).slice(25), userEvent("u39", 39)];
@@ -1317,7 +1537,7 @@ describe("selected view checkpoints", () => {
     }
     const operations = reopened.load(events);
     const loaded = reopened.loadView();
-    expect(loaded).toEqual(initial);
+    expect(loaded).toEqual(mixed);
     const resumed = prepareView(
       restore(events, operations),
       events,
@@ -1329,6 +1549,7 @@ describe("selected view checkpoints", () => {
     );
     expect(resumed.rebuiltBy).toBe("resume");
     expect(covered(resumed)).toEqual(range(0, 24));
+    expect(resumed.visible.map((node) => node.id)).toEqual(["n0", "n1", "n2", "n3", "n4"]);
     reopened.saveView(resumed);
     expect(reopened.loadView()).toEqual(resumed);
     reopened.close();
@@ -1352,6 +1573,7 @@ describe("selected view checkpoints", () => {
     );
     expect(resumed.rebuiltBy).toBe("resume");
     expect(covered(resumed)).toEqual(range(0, 9));
+    expect(resumed.visible.map((node) => node.id)).toEqual(["n0", "n1"]);
     expect(resumed.visible.every((node) => node.end <= 9)).toBe(true);
     store.saveView(resumed);
     expect(store.loadView()).toEqual(resumed);

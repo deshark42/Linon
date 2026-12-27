@@ -8,7 +8,13 @@ import {
   type ViewCheckpoint,
   type ViewConfig,
 } from '../src/view.ts';
-import type { HistoryEvent, Operation, State, SummaryNode } from '../src/core.ts';
+import {
+  pendingMerges,
+  type HistoryEvent,
+  type Operation,
+  type State,
+  type SummaryNode,
+} from '../src/core.ts';
 import { prompts } from '../src/prompts.ts';
 import type { RetentionMeter } from '../src/retention.ts';
 
@@ -66,14 +72,24 @@ function complete(nodes: SummaryNode[]): SummaryNode[] {
   return nodes;
 }
 
-function stateOf(nodes: readonly SummaryNode[], completedSteps: number): State {
+function stateOf(
+  nodes: readonly SummaryNode[],
+  completedSteps: number,
+  shown: readonly string[] = [],
+): State {
+  const byId = new Map(nodes.map((node) => [node.id, node]));
   return {
-    nodes: new Map(nodes.map((node) => [node.id, node])),
-    visible: [],
+    nodes: byId,
+    visible: shown.map((id) => {
+      const node = byId.get(id);
+      if (node === undefined) throw new Error(`missing node ${id}`);
+      return node;
+    }),
     reminders: [],
     tokens: 0,
     nextStep: completedSteps,
     nextLeaf: nodes.filter((node) => node.level === 1).length,
+    ...(shown.length === 0 ? {} : { displayed: new Set(shown) }),
   } as State;
 }
 
@@ -139,6 +155,15 @@ const request = (overrides: Partial<Request> = {}): Request => ({
   estimatedTokens: 1_000,
   ...overrides,
 });
+
+function users(count: number, offset = 0): HistoryEvent[] {
+  return Array.from({ length: count }, (_, index) => ({
+    ids: [`u${offset + index}`],
+    kind: 'user' as const,
+    step: offset + index,
+    read: () => `user ${offset + index}`,
+  }));
+}
 
 function timeline(count: number, tokensAt: Readonly<Record<number, number>> = {}): HistoryEvent[] {
   return Array.from({ length: count }, (_, step) => {
@@ -312,7 +337,10 @@ describe('selectVisible', () => {
 
   test('picks whole subtrees for an even cover budget', () => {
     const nodes = complete(buildLeaves(Array(16).fill(1)));
-    const state = stateOf(nodes, 16);
+    const state = stateOf(nodes, 16, [
+      ...Array.from({ length: 16 }, (_, index) => `n${index}`),
+      ...Array.from({ length: 8 }, (_, index) => `n${index * 2}-${index * 2 + 1}`),
+    ]);
     expect(
       ids(
         selectVisible(
@@ -325,24 +353,48 @@ describe('selectVisible', () => {
     ).toEqual(['n0-3', 'n4-7', 'n8-9', 'n10-11', 'n12', 'n13', 'n14', 'n15']);
   });
 
-  test('spends spare summary slots on the most recent logical parents', () => {
-    const nodes = complete(buildLeaves(Array(32).fill(1)));
-    const state = stateOf(nodes, 32);
+  test('shows only the children when their logical parent cannot display yet', () => {
+    const nodes = complete(buildLeaves(Array(4).fill(1)));
+    const state = stateOf(nodes, 4, ['n0', 'n1', 'n2', 'n3']);
     expect(
       ids(
         selectVisible(
           state,
-          32,
-          config({ visibleSummaries: 4, extraOriginalTokens: 0 }),
+          4,
+          config({ visibleSummaries: 1, extraOriginalTokens: 0 }),
           createMeter(),
         ),
       ),
-    ).toEqual(['n0-15', 'n16-23', 'n24-27', 'n28-31']);
+    ).toEqual(['n0-1', 'n2-3']);
+  });
+
+  test('does not reopen leaves under a displayed parent for originals', () => {
+    const nodes = complete(buildLeaves(Array(4).fill(1)));
+    const state = stateOf(nodes, 4, [
+      'n0',
+      'n1',
+      'n2',
+      'n3',
+      'n0-1',
+      'n2-3',
+    ]);
+    const meter = createMeter({ defaultSummary: 1 });
+    expect(
+      ids(
+        selectVisible(
+          state,
+          4,
+          config({ visibleSummaries: 1, extraOriginalTokens: 1_000 }),
+          meter,
+        ),
+      ),
+    ).toEqual(['n0-3']);
+    expect(meter.calls).toEqual({ step: 0, summary: 0 });
   });
 
   test('keeps a selected parent and never its descendants', () => {
     const nodes = complete(buildLeaves([1, 1]));
-    const state = stateOf(nodes, 2);
+    const state = stateOf(nodes, 2, ['n0', 'n1']);
     const meter = createMeter({ defaultSummary: 1 });
     expect(ids(selectVisible(state, 2, config({ visibleSummaries: 1 }), meter))).toEqual([
       'n0-1',
@@ -357,6 +409,19 @@ describe('selectVisible', () => {
         (node) => node.id !== 'n6-7' && node.id !== 'n4-7' && node.id !== 'n0-7',
       ),
       8,
+      [
+        'n0',
+        'n1',
+        'n2',
+        'n3',
+        'n4',
+        'n5',
+        'n6',
+        'n7',
+        'n0-1',
+        'n2-3',
+        'n4-5',
+      ],
     );
     const selected = selectVisible(
       state,
@@ -372,6 +437,20 @@ describe('selectVisible', () => {
     const state = stateOf(
       nodes.filter((node) => node.id !== 'n0-3' && node.id !== 'n0-7'),
       8,
+      [
+        'n0',
+        'n1',
+        'n2',
+        'n3',
+        'n4',
+        'n5',
+        'n6',
+        'n7',
+        'n0-1',
+        'n2-3',
+        'n4-5',
+        'n6-7',
+      ],
     );
     const selected = selectVisible(
       state,
@@ -379,7 +458,7 @@ describe('selectVisible', () => {
       config({ visibleSummaries: 3, extraOriginalTokens: 0 }),
       createMeter(),
     );
-    expect(ids(selected)).toEqual(['n0-1', 'n2-3', 'n4-5', 'n6-7']);
+    expect(ids(selected)).toEqual(['n0-1', 'n2-3', 'n4-7']);
   });
 
   test('descends through missing parents instead of dropping history', () => {
@@ -393,7 +472,7 @@ describe('selectVisible', () => {
       summary: 'parent n2-3',
       children: ['n2', 'n3'],
     });
-    const state = stateOf(partial, 4);
+    const state = stateOf(partial, 4, ['n0', 'n1', 'n2', 'n3']);
     const selected = selectVisible(
       state,
       4,
@@ -405,7 +484,20 @@ describe('selectVisible', () => {
 
   test('keeps chronological order when parents are available', () => {
     const nodes = complete(buildLeaves(Array(8).fill(1)));
-    const state = stateOf(nodes, 8);
+    const state = stateOf(nodes, 8, [
+      'n0',
+      'n1',
+      'n2',
+      'n3',
+      'n4',
+      'n5',
+      'n6',
+      'n7',
+      'n0-1',
+      'n2-3',
+      'n4-5',
+      'n6-7',
+    ]);
     expect(
       ids(
         selectVisible(
@@ -554,6 +646,45 @@ describe('prepareView', () => {
     applyView(state, view);
     expect(state.visible[0]!.summary).toBe('summary n0');
     expect(state.reminders).toEqual([...view.reminders]);
+  });
+
+  test('counts a real response display for pending work but a manual one only when sent', () => {
+    const events = timeline(4);
+    const n0 = leafOp('n0', 0, 1);
+    const n1 = leafOp('n1', 2, 3);
+    const n2 = leafOp('n2', 4, 5);
+    const n3 = leafOp('n3', 6, 7);
+    const left = mergeOp('n0-1', n0.node, n1.node);
+    const right = mergeOp('n2-3', n2.node, n3.node);
+    const ops = [n0, n1, n2, n3, left, right];
+    const state = stateFrom(ops, events);
+    state.visibleBudget = 1;
+    const rebuilt: ViewCheckpoint = {
+      version: 1,
+      model: 'provider/model',
+      timestamp: 0,
+      consumedSteps: 4,
+      threshold: 96_000,
+      visible: [left.node, right.node],
+      reminders: [],
+      displayed: [],
+      protectedUsers: [],
+      pressure: false,
+      waiting: false,
+      awaitingUsage: false,
+      usageFloor: 4,
+      reminderAnchor: 4,
+      operations: ops.length,
+      rebuiltBy: 'initial',
+    };
+
+    applyView(state, rebuilt);
+    expect([...(state.displayed ?? [])].sort()).toEqual(['n0-1', 'n2-3']);
+    expect(pendingMerges(state)).toEqual([['n0-1', 'n2-3', 'n0-3']]);
+
+    applyView(state, { ...rebuilt, rebuiltBy: 'manual' });
+    expect(state.displayed).toEqual(new Set());
+    expect(pendingMerges(state)).toEqual([]);
   });
 
   test('reuses the display after exactly 72 hours', () => {
@@ -814,7 +945,7 @@ describe('prepareView', () => {
     expect(noticeSteps(low.view)).toEqual([10]);
   });
 
-  test('waits for the staged root merge after the last leaf is created', () => {
+  test('rebuilds as soon as every aligned L2 exists, before the root merge', () => {
     const first = run([], timeline(24), undefined);
     const events = timeline(25, { 24: 132_000 });
     const pressured = run([], events, first.view, { now: 1_000, estimatedTokens: 132_000 });
@@ -831,18 +962,17 @@ describe('prepareView', () => {
       mergeWith(stored, 'n4-5', 'n6-7', 'r24'),
     ];
     const staged = run(ops, events, pressured.view, { now: 2_000, estimatedTokens: 132_000 });
-    expect(staged.view.rebuiltBy).toBe('initial');
-    expect(staged.state.visible).toEqual([]);
-    expect(reminderSteps(staged.view)).toEqual([24]);
+    expect(staged.view.rebuiltBy).toBe('compression');
+    expect(noticeSteps(staged.view)).toEqual([24]);
+    expect(reminderSteps(staged.view)).toEqual([]);
+    expect(ids(staged.state.visible)).toEqual(['n0', 'n1', 'n2', 'n3', 'n4', 'n5', 'n6', 'n7']);
     const root = mergeWith(stored, 'n0-3', 'n4-7', 'r24');
-    const rebuilt = run([...ops, root], events, staged.view, {
+    const later = run([...ops, root], events, staged.view, {
       now: 3_000,
       estimatedTokens: 132_000,
     });
-    expect(rebuilt.view.rebuiltBy).toBe('compression');
-    expect(noticeSteps(rebuilt.view)).toEqual([24]);
-    expect(rebuilt.state.reminders.map((reminder) => reminder.text)).toEqual([notice]);
-    expect(ids(rebuilt.state.visible)).toEqual(['n0', 'n1', 'n2', 'n3', 'n4', 'n5', 'n6', 'n7']);
+    expect(later.view.rebuiltBy).toBe('compression');
+    expect(ids(later.state.visible)).toEqual(['n0', 'n1', 'n2', 'n3', 'n4', 'n5', 'n6', 'n7']);
   });
 
   test('rebuilds once when one response creates the whole summary tree', () => {
@@ -1184,5 +1314,84 @@ describe('prepareView file working set', () => {
     });
     expect(elapsed.view.rebuiltBy).toBe('manual');
     expect(elapsed.state.reminders.map((reminder) => reminder.text)).toEqual([notice]);
+  });
+});
+
+describe('first display accounting', () => {
+  const tight = config({ visibleSummaries: 1, extraOriginalTokens: 0 });
+
+  function mergeOps(): Operation[] {
+    const n0 = leafOp('n0', 0, 1);
+    const n1 = leafOp('n1', 2, 3);
+    return [n0, n1, mergeOp('n0-1', n0.node, n1.node)];
+  }
+
+  test('shows a parent in a manual preview without claiming it was displayed', () => {
+    const events = timeline(4);
+    const ops = mergeOps();
+    const first = run(ops, events, undefined, {}, tight);
+    expect(ids(first.state.visible)).toEqual(['n0', 'n1']);
+    expect(first.view.displayed).toEqual([]);
+
+    const real = run(ops, events, first.view, { now: 1_000 }, tight);
+    expect(real.view.displayed).toEqual(['n0', 'n1']);
+
+    const manual = run(ops, events, real.view, { now: 2_000, manual: true }, tight);
+    expect(manual.view.rebuiltBy).toBe('manual');
+    expect(ids(manual.state.visible)).toEqual(['n0-1']);
+    expect(manual.view.displayed).toEqual(['n0', 'n1']);
+    expect([...(manual.state.displayed ?? [])].sort()).toEqual(['n0', 'n0-1', 'n1']);
+
+    const sent = run(ops, events, manual.view, { now: 3_000 }, tight);
+    expect(sent.view.displayed).toEqual(['n0', 'n1', 'n0-1']);
+  });
+
+  test('keeps first-display evidence through a model switch', () => {
+    const events = timeline(4);
+    const ops = mergeOps();
+    const first = run(ops, events, undefined, { model: 'provider/a' }, tight);
+    const before = run(ops, events, first.view, { model: 'provider/a', now: 1_000 }, tight);
+    expect(before.view.displayed).toEqual(['n0', 'n1']);
+
+    const switched = run(ops, events, before.view, { model: 'provider/b', now: 2_000 }, tight);
+    expect(switched.view.rebuiltBy).toBe('model');
+    expect(ids(switched.state.visible)).toEqual(['n0-1']);
+    expect(switched.view.displayed).toEqual(['n0', 'n1']);
+  });
+
+  test('recomputes the first and latest ten user protections on a rebuild', () => {
+    const events = users(12);
+    const first = run([], events, undefined);
+    expect(first.view.protectedUsers).toEqual([
+      'u0',
+      ...Array.from({ length: 10 }, (_, index) => `u${index + 2}`),
+    ]);
+
+    const grown = [...events, ...users(2, 12)];
+    const again = run([], grown, first.view, { now: 1_000, manual: true });
+    expect(again.view.rebuiltBy).toBe('manual');
+    expect(again.view.protectedUsers).toEqual([
+      'u0',
+      ...Array.from({ length: 10 }, (_, index) => `u${index + 4}`),
+    ]);
+
+    const reused = run([], [...grown, ...users(1, 14)], again.view, { now: 2_000 });
+    expect(reused.view.rebuiltBy).toBe('manual');
+    expect(reused.view.protectedUsers).toEqual(again.view.protectedUsers);
+  });
+
+  test('round-trips display evidence and protected users through JSON', () => {
+    const events = [...timeline(4), ...users(2, 4)];
+    const ops = mergeOps();
+    const first = run(ops, events, undefined, {}, tight);
+    const real = run(ops, events, first.view, { now: 1_000 }, tight);
+    const loaded = JSON.parse(JSON.stringify(real.view)) as ViewCheckpoint;
+    expect(loaded.displayed).toEqual(['n0', 'n1']);
+    expect(loaded.protectedUsers).toEqual(['u4', 'u5']);
+
+    const state = stateFrom(ops, events);
+    applyView(state, loaded);
+    expect(state.displayed).toEqual(new Set(['n0', 'n1']));
+    expect(state.protectedUsers).toEqual(['u4', 'u5']);
   });
 });

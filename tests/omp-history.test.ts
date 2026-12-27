@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
   decompress,
+  protectedUsers,
   restore,
   searchContext,
   type HistoryEvent,
@@ -8,6 +9,7 @@ import {
   type State,
 } from "../src/core.ts";
 import { history } from "../src/omp/history.ts";
+import { prompts } from "../src/prompts.ts";
 import {
   assistantEntry,
   chain,
@@ -32,7 +34,7 @@ function complete(event: HistoryEvent): boolean {
 }
 
 function labelsIn(text: string): string[] {
-  return [...text.matchAll(/^(s\d+|g\d+|n[\d-]+):/gm)].map((match) => match[1]!);
+  return [...text.matchAll(/^(s\d+|g\d+|n[\d-]+) \[/gm)].map((match) => match[1]!);
 }
 
 /** A displayed leaf summary covering every step in `events`. */
@@ -600,20 +602,28 @@ describe("filtered history search", () => {
   });
 
   test("ordinary messages mentioning context tools stay searchable", () => {
+    const intro = userEntry("FIRST_USER_MARK go");
     const reply = assistantEntry([textBlock("done")]);
     const hook = hookEntry("background-task", "HOOK_MARK says ctx_note finished");
-    const reminder = userEntry("USER_MARK also mentions ctx_search");
+    const reminder = userEntry("TARGET_USER_MARK also mentions ctx_search");
     const later = assistantEntry([textBlock("later")]);
-    const events = history(chain([userEntry("go"), reply, hook, reminder, later]));
+    const tail = Array.from({ length: 10 }, (_, index) => [
+      userEntry(`LATER_USER_MARK ${index}`),
+      assistantEntry([textBlock(`later reply ${index}`)]),
+    ]).flat();
+    const events = history(chain([intro, reply, hook, reminder, later, ...tail]));
     const state = leafState(events);
 
     expect(labelsIn(searchContext(state, events, "HOOK_MARK"))).toEqual(["g1"]);
     expect(searchContext(state, events, "HOOK_MARK")).toContain("HOOK_MARK");
     expect(labelsIn(searchContext(state, events, "ctx_note"))).toEqual(["g1"]);
-    expect(labelsIn(searchContext(state, events, "USER_MARK"))).toEqual(["g1"]);
+    expect(labelsIn(searchContext(state, events, "TARGET_USER_MARK"))).toEqual(["g1"]);
+    expect(labelsIn(searchContext(state, events, "FIRST_USER_MARK"))).toEqual([]);
+    expect(searchContext(state, events, "LATER_USER_MARK")).not.toContain("LATER_USER_MARK");
   });
 
   test("an orphan context result is hidden from search but stays in its gap", () => {
+    const intro = userEntry("FIRST_ORPHAN_MARK go");
     const literal = "USER_CTX_SEARCH_MARK mentions ctx_search";
     const payload = userMessage(literal);
     const reminder = "Today: 2026-12-27; cwd: /tmp/work";
@@ -627,7 +637,11 @@ describe("filtered history search", () => {
     const orphan = toolEntry("call_missing", "ctx_note", "ORPHAN_MARK");
     const user = messageEntry(payload);
     const last = assistantEntry([textBlock("LAST_MARK")]);
-    const events = history(chain([placement, first, orphan, user, last]));
+    const tail = Array.from({ length: 10 }, (_, index) => [
+      userEntry(`LATER_ORPHAN_MARK ${index}`),
+      assistantEntry([textBlock(`orphan tail ${index}`)]),
+    ]).flat();
+    const events = history(chain([intro, placement, first, orphan, user, last, ...tail]));
     const state = leafState(events);
 
     for (const keyword of ["ORPHAN_MARK", "ctx_note", "call_missing"]) {
@@ -646,6 +660,10 @@ describe("filtered history search", () => {
     expect(gap).toContain("USER_CTX_SEARCH_MARK");
     expect(gap).toContain("ctx_search");
     expect(gap).toContain(reminder);
+    expect(labelsIn(searchContext(state, events, "FIRST_ORPHAN_MARK"))).toEqual([]);
+    expect(searchContext(state, events, "LATER_ORPHAN_MARK")).not.toContain(
+      "LATER_ORPHAN_MARK",
+    );
   });
 
   test("displayed ancestors still search descendant summaries and raw steps", () => {
@@ -698,5 +716,186 @@ describe("filtered history search", () => {
       "s0",
     ]);
     expect(labelsIn(searchContext(state, events, "ctx_note"))).toEqual(["n0"]);
+    expect(searchContext(state, events, "BOTH_MARK")).toContain("n0 [summary]:");
+  });
+});
+
+describe("search sources", () => {
+  test("labels parallel reads in a long step by their own source, including read ranges", () => {
+    const entries: Parameters<typeof chain>[0] = [userEntry("go")];
+    for (let index = 0; index < 42; index += 1) {
+      entries.push(assistantEntry([textBlock(`reply ${index}`)]));
+    }
+    entries.push(
+      assistantEntry([
+        textBlock("parallel read"),
+        toolCall("call_package", "read", { path: "package.json" }),
+        toolCall("call_session", "read", {
+          path: "src/session.ts",
+          offset: 120,
+          limit: 231,
+        }),
+      ]),
+    );
+    entries.push(toolEntry("call_package", "read", "INTEGRATION_MARK inside scripts"));
+    entries.push(toolEntry("call_session", "read", "SESSION_MARK inside revision"));
+    const events = history(chain(entries));
+    const state = leafState(events);
+
+    expect(steps(events).at(-1)?.step).toBe(42);
+
+    const integration = searchContext(state, events, "INTEGRATION_MARK");
+    expect(integration).toContain("s42 [read package.json]:");
+    expect(integration).toContain("INTEGRATION_MARK");
+
+    const session = searchContext(state, events, "SESSION_MARK");
+    expect(session).toContain("s42 [read src/session.ts:120-350]:");
+    expect(session).toContain("SESSION_MARK");
+  });
+
+  test("labels read ranges and non-read tool actions by their declared source", () => {
+    const assistant = assistantEntry([
+      textBlock("CALL_MARK"),
+      toolCall("call_read", "read", { path: "src/session.ts", offset: 5, limit: 10 }),
+      toolCall("call_grep", "grep", { pattern: "needle", path: "src" }),
+      toolCall("call_bash", "bash", { command: "true" }),
+      toolCall("call_edit", "edit", { path: "src/session.ts" }),
+      toolCall("call_write", "write", { path: "src/other.ts" }),
+    ]);
+    const results = [
+      toolEntry("call_read", "read", "READ_MARK body"),
+      toolEntry("call_grep", "grep", "GREP_MARK match"),
+      toolEntry("call_bash", "bash", "BASH_MARK output"),
+      toolEntry("call_edit", "edit", "EDIT_MARK done"),
+      toolEntry("call_write", "write", "WRITE_MARK done"),
+    ];
+    const events = history(chain([userEntry("go"), assistant, ...results]));
+    const state = leafState(events);
+
+    expect(searchContext(state, events, "CALL_MARK")).toContain("s0 [assistant]:");
+    expect(searchContext(state, events, "READ_MARK")).toContain(
+      "s0 [read src/session.ts:5-14]:",
+    );
+    expect(searchContext(state, events, "GREP_MARK")).toContain("s0 [grep]:");
+    expect(searchContext(state, events, "BASH_MARK")).toContain("s0 [bash]:");
+    expect(searchContext(state, events, "EDIT_MARK")).toContain("s0 [edit]:");
+    expect(searchContext(state, events, "WRITE_MARK")).toContain("s0 [write]:");
+  });
+
+  test("labels a grouped read by every declared target when only one link resolves", () => {
+    const assistant = assistantEntry([
+      textBlock("GROUP_CALL_MARK"),
+      toolCall("call_group", "read", { path: "src/a.ts" }),
+    ]);
+    const result = toolEntry(
+      "call_group",
+      "read",
+      "src/a.ts\nSUCCESS_BODY\n\nsrc/missing.ts\nError: ENOENT: no such file",
+      {
+        isError: true,
+        details: {
+          displayReadTargets: ["src/a.ts", "src/missing.ts"],
+          displayReadTargetLinks: ["/repo/src/a.ts"],
+        },
+      },
+    );
+    const events = history(chain([userEntry("go"), assistant, result]));
+    const state = leafState(events);
+    const found = searchContext(state, events, "ENOENT");
+
+    expect(found).toContain("s0 [read src/a.ts, src/missing.ts]:");
+    expect(found).toContain("Error: ENOENT");
+    expect(found).not.toContain("s0 [read src/a.ts]:");
+    expect(found).not.toContain("s0 [read src/missing.ts]:");
+  });
+
+  test("labels user, developer and harness roles without rewriting their provenance", () => {
+    const intro = userEntry("FIRST_SRC_MARK go");
+    const first = assistantEntry([textBlock("ASSISTANT_SRC_MARK")]);
+    const user = userEntry("USER_SRC_MARK");
+    const developer = messageEntry({ role: "developer", content: "DEVELOPER_SRC_MARK", timestamp: 1 });
+    const harness = hookEntry("background-task", "HARNESS_SRC_MARK");
+    const tail = Array.from({ length: 10 }, (_, index) => [
+      userEntry(`LATER_SRC_MARK ${index}`),
+      assistantEntry([textBlock(`src tail ${index}`)]),
+    ]).flat();
+    const entries = chain([intro, first, user, developer, harness, ...tail]);
+    const events = history(entries);
+    const state = restore(events, [
+      {
+        anchor: first.id,
+        callId: "call-n0",
+        node: { id: "n0", start: 0, end: 1, level: 1, summary: "covered" },
+      },
+    ]);
+    state.visible = [state.nodes.get("n0")!];
+
+    expect(searchContext(state, events, "ASSISTANT_SRC_MARK")).toContain(
+      "s0 [assistant]:",
+    );
+    expect(searchContext(state, events, "USER_SRC_MARK")).toContain("g1 [user]:");
+    expect(searchContext(state, events, "DEVELOPER_SRC_MARK")).toContain(
+      "g1 [developer]:",
+    );
+    expect(searchContext(state, events, "HARNESS_SRC_MARK")).toContain("g1 [custom]:");
+    expect(labelsIn(searchContext(state, events, "FIRST_SRC_MARK"))).toEqual([]);
+    expect(searchContext(state, events, "LATER_SRC_MARK")).not.toContain("LATER_SRC_MARK");
+    expect(developer.message).toMatchObject({ role: "developer", content: "DEVELOPER_SRC_MARK" });
+    expect(harness.message).toMatchObject({ role: "custom", content: "HARNESS_SRC_MARK" });
+  });
+
+  test("limits the excerpt to 200 Unicode code points independently of the label", () => {
+    const assistant = assistantEntry([
+      textBlock(`${"😀".repeat(160)} NEEDLE_MARK ${"😀".repeat(160)}`),
+    ]);
+    const events = history(chain([userEntry("go"), assistant]));
+    const state = leafState(events);
+
+    const found = searchContext(state, events, "NEEDLE_MARK");
+    const line = found.split("\n").find((entry) => entry.startsWith("s0 [assistant]:"));
+    expect(line).toBeDefined();
+    const excerpt = line!.slice(line!.indexOf("]: ") + 3);
+
+    expect([...excerpt]).toHaveLength(200);
+    expect(excerpt).toContain("NEEDLE_MARK");
+    expect(excerpt.startsWith("…")).toBe(true);
+    expect(excerpt.endsWith("…")).toBe(true);
+  });
+
+  test("retains the first and latest users outside search while hidden users stay searchable", () => {
+    const users: ReturnType<typeof userEntry>[] = [];
+    const entries: Parameters<typeof chain>[0] = [];
+    for (let index = 0; index < 12; index += 1) {
+      const user = userEntry(`USER_${index}_MARK`);
+      users.push(user);
+      entries.push(user, assistantEntry([textBlock(`ANSWER_${index}_MARK`)]));
+    }
+    const events = history(chain(entries));
+    const state = restore(events, [
+      {
+        anchor: users[0]!.id,
+        callId: "call-root",
+        node: {
+          id: "n0-11",
+          start: 0,
+          end: 11,
+          level: 2,
+          summary: "covered every turn",
+        },
+      },
+    ]);
+    state.visible = [state.nodes.get("n0-11")!];
+
+    expect(protectedUsers(events)).toEqual(
+      users.filter((_, index) => index !== 1).map((user) => user.id),
+    );
+    expect(searchContext(state, events, "USER_0_MARK")).toBe(prompts.noResults);
+    expect(searchContext(state, events, "USER_2_MARK")).toBe(prompts.noResults);
+    expect(searchContext(state, events, "ANSWER_1_MARK")).toContain("s1 [assistant]:");
+    expect(searchContext(state, events, "USER_1_MARK")).toContain("g1 [user]:");
+    expect(decompress(state, events, "g1")).toContain("USER_1_MARK");
+
+    state.protectedUsers = [];
+    expect(searchContext(state, events, "USER_2_MARK")).toContain("g2 [user]:");
   });
 });

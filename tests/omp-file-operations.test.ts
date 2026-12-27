@@ -173,6 +173,26 @@ describe("fileOperations", () => {
     expect(text.indexOf("[s1]")).toBe(0);
   });
 
+  test("lists only the successful parts of a grouped read in the working set", () => {
+    const grouped = op(
+      "call_group",
+      "read",
+      { path: "src/a.ts, src/missing.ts" },
+      "inspect both files",
+      {
+        text: "src/a.ts\nbody\n\nsrc/missing.ts\nError: ENOENT: no such file",
+        details: {
+          displayReadTargets: ["src/a.ts", "src/missing.ts"],
+          displayReadTargetLinks: ["/repo/src/a.ts"],
+        },
+      },
+    );
+
+    const text = workingSet(step(grouped));
+    expect(text).toBe("[s0] read — inspect both files\n- src/a.ts");
+    expect(text).not.toContain("missing");
+  });
+
   test("renders a magic edit compactly and drops internal-URI backing files", () => {
     const magic = op(
       "call_magic",

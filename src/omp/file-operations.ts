@@ -125,36 +125,65 @@ function pathsFor(tool: FileTool, args: Record<string, unknown>, details: unknow
 
 function readPaths(args: Record<string, unknown>, details: unknown): string[] {
   if (isRecord(details) && (details.isDirectory === true || details.kind === 'url')) return [];
+  if (isRecord(details) && Array.isArray(details.displayReadTargets)) {
+    const links = details.displayReadTargetLinks;
+    // A delimited result resolves a link for every part that read; a null link
+    // marks a failed part, which contributes nothing to the working set.
+    if (!Array.isArray(links)) return [];
+    const paths: string[] = [];
+    for (const [index, target] of details.displayReadTargets.entries()) {
+      const link = links[index];
+      if (typeof target !== 'string' || target.trim() === '') continue;
+      if (typeof link !== 'string') continue;
+      const display = readDisplayPath(target, [link]);
+      if (display !== '') paths.push(display);
+    }
+    return paths;
+  }
+  return singleReadPath(args, details);
+}
 
-  const grouped = groupedReadPaths(details);
-  if (grouped !== undefined) return grouped;
+/**
+ * The declared paths behind a read result, for a search source label.
+ *
+ * Unlike the working set this keeps directory and URL reads, because the label
+ * describes the call that produced the text. A delimited read lists every part
+ * the call declared, including a failed part whose error text is in the result;
+ * the label is never attributed to one part.
+ */
+export function readSourcePaths(args: Record<string, unknown>, details: unknown): string[] {
+  return [...new Set(readTargetPaths(args, details))];
+}
 
+/**
+ * A delimited read records one display target per part, whether the part
+ * succeeded or failed. A label describes the whole call, so it names every
+ * declared part and never attributes the result to one surviving sibling.
+ */
+function readTargetPaths(args: Record<string, unknown>, details: unknown): string[] {
+  if (isRecord(details) && Array.isArray(details.displayReadTargets)) {
+    const links = Array.isArray(details.displayReadTargetLinks) ? details.displayReadTargetLinks : [];
+    const paths: string[] = [];
+    for (const [index, target] of details.displayReadTargets.entries()) {
+      if (typeof target !== 'string' || target.trim() === '') continue;
+      const link = links[index];
+      const display = readDisplayPath(target, typeof link === 'string' ? [link] : []);
+      if (display !== '') paths.push(display);
+    }
+    // A result without usable targets still came from a declared argument.
+    // Fall back to that argument rather than dropping the label.
+    if (paths.length > 0) return paths;
+    return singleReadPath(args, details);
+  }
+  return singleReadPath(args, details);
+}
+
+function singleReadPath(args: Record<string, unknown>, details: unknown): string[] {
   const declared = typeof args.path === 'string' ? args.path : '';
   if (declared === '') return [];
   const path = translateLegacyReadPath(args, declared);
   const display = readDisplayPath(path, readDetailSources(details));
   return display === '' ? [] : [display];
-}
-
-/**
- * A delimited read records one display target per part. Only a target with a
- * real resolved link survived; a failed part carries null. A successful
- * directory part keeps its link and cannot be told apart here without fs.
- */
-function groupedReadPaths(details: unknown): string[] | undefined {
-  if (!isRecord(details)) return undefined;
-  const targets = details.displayReadTargets;
-  if (!Array.isArray(targets)) return undefined;
-
-  const links = Array.isArray(details.displayReadTargetLinks) ? details.displayReadTargetLinks : [];
-  const paths: string[] = [];
-  for (const [index, target] of targets.entries()) {
-    const link = links[index];
-    if (typeof target !== 'string' || typeof link !== 'string' || link.trim() === '') continue;
-    const display = readDisplayPath(target, [link]);
-    if (display !== '') paths.push(display);
-  }
-  return paths;
 }
 
 function writePaths(args: Record<string, unknown>, details: unknown): string[] {

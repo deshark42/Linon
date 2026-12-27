@@ -3,8 +3,9 @@ import * as zod from "@oh-my-pi/omptype/zod";
 import type { AgentToolResult, ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import type { ImageContent, TextContent } from "@oh-my-pi/pi-ai";
+import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { restore, type SummaryNode } from "../src/core.ts";
-import { history } from "../src/omp/history.ts";
+import { history, project } from "../src/omp/history.ts";
 import { registerTools, type QuerySnapshot, type ToolHost } from "../src/omp/tools.ts";
 import {
   assistantEntry,
@@ -116,6 +117,12 @@ function decompress(target: string, snapshot: QuerySnapshot): Promise<AgentToolR
 function snapshotOf(entries: SessionEntry[]): QuerySnapshot {
   const events = history(entries);
   return { entries, events, ops: [], state: restore(events, []), pressure: false };
+}
+
+function entryMessages(entries: readonly SessionEntry[]): AgentMessage[] {
+  return entries.flatMap((entry) =>
+    entry.type === "message" ? [entry.message as AgentMessage] : [],
+  );
 }
 
 describe("ctx_zoom media", () => {
@@ -247,7 +254,9 @@ describe("ctx_zoom media", () => {
     expect(images(result).map((image) => image.data)).toEqual(["MENTION_IMAGE"]);
   });
 
-  test("includes a gap user's image but not child step images in a merged node", async () => {
+  test("includes both gaps but not child step images in a merged node", async () => {
+    const firstUser = userEntry("first words");
+    const leading = messageEntry({ role: "developer", content: "leading words", timestamp: 1 });
     const first = assistantEntry([textBlock("left raw"), imageBlock("CHILD_LEFT")]);
     const between = messageEntry({
       role: "user",
@@ -255,7 +264,7 @@ describe("ctx_zoom media", () => {
       timestamp: 1,
     });
     const second = assistantEntry([textBlock("right raw"), imageBlock("CHILD_RIGHT")]);
-    const entries = chain([first, between, second]);
+    const entries = chain([firstUser, leading, first, between, second]);
     const snapshot = snapshotOf(entries);
     const left: SummaryNode = { id: "n0", start: 0, end: 0, level: 1, summary: "left summary" };
     const right: SummaryNode = { id: "n1", start: 1, end: 1, level: 1, summary: "right summary" };
@@ -275,6 +284,8 @@ describe("ctx_zoom media", () => {
     const result = await decompress("n0-1", snapshot);
     expect(result.content).toHaveLength(2);
     expect(result.content.filter((block) => block.type === "text")).toHaveLength(1);
+    expect(text(result)).not.toContain("first words");
+    expect(text(result)).toContain("[developer]\nleading words");
     expect(text(result)).toContain("left summary");
     expect(text(result)).toContain("[user]\ngap words");
     expect(text(result)).toContain("right summary");
@@ -313,6 +324,54 @@ describe("ctx_zoom media", () => {
     expect(text(result)).toContain("calling");
     expect(text(result)).not.toContain("second text only");
     expect(images(result).map((image) => image.data)).toEqual(["ASSISTANT_IMAGE", "TOOL_IMAGE"]);
+  });
+
+  test("retains the first and latest users' images but hides an older user's image in projection", () => {
+    const entries: SessionEntry[] = [];
+    for (let index = 0; index < 12; index += 1) {
+      entries.push(
+        messageEntry({
+          role: "user",
+          content: [textBlock(`USER_${index}_MARK`), imageBlock(`USER_IMAGE_${index}`)],
+          timestamp: index,
+        }),
+        assistantEntry([textBlock(`ANSWER_${index}_MARK`)]),
+      );
+    }
+    const linked = chain(entries);
+    const events = history(linked);
+    const node: SummaryNode = {
+      id: "n0-11",
+      start: 0,
+      end: 11,
+      level: 2,
+      summary: "covered every turn",
+    };
+    const state = restore(events, []);
+    state.visible = [node];
+
+    const projected = project(entryMessages(linked), events, state, linked);
+    const users = projected.filter((message) => message.role === "user");
+    const projectedImages = users.flatMap((message) =>
+      Array.isArray(message.content)
+        ? message.content.filter((block): block is ImageContent => block.type === "image")
+        : [],
+    );
+
+    expect(users).toHaveLength(11);
+    expect(projectedImages.map((image) => image.data)).toEqual([
+      "USER_IMAGE_0",
+      "USER_IMAGE_2",
+      "USER_IMAGE_3",
+      "USER_IMAGE_4",
+      "USER_IMAGE_5",
+      "USER_IMAGE_6",
+      "USER_IMAGE_7",
+      "USER_IMAGE_8",
+      "USER_IMAGE_9",
+      "USER_IMAGE_10",
+      "USER_IMAGE_11",
+    ]);
   });
 
   test("ignores branch entries no decompressed event references", async () => {

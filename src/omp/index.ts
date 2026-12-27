@@ -23,6 +23,7 @@ import { collectHistory, history, project, type HistorySnapshot } from "./histor
 import { ManualMeter } from "./meter.ts";
 import { createRetentionMeter } from "./retention.ts";
 import { NativeCompactionPolicy, nativeCompactionCommand, readViewConfig } from "./settings.ts";
+import { registerStats } from "./stats.ts";
 import { registerTools, type QuerySnapshot, type ToolHost } from "./tools.ts";
 
 /**
@@ -563,6 +564,8 @@ class ContextRuntime implements ToolHost {
     state: State;
     snapshot: HistorySnapshot;
     threshold: number | undefined;
+    /** A newly prepared display to persist once projection succeeds. */
+    view: ViewCheckpoint | undefined;
   } {
     const entries = readableBranch(ctx);
     const snapshot = collectHistory(entries);
@@ -571,6 +574,7 @@ class ContextRuntime implements ToolHost {
     const state = restore(events, ops);
     let view = this.#viewFor();
     let threshold: number | undefined;
+    let prepared: ViewCheckpoint | undefined;
     const sideRequest = messages?.some((message) => isSideRequestStart(message)) === true;
     // `context` runs before the turn_start hook for its request; gate on this
     // session's own active run and exclude marked side requests.
@@ -593,16 +597,16 @@ class ContextRuntime implements ToolHost {
           config,
           meter,
         );
-        this.#saveView(view, events);
+        prepared = view;
         threshold = view.threshold;
       } catch (error) {
         this.#pi.logger.error(`memory: context view preparation failed: ${String(error)}`);
-        applyView(state, view);
+        this.#applyView(state, view);
       }
     } else {
-      applyView(state, view);
+      this.#applyView(state, view);
     }
-    return { entries, events, ops, state, snapshot, threshold };
+    return { entries, events, ops, state, snapshot, threshold, view: prepared };
   }
 
   /**
@@ -656,7 +660,7 @@ class ContextRuntime implements ToolHost {
         view.threshold,
         this.lastGuidance(ctx),
       );
-      this.#saveView(view, events);
+      this.saveView(view, events);
       this.#meter.show(session, estimated, prompts.rebuilt(estimated, window));
     } catch (error) {
       const detail = error instanceof Error ? error.message : String(error);
@@ -670,7 +674,20 @@ class ContextRuntime implements ToolHost {
     return this.#store!.loadView();
   }
 
-  #saveView(view: ViewCheckpoint, events: readonly HistoryEvent[]): void {
+  /**
+   * Start from what the model actually saw. A fresh restore carries no display
+   * metadata, so query snapshots and compression batches must apply the saved
+   * checkpoint before any planner reads branch-local state (`displayed`,
+   * protected users). The soft summary budget is configuration, not checkpoint
+   * data, and the planner reads it from the state it is handed.
+   */
+  #applyView(state: State, view: ViewCheckpoint | undefined): void {
+    applyView(state, view);
+    state.visibleBudget = readViewConfig().visibleSummaries;
+  }
+
+  /** Persist a prepared display, or hold it until a real prefix exists. */
+  saveView(view: ViewCheckpoint, events: readonly HistoryEvent[]): void {
     if (events.length === 0) {
       this.#pendingView = view;
       return;
@@ -692,7 +709,7 @@ class ContextRuntime implements ToolHost {
       const events = history(entries);
       if (events.length === 0) return;
       this.#load(ctx, events);
-      this.#saveView(this.#pendingView, events);
+      this.saveView(this.#pendingView, events);
     } catch (error) {
       this.#pi.logger.warn(`memory: initial context view not saved: ${String(error)}`);
     }
@@ -801,6 +818,9 @@ class ContextRuntime implements ToolHost {
       const anchor = this.#anchor(response);
       const ops = this.#load(response.ctx, anchor.events);
       const state = restore(anchor.events, ops);
+      // Validation and the result forecast need the display the model actually
+      // saw, not a freshly selected cover.
+      this.#applyView(state, this.#viewFor());
       return compressBatch(
         state,
         anchor.events,
@@ -833,7 +853,7 @@ class ContextRuntime implements ToolHost {
     const ops = this.#load(ctx, events);
     const state = restore(events, ops);
     const view = this.#viewFor();
-    applyView(state, view);
+    this.#applyView(state, view);
     if (index >= 0) {
       const latest = history(branch).findLast((event) => event.tokens !== undefined);
       if (latest?.tokens !== undefined) state.tokens = latest.tokens;
@@ -894,6 +914,7 @@ class ContextRuntime implements ToolHost {
 export default function memoryContextExtension(pi: ExtensionAPI): void {
   const runtime = new ContextRuntime(pi);
   registerTools(pi, runtime);
+  registerStats(pi);
 
   pi.on("session_start", (_event, ctx) => {
     runtime.cleanup(ctx);
@@ -981,7 +1002,7 @@ export default function memoryContextExtension(pi: ExtensionAPI): void {
     const sideRequest = event.messages.some((message) => isSideRequestStart(message));
     if (sideRequest || !runtime.prepare(ctx)) return undefined;
     try {
-      const { entries, events, state, snapshot, threshold } = runtime.projection(ctx, event.messages);
+      const { entries, events, state, snapshot, threshold, view } = runtime.projection(ctx, event.messages);
       const messages = project(event.messages, events, state, entries, snapshot);
       if (threshold !== undefined) {
         const guidance = prompts.system(threshold);
@@ -994,6 +1015,9 @@ export default function memoryContextExtension(pi: ExtensionAPI): void {
           });
         }
       }
+      // Persist only after projection succeeds: a failed projection never
+      // becomes the basis for the next request's first-display accounting.
+      if (view !== undefined) runtime.saveView(view, events);
       return { messages };
     } catch (error) {
       pi.logger.error(`memory: context projection failed: ${String(error)}`);

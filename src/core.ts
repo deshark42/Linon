@@ -1,3 +1,4 @@
+import { defaultVisibleSummaries, planCover } from './plan.ts';
 import { prompts, summaryTokenLimit } from './prompts.ts';
 
 /**
@@ -14,6 +15,8 @@ export type RecordInput = {
   tokens?: number;
   role?: string;
   read: (mode?: ReadMode) => string;
+  /** Labeled slices of this record for search, in original order. */
+  search?: () => Iterable<{ source: string; text: string }>;
 };
 
 export type HistoryEvent = {
@@ -24,6 +27,8 @@ export type HistoryEvent = {
   tokens?: number;
   role?: string;
   read: (mode?: ReadMode) => string;
+  /** Labeled slices of this event for search, in original order. */
+  search?: () => Iterable<{ source: string; text: string }>;
 };
 
 export type SummaryNode = {
@@ -54,6 +59,12 @@ export type State = {
   tokens: number;
   nextStep: number;
   nextLeaf: number;
+  /** IDs displayed by a real request; defaults to the current visible IDs. */
+  displayed?: ReadonlySet<string>;
+  /** Soft budget for the summary display, when a view froze one. */
+  visibleBudget?: number;
+  /** User message IDs protected at the last rebuild. */
+  protectedUsers?: readonly string[];
 };
 
 export type CompressResult = ({ node: SummaryNode } | { error: string }) & { report?: string };
@@ -155,6 +166,7 @@ export function groupEvents(records: readonly RecordInput[]): HistoryEvent[] {
       ...(complete === false ? { complete } : {}),
       ...(builder.tokens !== undefined ? { tokens: builder.tokens } : {}),
       ...(builder.role !== undefined ? { role: builder.role } : {}),
+      search: () => searchRecords(builder.records),
       read: (mode?: ReadMode) => {
         if (mode === undefined) {
           return builder.records.map((record) => record.read()).join(SUMMARY_SEPARATOR);
@@ -358,6 +370,21 @@ export function compressBatch(
     if (working.nodes.has(parentId)) {
       fail(callId, `${prompts.errors.duplicate} ${parentId}`);
       return;
+    }
+    // Only merges the next display can use may be created. L2 pairs are always
+    // allowed so leaves are summarized early; higher parents must be pending on
+    // the working state at this point, so a leaf committed earlier in the same
+    // batch can make a dependent L3+ parent newly necessary.
+    if (left.level >= 2) {
+      const pendingParents = new Set(
+        planCover(working, working.visibleBudget ?? defaultVisibleSummaries).pending.map(
+          ([, , parent]) => parent,
+        ),
+      );
+      if (!pendingParents.has(parentId)) {
+        fail(callId, prompts.errors.notNeeded);
+        return;
+      }
     }
     const node: SummaryNode = {
       id: parentId,
@@ -563,7 +590,7 @@ export function compressBatch(
 }
 
 export function pendingMerges(state: State): [string, string, string][] {
-  return pendingPath(state.nextLeaf, state.nodes);
+  return planCover(state, state.visibleBudget ?? defaultVisibleSummaries).pending;
 }
 
 export function decompress(
@@ -583,13 +610,21 @@ export function decompress(
     if (left === undefined || right === undefined) {
       throw new Error(prompts.error(`${prompts.errors.missingChildren} ${node.id}`));
     }
-    // Child raw steps never leak into a parent read; only the two child
-    // summaries and the intervening gap messages (including their media).
-    const between = gapMessages(events, right.start, onEvent);
-    const leftText = renderSummary(left);
-    const rightText = renderSummary(right);
-    if (between.length === 0) return `${leftText}${SUMMARY_SEPARATOR}${rightText}`;
-    return `${leftText}${SUMMARY_SEPARATOR}${between.join(SUMMARY_SEPARATOR)}${SUMMARY_SEPARATOR}${rightText}`;
+    // Child raw steps never leak into a parent read; only the child summaries
+    // and the gap messages the summaries do not already own (including their
+    // media). L2 restores both preceding gaps, except the true first user; a
+    // higher zoom shows only its two direct child summaries.
+    const firstUser = firstUserId(events);
+    const parts: string[] = [];
+    if (node.level === 2) {
+      parts.push(...gapMessages(events, left.start, onEvent, firstUser));
+    }
+    parts.push(renderSummary(left));
+    if (node.level === 2) {
+      parts.push(...gapMessages(events, right.start, onEvent, firstUser));
+    }
+    parts.push(renderSummary(right));
+    return parts.join(SUMMARY_SEPARATOR);
   }
 
   const gap = parseGapId(value);
@@ -613,18 +648,120 @@ export function decompress(
 /**
  * Whether a displayed summary node hides a history event from the projection.
  *
- * A Step is hidden across the node's whole range. A user or independent gap
- * event at step K sits between Steps K - 1 and K, so it is hidden only strictly
- * inside the range. This is the interval `project` applies when it rewrites
- * the provider-bound history.
+ * A Step is hidden across the node's whole range. A gap event at step K sits
+ * between Steps K - 1 and K. L2 and higher summaries consume their leading gap;
+ * L1 summaries consume only gaps strictly inside their range.
  */
-export function nodeCovers(
-  node: Pick<SummaryNode, 'start' | 'end'>,
+function nodeCovers(
+  node: Pick<SummaryNode, 'start' | 'end' | 'level'>,
   step: number,
   kind: HistoryEvent['kind'],
 ): boolean {
   if (step > node.end) return false;
-  return kind === 'step' ? node.start <= step : node.start < step;
+  if (kind === 'step') return node.start <= step;
+  return node.level >= 2 ? step >= node.start : step > node.start;
+}
+
+/**
+ * The displayed summary hiding each history event, if any.
+ *
+ * Steps are hidden across a node's whole range. L2+ summaries also hide the gap
+ * before their first Step; L1 summaries hide only internal gaps. Protected user
+ * messages always stay visible.
+ */
+export function eventCoverage(
+  events: readonly HistoryEvent[],
+  state: State,
+): (SummaryNode | undefined)[] {
+  const coverage = new Array<SummaryNode | undefined>(events.length);
+  const nodes = orderedVisibleNodes(state.visible);
+  if (nodes.length === 0 || events.length === 0) return coverage;
+  const protectedIds = protectedIdSet(state, events);
+  let at = 0;
+  let firstUserSeen = false;
+  for (let index = 0; index < events.length; index += 1) {
+    const event = events[index];
+    const step = event.step;
+    const firstUser = event.kind === 'user' && !firstUserSeen;
+    if (firstUser) firstUserSeen = true;
+    while (at < nodes.length && nodes[at].end < step) at += 1;
+    const node = at < nodes.length ? nodes[at] : undefined;
+    if (node === undefined || node.start > step) continue;
+    if (firstUser || protectedIds.has(event.ids[0])) continue;
+    if (nodeCovers(node, step, event.kind)) coverage[index] = node;
+  }
+  return coverage;
+}
+
+function orderedVisibleNodes(visible: readonly SummaryNode[]): readonly SummaryNode[] {
+  for (let index = 1; index < visible.length; index += 1) {
+    const previous = visible[index - 1];
+    const current = visible[index];
+    if (
+      previous.start > current.start ||
+      (previous.start === current.start && previous.end > current.end)
+    ) {
+      return [...visible].sort(
+        (left, right) =>
+          left.start - right.start ||
+          left.end - right.end ||
+          (left.id < right.id ? -1 : left.id > right.id ? 1 : 0),
+      );
+    }
+  }
+  return visible;
+}
+
+export function protectedUsers(events: readonly HistoryEvent[]): string[] {
+  let first: string | undefined;
+  const tail: string[] = [];
+  for (const event of events) {
+    if (event.kind !== 'user') continue;
+    const id = event.ids[0];
+    if (id === undefined) continue;
+    if (first === undefined) first = id;
+    tail.push(id);
+    if (tail.length > 10) tail.shift();
+  }
+  if (first === undefined) return [];
+  const result = [first];
+  for (const id of tail) {
+    if (id !== first) result.push(id);
+  }
+  return result;
+}
+
+function protectedIdSet(
+  state: State,
+  events: readonly HistoryEvent[],
+): ReadonlySet<string> {
+  return state.protectedUsers !== undefined
+    ? new Set(state.protectedUsers)
+    : new Set(protectedUsers(events));
+}
+
+function firstUserId(events: readonly HistoryEvent[]): string | undefined {
+  for (const event of events) {
+    if (event.kind === 'user') return event.ids[0];
+  }
+  return undefined;
+}
+
+function eventSource(event: HistoryEvent): string {
+  if (event.role !== undefined) return event.role;
+  return event.kind === 'step' ? 'assistant' : event.kind;
+}
+
+function* searchRecords(
+  records: readonly RecordInput[],
+): IterableIterator<{ source: string; text: string }> {
+  for (const record of records) {
+    if (record.search !== undefined) {
+      yield* record.search();
+      continue;
+    }
+    yield { source: record.role ?? record.kind, text: record.read('search') };
+  }
 }
 
 export function searchContext(
@@ -646,11 +783,12 @@ export function searchContext(
   let matches = 0;
   let done = false;
 
-  const consider = (label: string, text: string): void => {
+  const consider = (id: string, source: string, text: string): void => {
     if (done || !text.includes(keyword)) return;
     if (matches >= offset && selected.length < SEARCH_PAGE_SIZE) {
-      const prefix = `${label}: `;
-      selected.push(prefix + truncateAround(text, keyword, SEARCH_RESULT_LIMIT - prefix.length));
+      selected.push(
+        prompts.searchHit(id, source, truncateAround(text, keyword, SEARCH_RESULT_LIMIT)),
+      );
     }
     matches += 1;
     if (selected.length >= SEARCH_PAGE_SIZE) done = true;
@@ -673,28 +811,55 @@ export function searchContext(
       if (child.children !== undefined) pending.push(...child.children);
     }
   }
+  const buckets = [...descendants.entries()].sort((left, right) => right[0] - left[0]);
+  for (const [, bucket] of buckets) {
+    if (bucket.length <= 1) continue;
+    bucket.sort(
+      (left, right) =>
+        right.start - left.start || (left.id < right.id ? -1 : left.id > right.id ? 1 : 0),
+    );
+  }
+  const emitBucket = (bucket: readonly SummaryNode[]): void => {
+    for (const node of bucket) {
+      if (done) return;
+      consider(node.id, 'summary', node.summary);
+    }
+  };
 
-  // `state.visible` is a chronological, disjoint cover, so one reverse pointer
-  // finds the only node that can hide an event's original position.
-  let shown = state.visible.length - 1;
+  const coverage = eventCoverage(events, state);
+  let bucketAt = 0;
   for (let index = events.length - 1; index >= 0 && !done; index -= 1) {
     const event = events[index];
     const step = event.step;
-    while (shown >= 0 && state.visible[shown].start > step) shown -= 1;
-    const cover = shown >= 0 ? state.visible[shown] : undefined;
-    if (cover !== undefined && nodeCovers(cover, step, event.kind)) {
-      consider(event.kind === 'step' ? `s${step}` : `g${step}`, event.read('search'));
+    // Summaries whose end Step has no retained event still belong after the
+    // newest event at or beyond that step.
+    while (!done && bucketAt < buckets.length && buckets[bucketAt][0] > step) {
+      emitBucket(buckets[bucketAt][1]);
+      bucketAt += 1;
     }
-    if (event.kind !== 'step') continue;
-    const bucket = descendants.get(step);
-    if (bucket === undefined) continue;
-    if (bucket.length > 1) {
-      bucket.sort(
-        (left, right) =>
-          right.start - left.start || (left.id < right.id ? -1 : left.id > right.id ? 1 : 0),
-      );
+    if (done) break;
+    if (coverage[index] !== undefined) {
+      const id = event.kind === 'step' ? `s${step}` : `g${step}`;
+      if (event.search !== undefined) {
+        for (const item of event.search()) {
+          if (!item.text.includes(keyword)) continue;
+          consider(id, item.source, item.text);
+          break;
+        }
+      } else {
+        consider(id, eventSource(event), event.read('search'));
+      }
     }
-    for (const node of bucket) consider(node.id, node.summary);
+    if (event.kind !== 'step' || done) continue;
+    while (bucketAt < buckets.length && buckets[bucketAt][0] === step) {
+      emitBucket(buckets[bucketAt][1]);
+      bucketAt += 1;
+      if (done) break;
+    }
+  }
+  while (!done && bucketAt < buckets.length) {
+    emitBucket(buckets[bucketAt][1]);
+    bucketAt += 1;
   }
 
   if (selected.length === 0) return prompts.noResults;
@@ -754,6 +919,9 @@ function cloneState(state: State): State {
     tokens: state.tokens,
     nextStep: state.nextStep,
     nextLeaf: state.nextLeaf,
+    ...(state.displayed !== undefined ? { displayed: state.displayed } : {}),
+    ...(state.visibleBudget !== undefined ? { visibleBudget: state.visibleBudget } : {}),
+    ...(state.protectedUsers !== undefined ? { protectedUsers: state.protectedUsers } : {}),
   };
 }
 
@@ -847,29 +1015,11 @@ function parentNode(state: State, node: SummaryNode): SummaryNode | undefined {
 
 function predictedMerges(state: State): [string, string, string][] {
   if (state.nextStep === 0) return [];
-  return pendingPath(state.nextLeaf + 1, state.nodes);
-}
-
-function pendingPath(
-  count: number,
-  nodes: Map<string, SummaryNode>,
-): [string, string, string][] {
-  const result: [string, string, string][] = [];
-  for (let width = 2; width <= count; width *= 2) {
-    const half = width / 2;
-    for (let start = 0; start + width <= count; start += width) {
-      const parent = `n${start}-${start + width - 1}`;
-      if (nodes.has(parent)) continue;
-      const left =
-        half === 1 ? `n${start}` : `n${start}-${start + half - 1}`;
-      const right =
-        half === 1
-          ? `n${start + half}`
-          : `n${start + half}-${start + width - 1}`;
-      result.push([left, right, parent]);
-    }
-  }
-  return result;
+  return planCover(
+    state,
+    state.visibleBudget ?? defaultVisibleSummaries,
+    state.nextLeaf + 1,
+  ).pending;
 }
 
 function findAnchorIndex(events: readonly HistoryEvent[], anchor: string): number {
@@ -952,10 +1102,14 @@ function gapMessages(
   events: readonly HistoryEvent[],
   gap: number,
   onEvent?: (event: HistoryEvent) => void,
+  excludeId?: string,
 ): string[] {
   const parts: string[] = [];
   for (const event of events) {
     if (event.kind === 'step' || event.step !== gap) continue;
+    if (excludeId !== undefined && event.kind === 'user' && event.ids[0] === excludeId) {
+      continue;
+    }
     parts.push(labeled(event));
     onEvent?.(event);
   }
