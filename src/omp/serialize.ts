@@ -9,6 +9,8 @@ import type {
   VideoReferenceContent,
 } from '@oh-my-pi/pi-ai';
 import type { FileMentionMessage } from '@oh-my-pi/pi-coding-agent/session/transcript/messages';
+import type { ReadMode } from '../core.ts';
+import { CONTEXT_TOOLS } from './context-tools.ts';
 
 export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -34,14 +36,15 @@ function blockText(block: TextContent | ImageContent | AudioContent | VideoRefer
   }
 }
 
-export function serializeMessage(message: AgentMessage): string {
+export function serializeMessage(message: AgentMessage, mode?: ReadMode): string {
   switch (message.role) {
     case 'user':
     case 'developer':
       return contentText(message.content);
     case 'assistant':
-      return assistantText(message);
+      return assistantText(message, mode);
     case 'toolResult':
+      if (mode === 'search' && CONTEXT_TOOLS[message.toolName] === true) return '';
       return toolResultText(message);
     case 'custom':
     case 'hookMessage':
@@ -70,25 +73,36 @@ function fileText(file: FileMentionMessage['files'][number]): string {
   return parts.length === 0 ? '[empty file]' : parts.join('\n');
 }
 
-function assistantText(message: AssistantMessage): string {
-  return message.content
-    .map((block) => {
-      switch (block.type) {
-        case 'text':
-          return block.text;
-        case 'thinking':
-          return `[thinking]\n${block.thinking}`;
-        case 'redactedThinking':
-          return `[redacted thinking]\n${block.data}`;
-        case 'toolCall':
-          return toolCallText(block);
-        case 'image':
-          return `[image ${block.mimeType}]`;
-        default:
-          return `[${(block as { type: string }).type}]`;
-      }
-    })
-    .join('\n');
+type AssistantBlock = AssistantMessage['content'][number];
+
+function assistantBlockText(block: AssistantBlock): string {
+  switch (block.type) {
+    case 'text':
+      return block.text;
+    case 'thinking':
+      return `[thinking]\n${block.thinking}`;
+    case 'redactedThinking':
+      return `[redacted thinking]\n${block.data}`;
+    case 'toolCall':
+      return toolCallText(block);
+    case 'image':
+      return `[image ${block.mimeType}]`;
+    default:
+      return `[${(block as { type: string }).type}]`;
+  }
+}
+
+function assistantText(message: AssistantMessage, mode?: ReadMode): string {
+  let text = '';
+  let separator = '';
+  for (const block of message.content) {
+    if (mode === 'search' && block.type === 'toolCall' && CONTEXT_TOOLS[block.name] === true) {
+      continue;
+    }
+    text += separator + assistantBlockText(block);
+    separator = '\n';
+  }
+  return text;
 }
 
 function toolCallText(call: ToolCall): string {
@@ -107,9 +121,14 @@ export function startsWithReminder(message: AgentMessage, reminder: string): boo
   return block?.type === 'text' && block.text === reminder;
 }
 
-export function prefixRead(message: AgentMessage, reminder: string, read: () => string): string {
-  if (startsWithReminder(message, reminder)) return read();
-  return `${reminder}\n\n${read()}`;
+export function prefixRead(
+  message: AgentMessage,
+  reminder: string,
+  read: (mode?: ReadMode) => string,
+  mode?: ReadMode,
+): string {
+  if (startsWithReminder(message, reminder)) return read(mode);
+  return `${reminder}\n\n${read(mode)}`;
 }
 
 export function messageTimestamp(message: AgentMessage): number {

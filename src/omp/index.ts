@@ -16,6 +16,7 @@ import type { RetentionMeter } from "../retention.ts";
 import { prompts } from "../prompts.ts";
 import { cleanupSessions, Store } from "../store.ts";
 import { adjustmentThreshold, applyView, prepareView, type ViewCheckpoint, type ViewConfig } from "../view.ts";
+import { CONTEXT_TOOLS } from "./context-tools.ts";
 import { estimateContext } from "./estimate.ts";
 import { fileOperations } from "./file-operations.ts";
 import { collectHistory, history, project, type HistorySnapshot } from "./history.ts";
@@ -23,14 +24,6 @@ import { ManualMeter } from "./meter.ts";
 import { createRetentionMeter } from "./retention.ts";
 import { NativeCompactionPolicy, nativeCompactionCommand, readViewConfig } from "./settings.ts";
 import { registerTools, type QuerySnapshot, type ToolHost } from "./tools.ts";
-
-const CONTEXT_TOOLS: Record<string, true> = {
-  ctx_note: true,
-  ctx_revise: true,
-  ctx_zoom: true,
-  ctx_search: true,
-  ctx_status: true,
-};
 
 /**
  * A host can bind these hooks without admitting any extension-contributed

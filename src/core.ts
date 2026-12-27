@@ -1,5 +1,11 @@
 import { prompts, summaryTokenLimit } from './prompts.ts';
 
+/**
+ * An explicit read mode. `search` drops harness-internal tool traffic from the
+ * text; callers that omit it keep the complete event.
+ */
+export type ReadMode = 'search';
+
 export type RecordInput = {
   id: string;
   kind: 'assistant' | 'user' | 'toolResult' | 'other';
@@ -7,7 +13,7 @@ export type RecordInput = {
   callId?: string;
   tokens?: number;
   role?: string;
-  read: () => string;
+  read: (mode?: ReadMode) => string;
 };
 
 export type HistoryEvent = {
@@ -17,7 +23,7 @@ export type HistoryEvent = {
   complete?: boolean;
   tokens?: number;
   role?: string;
-  read: () => string;
+  read: (mode?: ReadMode) => string;
 };
 
 export type SummaryNode = {
@@ -149,7 +155,17 @@ export function groupEvents(records: readonly RecordInput[]): HistoryEvent[] {
       ...(complete === false ? { complete } : {}),
       ...(builder.tokens !== undefined ? { tokens: builder.tokens } : {}),
       ...(builder.role !== undefined ? { role: builder.role } : {}),
-      read: () => builder.records.map((record) => record.read()).join(SUMMARY_SEPARATOR),
+      read: (mode?: ReadMode) => {
+        if (mode === undefined) {
+          return builder.records.map((record) => record.read()).join(SUMMARY_SEPARATOR);
+        }
+        const parts: string[] = [];
+        for (const record of builder.records) {
+          const text = record.read(mode);
+          if (text.length > 0) parts.push(text);
+        }
+        return parts.join(SUMMARY_SEPARATOR);
+      },
     };
   });
 }
@@ -667,7 +683,7 @@ export function searchContext(
     while (shown >= 0 && state.visible[shown].start > step) shown -= 1;
     const cover = shown >= 0 ? state.visible[shown] : undefined;
     if (cover !== undefined && nodeCovers(cover, step, event.kind)) {
-      consider(event.kind === 'step' ? `s${step}` : `g${step}`, event.read());
+      consider(event.kind === 'step' ? `s${step}` : `g${step}`, event.read('search'));
     }
     if (event.kind !== 'step') continue;
     const bucket = descendants.get(step);

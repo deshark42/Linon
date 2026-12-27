@@ -1,5 +1,12 @@
 import { describe, expect, test } from "bun:test";
-import type { HistoryEvent } from "../src/core.ts";
+import {
+  decompress,
+  restore,
+  searchContext,
+  type HistoryEvent,
+  type Operation,
+  type State,
+} from "../src/core.ts";
 import { history } from "../src/omp/history.ts";
 import {
   assistantEntry,
@@ -22,6 +29,24 @@ function steps(events: readonly HistoryEvent[]): HistoryEvent[] {
 
 function complete(event: HistoryEvent): boolean {
   return event.complete !== false;
+}
+
+function labelsIn(text: string): string[] {
+  return [...text.matchAll(/^(s\d+|g\d+|n[\d-]+):/gm)].map((match) => match[1]!);
+}
+
+/** A displayed leaf summary covering every step in `events`. */
+function leafState(events: readonly HistoryEvent[], summary = "leaf summary"): State {
+  const end = Math.max(0, ...events.map((event) => event.step));
+  const state = restore(events, [
+    {
+      anchor: events[0]!.ids[0]!,
+      callId: "call-leaf",
+      node: { id: "n0", start: 0, end, level: 1, summary },
+    },
+  ]);
+  state.visible = [state.nodes.get("n0")!];
+  return state;
 }
 
 describe("steps", () => {
@@ -324,5 +349,354 @@ describe("branches and recovery", () => {
     expect(events.map((event) => event.kind)).toEqual(["other", "user", "step"]);
     expect(events[0]!.read()).toContain("native prior summary");
     expect(events.map((event) => event.read()).join("\n")).not.toContain("discarded before compaction");
+  });
+});
+
+describe("filtered history search", () => {
+  test("mixed steps keep prose and ordinary tools but hide the five context tools", () => {
+    const user = userEntry("go");
+    const assistant = assistantEntry([
+      textBlock("mixed prose PROSE_MARK"),
+      toolCall("call_note", "ctx_note", { start: "s0", summary: "NOTE_ARG_MARK" }),
+      toolCall("call_zoom", "ctx_zoom", { target: "ZOOM_ARG_MARK" }),
+      toolCall("call_search", "ctx_search", { keyword: "SEARCH_ARG_MARK" }),
+      toolCall("call_revise", "ctx_revise", { node: "n0", summary: "REVISE_ARG_MARK" }),
+      toolCall("call_status", "ctx_status", {}),
+      toolCall("call_read", "read", { path: "ORDINARY_ARG_MARK.txt" }),
+    ]);
+    const results = [
+      toolEntry("call_read", "read", "ORDINARY_RESULT_MARK"),
+      toolEntry("call_status", "ctx_status", "STATUS_RESULT_MARK"),
+      toolEntry("call_zoom", "ctx_zoom", "ZOOM_ERROR_MARK", {
+        isError: true,
+        content: [
+          textBlock("ZOOM_ERROR_MARK"),
+          { type: "image", mimeType: "image/png", data: "abc" },
+        ],
+      }),
+      toolEntry("call_revise", "ctx_revise", "REVISE_ERROR_MARK", { isError: true }),
+      toolEntry("call_search", "ctx_search", "SEARCH_RESULT_MARK"),
+      toolEntry("call_note", "ctx_note", "NOTE_RESULT_MARK"),
+    ];
+    const events = history(chain([user, assistant, ...results]));
+    const state = leafState(events);
+
+    expect(events.map((event) => [event.kind, event.step])).toEqual([
+      ["user", 0],
+      ["step", 0],
+    ]);
+    expect(events[1]!.ids).toEqual([assistant.id, ...results.map((entry) => entry.id)]);
+    expect(complete(events[1]!)).toBe(true);
+
+    expect(labelsIn(searchContext(state, events, "PROSE_MARK"))).toEqual(["s0"]);
+    expect(labelsIn(searchContext(state, events, "ORDINARY_ARG_MARK"))).toEqual(["s0"]);
+    expect(labelsIn(searchContext(state, events, "ORDINARY_RESULT_MARK"))).toEqual(["s0"]);
+
+    const hidden = [
+      "ctx_note",
+      "call_note",
+      "NOTE_ARG_MARK",
+      "NOTE_RESULT_MARK",
+      "ctx_zoom",
+      "call_zoom",
+      "ZOOM_ARG_MARK",
+      "ZOOM_ERROR_MARK",
+      "ctx_search",
+      "call_search",
+      "SEARCH_ARG_MARK",
+      "SEARCH_RESULT_MARK",
+      "ctx_revise",
+      "call_revise",
+      "REVISE_ARG_MARK",
+      "REVISE_ERROR_MARK",
+      "ctx_status",
+      "call_status",
+      "STATUS_RESULT_MARK",
+      "image/png",
+    ];
+    for (const keyword of hidden) {
+      const found = searchContext(state, events, keyword);
+      expect(labelsIn(found)).toEqual([]);
+      expect(found).not.toContain(keyword);
+    }
+  });
+
+  test("a pure context-tool step contributes nothing", () => {
+    const assistant = assistantEntry([
+      toolCall("call_pure", "ctx_status", { note: "PURE_ARG_MARK" }),
+    ]);
+    const result = toolEntry("call_pure", "ctx_status", "PURE_RESULT_MARK", { isError: true });
+    const events = history(chain([userEntry("go"), assistant, result]));
+    const state = leafState(events);
+
+    expect(events[1]!.ids).toEqual([assistant.id, result.id]);
+    expect(complete(events[1]!)).toBe(true);
+
+    const none = searchContext(state, events, "never-present");
+    for (const keyword of ["PURE_ARG_MARK", "PURE_RESULT_MARK", "ctx_status", "call_pure"]) {
+      expect(searchContext(state, events, keyword)).toBe(none);
+    }
+  });
+
+  test("late and parallel context results keep their step identity but stay hidden", () => {
+    const assistant = assistantEntry([
+      toolCall("call_a", "ctx_note", { summary: "LATE_ARG_MARK" }),
+      toolCall("call_b", "ctx_zoom", { target: "PARALLEL_ARG_MARK" }),
+    ]);
+    const next = assistantEntry([textBlock("NEXT_MARK")]);
+    const late = toolEntry("call_a", "ctx_note", "LATE_RESULT_MARK");
+    const parallel = toolEntry("call_b", "ctx_zoom", "PARALLEL_RESULT_MARK", { isError: true });
+    const events = history(chain([userEntry("go"), assistant, next, late, parallel]));
+    const state = leafState(events);
+
+    expect(steps(events).map((event) => event.step)).toEqual([0, 1]);
+    expect(events[1]!.ids).toEqual([assistant.id, late.id, parallel.id]);
+    expect(events[2]!.ids).toEqual([next.id]);
+    expect(complete(events[1]!)).toBe(true);
+
+    expect(labelsIn(searchContext(state, events, "NEXT_MARK"))).toEqual(["s1"]);
+    for (const keyword of [
+      "LATE_ARG_MARK",
+      "LATE_RESULT_MARK",
+      "PARALLEL_ARG_MARK",
+      "PARALLEL_RESULT_MARK",
+      "ctx_note",
+      "ctx_zoom",
+    ]) {
+      expect(labelsIn(searchContext(state, events, keyword))).toEqual([]);
+    }
+  });
+
+  test("prose, thinking and ordinary payloads naming context tools stay searchable", () => {
+    const assistant = assistantEntry([
+      { type: "thinking", thinking: "THINK_MARK mentions ctx_note" },
+      textBlock("TEXT_MARK mentions ctx_search"),
+      toolCall("call_plain", "read", {
+        path: "docs/ctx_revise.md",
+        note: "ARG_MARK literal [toolCall ctx_note call_hidden] header",
+      }),
+      toolCall("call_near", "ctx_search_helper", { keyword: "NEAR_MARK" }),
+    ]);
+    const results = [
+      toolEntry(
+        "call_plain",
+        "read",
+        "RESULT_MARK [toolResult ctx_zoom call_fake error] mentions ctx_status",
+      ),
+      toolEntry("call_near", "ctx_search_helper", "NEAR_RESULT_MARK"),
+    ];
+    const events = history(chain([userEntry("go"), assistant, ...results]));
+    const state = leafState(events);
+
+    for (const keyword of [
+      "THINK_MARK",
+      "TEXT_MARK",
+      "ctx_note",
+      "ctx_search",
+      "ctx_revise",
+      "ARG_MARK",
+      "call_hidden",
+      "NEAR_MARK",
+      "ctx_search_helper",
+      "RESULT_MARK",
+      "ctx_zoom",
+      "call_fake",
+      "ctx_status",
+      "NEAR_RESULT_MARK",
+    ]) {
+      expect(labelsIn(searchContext(state, events, keyword))).toEqual(["s0"]);
+    }
+  });
+
+  test("an excerpt for a neighboring hit never reveals filtered content", () => {
+    const assistant = assistantEntry([
+      textBlock("NEIGHBOR_HIT"),
+      toolCall("call_hidden", "ctx_note", { summary: "REMOVED_NEIGHBOR" }),
+      toolCall("call_plain", "read", { path: "plain.txt" }),
+    ]);
+    const results = [
+      toolEntry("call_plain", "read", `${"z".repeat(400)} TAIL_MARK`),
+      toolEntry("call_hidden", "ctx_note", "REMOVED_RESULT"),
+    ];
+    const events = history(chain([userEntry("go"), assistant, ...results]));
+    const state = leafState(events);
+
+    const found = searchContext(state, events, "NEIGHBOR_HIT");
+    expect(labelsIn(found)).toEqual(["s0"]);
+    expect(found).toContain("NEIGHBOR_HIT");
+    expect(found).not.toContain("REMOVED_NEIGHBOR");
+    expect(found).not.toContain("REMOVED_RESULT");
+    expect(found).not.toContain("ctx_note");
+    expect(found).not.toContain("call_hidden");
+
+    expect(labelsIn(searchContext(state, events, "REMOVED_NEIGHBOR"))).toEqual([]);
+    expect(labelsIn(searchContext(state, events, "REMOVED_RESULT"))).toEqual([]);
+
+    const tail = searchContext(state, events, "TAIL_MARK");
+    expect(labelsIn(tail)).toEqual(["s0"]);
+    expect(tail).not.toContain("ctx_note");
+  });
+
+  test("paging counts only retained matches", () => {
+    const entries = [userEntry("go")];
+    for (let index = 0; index < 12; index += 1) {
+      entries.push(assistantEntry([textBlock(`PAGE_MARK ordinary ${index}`)]));
+      entries.push(
+        assistantEntry([
+          toolCall(`call_page_${index}`, "ctx_note", { summary: "PAGE_MARK hidden" }),
+        ]),
+      );
+      entries.push(toolEntry(`call_page_${index}`, "ctx_note", "PAGE_MARK hidden result"));
+    }
+    const events = history(chain(entries));
+    const state = leafState(events);
+
+    expect(labelsIn(searchContext(state, events, "PAGE_MARK", 1))).toEqual([
+      "s22",
+      "s20",
+      "s18",
+      "s16",
+      "s14",
+      "s12",
+      "s10",
+      "s8",
+      "s6",
+      "s4",
+    ]);
+    expect(labelsIn(searchContext(state, events, "PAGE_MARK", 2))).toEqual(["s2", "s0"]);
+    expect(labelsIn(searchContext(state, events, "PAGE_MARK", 3))).toEqual([]);
+  });
+
+  test("decompression keeps the original context-tool calls and results", () => {
+    const assistant = assistantEntry([
+      toolCall("call_note", "ctx_note", { summary: "NOTE_ARG_MARK" }),
+      toolCall("call_zoom", "ctx_zoom", { target: "s0" }),
+    ]);
+    const results = [
+      toolEntry("call_zoom", "ctx_zoom", "ZOOM_ERROR_MARK", {
+        isError: true,
+        content: [
+          textBlock("ZOOM_ERROR_MARK"),
+          { type: "image", mimeType: "image/png", data: "abc" },
+        ],
+      }),
+      toolEntry("call_note", "ctx_note", "NOTE_RESULT_MARK"),
+    ];
+    const events = history(chain([userEntry("go"), assistant, ...results]));
+    const state = leafState(events);
+
+    for (const target of ["s0", "n0"]) {
+      const original = decompress(state, events, target);
+      expect(original).toContain("[toolCall ctx_note call_note]");
+      expect(original).toContain("NOTE_ARG_MARK");
+      expect(original).toContain("[toolResult ctx_note call_note]");
+      expect(original).toContain("NOTE_RESULT_MARK");
+      expect(original).toContain("[toolCall ctx_zoom call_zoom]");
+      expect(original).toContain("ZOOM_ERROR_MARK");
+      expect(original).toContain("[toolResult ctx_zoom call_zoom error]");
+      expect(original).toContain("[image image/png]");
+    }
+    expect(labelsIn(searchContext(state, events, "NOTE_ARG_MARK"))).toEqual([]);
+  });
+
+  test("ordinary messages mentioning context tools stay searchable", () => {
+    const reply = assistantEntry([textBlock("done")]);
+    const hook = hookEntry("background-task", "HOOK_MARK says ctx_note finished");
+    const reminder = userEntry("USER_MARK also mentions ctx_search");
+    const later = assistantEntry([textBlock("later")]);
+    const events = history(chain([userEntry("go"), reply, hook, reminder, later]));
+    const state = leafState(events);
+
+    expect(labelsIn(searchContext(state, events, "HOOK_MARK"))).toEqual(["g1"]);
+    expect(searchContext(state, events, "HOOK_MARK")).toContain("HOOK_MARK");
+    expect(labelsIn(searchContext(state, events, "ctx_note"))).toEqual(["g1"]);
+    expect(labelsIn(searchContext(state, events, "USER_MARK"))).toEqual(["g1"]);
+  });
+
+  test("an orphan context result is hidden from search but stays in its gap", () => {
+    const literal = "USER_CTX_SEARCH_MARK mentions ctx_search";
+    const payload = userMessage(literal);
+    const reminder = "Today: 2026-12-27; cwd: /tmp/work";
+    const placement = customEntry("date-cwd-reminder", {
+      conversation: `user:${payload.timestamp}:`,
+      turn: `user:${payload.timestamp}:`,
+      reminder,
+      placement: "prefix",
+    });
+    const first = assistantEntry([textBlock("FIRST_MARK")]);
+    const orphan = toolEntry("call_missing", "ctx_note", "ORPHAN_MARK");
+    const user = messageEntry(payload);
+    const last = assistantEntry([textBlock("LAST_MARK")]);
+    const events = history(chain([placement, first, orphan, user, last]));
+    const state = leafState(events);
+
+    for (const keyword of ["ORPHAN_MARK", "ctx_note", "call_missing"]) {
+      const found = searchContext(state, events, keyword);
+      expect(labelsIn(found)).toEqual([]);
+      expect(found).not.toContain(keyword);
+    }
+
+    expect(labelsIn(searchContext(state, events, "USER_CTX_SEARCH_MARK"))).toEqual(["g1"]);
+    expect(labelsIn(searchContext(state, events, "ctx_search"))).toEqual(["g1"]);
+    expect(labelsIn(searchContext(state, events, reminder))).toEqual(["g1"]);
+
+    const gap = decompress(state, events, "g1");
+    expect(gap).toContain("ORPHAN_MARK");
+    expect(gap).toContain("ctx_note");
+    expect(gap).toContain("USER_CTX_SEARCH_MARK");
+    expect(gap).toContain("ctx_search");
+    expect(gap).toContain(reminder);
+  });
+
+  test("displayed ancestors still search descendant summaries and raw steps", () => {
+    const entries = [userEntry("go")];
+    for (let step = 0; step < 4; step += 1) {
+      entries.push(assistantEntry([textBlock(`BOTH_MARK step ${step}`)]));
+    }
+    const events = history(chain(entries));
+    const stepEvent = (step: number): HistoryEvent =>
+      events.find((event) => event.kind === "step" && event.step === step)!;
+    const operations: Operation[] = [
+      {
+        anchor: stepEvent(0).ids[0]!,
+        callId: "call-n0",
+        node: {
+          id: "n0",
+          start: 0,
+          end: 1,
+          level: 1,
+          summary: "BOTH_MARK left mentions ctx_note",
+        },
+      },
+      {
+        anchor: stepEvent(2).ids[0]!,
+        callId: "call-n1",
+        node: { id: "n1", start: 2, end: 3, level: 1, summary: "BOTH_MARK right" },
+      },
+      {
+        anchor: stepEvent(3).ids[0]!,
+        callId: "call-root",
+        node: {
+          id: "n0-1",
+          start: 0,
+          end: 3,
+          level: 2,
+          summary: "BOTH_MARK root",
+          children: ["n0", "n1"],
+        },
+      },
+    ];
+    const state = restore(events, operations);
+    state.visible = [state.nodes.get("n0-1")!];
+
+    expect(labelsIn(searchContext(state, events, "BOTH_MARK"))).toEqual([
+      "s3",
+      "n1",
+      "s2",
+      "s1",
+      "n0",
+      "s0",
+    ]);
+    expect(labelsIn(searchContext(state, events, "ctx_note"))).toEqual(["n0"]);
   });
 });

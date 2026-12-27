@@ -294,7 +294,7 @@ function collect(entries: readonly SessionEntry[]): HistorySnapshot {
         : {}),
       ...(message.role === 'toolResult' ? { callId: message.toolCallId } : {}),
       ...(tokens === undefined ? {} : { tokens }),
-      read: () => serializeMessage(message),
+      read: (mode) => serializeMessage(message, mode),
     });
   };
 
@@ -374,7 +374,7 @@ function collect(entries: readonly SessionEntry[]): HistorySnapshot {
     const message = rawByEntry.get(event.ids[0] ?? '')?.[0];
     if (message === undefined) continue;
     const read = event.read;
-    event.read = () => prefixRead(message, reminder, read);
+    event.read = (mode) => prefixRead(message, reminder, read, mode);
   }
 
   const controls: { id: string; reminder: string; anchor: HistoryEvent }[] = [];

@@ -824,6 +824,97 @@ describe("omp extension", () => {
   );
 
   test(
+    "folds context tool traffic out of rebuilt searches but keeps zoom readback",
+    async () => {
+      await withEnv(
+        {
+          OMP_CONTEXT_VISIBLE_SUMMARIES: "1",
+          OMP_CONTEXT_EXTRA_ORIGINAL_TOKENS: "0",
+        },
+        async () => {
+          const { session, server } = await startHarness(
+            [
+              reply("RAW_EVIDENCE_MARK alpha"),
+              calls(
+                { name: "ctx_search", arguments: { keyword: "FOLDED_QUERY_MARK" } },
+                { name: "ctx_zoom", arguments: { target: "s0" } },
+              ),
+              calls(
+                { name: "ctx_note", arguments: { source: "s0", summary: "LEAF_ZERO_MARK" } },
+                { name: "ctx_note", arguments: { source: "s1", summary: "LEAF_ONE_MARK" } },
+              ),
+              calls({
+                name: "ctx_note",
+                arguments: { source: ["n0", "n1"], summary: "ROOT_SUMMARY_MARK" },
+              }),
+              reply("noted"),
+              calls(
+                { name: "ctx_search", arguments: { keyword: "FOLDED_QUERY_MARK" } },
+                { name: "ctx_search", arguments: { keyword: "RAW_EVIDENCE_MARK" } },
+                { name: "ctx_search", arguments: { keyword: "LEAF_ZERO_MARK" } },
+                { name: "ctx_search", arguments: { keyword: "ROOT_SUMMARY_MARK" } },
+                { name: "ctx_search", arguments: { keyword: "[n0-1 | s0-1]" } },
+                { name: "ctx_zoom", arguments: { target: "s1" } },
+              ),
+              reply("inspected"),
+            ],
+            { mode: "tui", ui: recordingUi([]) },
+          );
+
+          await session.prompt("alpha");
+          await session.prompt("note it");
+          expect(server.requestCount).toBe(5);
+          const notes = toolResults(session).filter(
+            (result) => result.toolName === "ctx_note",
+          );
+          expect(notes.every((result) => result.isError !== true)).toBe(true);
+          expect(notes.map((result) => details(result).node)).toEqual(["n0", "n1", "n0-1"]);
+
+          const runner = session.extensionRunner;
+          if (runner === undefined) throw new Error("extension runner missing");
+          expect((await runner.emitInput("/compact", undefined, "interactive")).handled).toBe(true);
+          expect(server.requestCount).toBe(5);
+
+          await session.prompt("inspect");
+          expect(server.requestCount).toBe(7);
+          const rebuilt = serializedBody(server, 5);
+          expect(rebuilt).toContain("[n0-1 | s0-1]\\n\\nROOT_SUMMARY_MARK");
+          expect(count(rebuilt, "[n0-1 | s0-1]")).toBe(1);
+          expect(rebuilt).not.toContain("RAW_EVIDENCE_MARK");
+          expect(rebuilt).not.toContain("FOLDED_QUERY_MARK");
+
+          const searches = toolResults(session).filter(
+            (result) => result.toolName === "ctx_search",
+          );
+          expect(searches.map((result) => messageText(result))).toEqual([
+            prompts.noResults,
+            prompts.noResults,
+            "s0: RAW_EVIDENCE_MARK alpha",
+            "n0: LEAF_ZERO_MARK",
+            prompts.noResults,
+            prompts.noResults,
+          ]);
+
+          const expanded = findResult(
+            session,
+            "ctx_zoom",
+            (result) => messageText(result).includes("[toolCall ctx_search"),
+          );
+          expect(expanded.isError).not.toBe(true);
+          const expandedText = messageText(expanded);
+          expect(expandedText).toContain("[toolCall ctx_search ");
+          expect(expandedText).toContain("FOLDED_QUERY_MARK");
+          expect(expandedText).toContain("[toolResult ctx_search ");
+          expect(expandedText).toContain(prompts.noResults);
+          expect(expandedText).toContain("[toolCall ctx_zoom ");
+          expect(expandedText).toContain("RAW_EVIDENCE_MARK");
+        },
+      );
+    },
+    30_000,
+  );
+
+  test(
     "reports invalid ranges, duplicates, gaps and still applies valid calls",
     async () => {
       const { session, server } = await startHarness([
