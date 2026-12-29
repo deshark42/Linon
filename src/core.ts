@@ -893,19 +893,21 @@ export function searchContext(
   return selected.join('\n');
 }
 
-export type StatusReminder = {
-  /** Reminder stage reached (1-4). */
-  stage: number;
-  /** Token estimate at which the harness rebuilds without a request. */
-  forceThreshold: number;
-  /** Estimated size of the request this reminder will accompany. */
-  estimatedTokens: number;
-};
+export type StatusReminder =
+  | 'periodic'
+  | {
+      /** Reminder stage reached (1-4). */
+      stage: number;
+      /** Token estimate at which the harness rebuilds without a request. */
+      forceThreshold: number;
+      /** Estimated size of the request this reminder will accompany. */
+      estimatedTokens: number;
+    };
 
 export function status(state: State, reminder?: StatusReminder): string {
-  const tokens = reminder === undefined ? state.tokens : reminder.estimatedTokens;
+  const staged = reminder !== undefined && reminder !== 'periodic' ? reminder : undefined;
+  const tokens = staged === undefined ? state.tokens : staged.estimatedTokens;
   const lines = [
-    REMINDER_OPEN,
     `${prompts.contextLabel} ${formatCount(tokens)} ${prompts.tokenUnit}`,
     `${prompts.visibleSummariesLabel} ${state.visible.length}`,
     `${prompts.nextStepLabel} s${state.nextStep}`,
@@ -914,23 +916,22 @@ export function status(state: State, reminder?: StatusReminder): string {
   const pending = pendingMerges(state);
   const planned = new Set(pending.map((pair) => pair.join('\u0000')));
   if (pending.length > 0) {
-    lines.push(prompts.pendingLabel);
+    lines.push('', prompts.pendingLabel);
     pushMergeLines(lines, pending);
   }
   const predicted = predictedMerges(state).filter(
     (pair) => !planned.has(pair.join('\u0000')),
   );
   if (predicted.length > 0) {
-    lines.push(prompts.predictedLabel);
+    lines.push('', prompts.predictedLabel(state.nextLeaf));
     pushMergeLines(lines, predicted);
   }
-  lines.push(
-    reminder === undefined
+  if (reminder === undefined) return lines.join('\n');
+  const hint =
+    reminder === 'periodic'
       ? prompts.hint
-      : prompts.rebuildHint(reminder.stage, reminder.forceThreshold),
-  );
-  lines.push(REMINDER_CLOSE);
-  return lines.join('\n');
+      : prompts.rebuildHint(reminder.stage, reminder.forceThreshold);
+  return `${REMINDER_OPEN}\n${lines.join('\n')}\n\n${hint}\n${REMINDER_CLOSE}`;
 }
 
 export function renderSummary(node: SummaryNode): string {
@@ -1001,7 +1002,7 @@ function buildReport(state: State, revisedIds: readonly string[]): string {
   const ancestors = ancestorsOf(state, revisedIds);
   if (ancestors.length > 0) {
     lines.push(prompts.ancestorsLabel);
-    for (const node of ancestors) lines.push(`- ${node.id}: ${node.summary}`);
+    for (const node of ancestors) lines.push(prompts.ancestor(node.id, node.summary));
   }
   return lines.join('\n');
 }

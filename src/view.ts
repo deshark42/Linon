@@ -454,7 +454,7 @@ export function prepareView(
       reminders.push(
         freezeReminder({
           after: Math.max(0, completedSteps - 1),
-          text: status(state),
+          text: status(state, 'periodic'),
         }),
       );
       reminderAnchor = completedSteps;
@@ -523,7 +523,7 @@ export function prepareView(
     reminders.push(
       freezeReminder({
         after: Math.max(0, completedSteps - 1),
-        text: status(state),
+        text: status(state, 'periodic'),
       }),
     );
     reminderAnchor = completedSteps;

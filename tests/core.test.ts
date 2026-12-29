@@ -1232,8 +1232,8 @@ describe("revision", () => {
     expect(result.report).toBe(
       [
         prompts.ancestorsLabel,
-        "- n0-1: left draft",
-        "- n0-3: root draft",
+        prompts.ancestor("n0-1", "left draft"),
+        prompts.ancestor("n0-3", "root draft"),
       ].join("\n"),
     );
     expect(result.report).not.toContain(prompts.pendingLabel);
@@ -2158,30 +2158,50 @@ describe("renderSummary and status", () => {
     const state = restore(events, ops);
     state.visible = [state.nodes.get("n0-1")!, state.nodes.get("n2")!];
     const output = status(state);
-    expect(output.replace(/[,\s]/g, "")).toContain("142356");
-    expect(output).toContain(prompts.contextLabel);
-    expect(output).toContain(prompts.tokenUnit);
-    expect(output).toContain(prompts.visibleSummariesLabel);
-    expect(output).toContain(prompts.nextStepLabel);
-    expect(output).toContain(prompts.nextLeafLabel);
-    expect(output).toContain("s15");
-    expect(output).toContain("n3");
+    expect(output).toBe([
+      `${prompts.contextLabel} 142,356 ${prompts.tokenUnit}`,
+      `${prompts.visibleSummariesLabel} 2`,
+      `${prompts.nextStepLabel} s15`,
+      `${prompts.nextLeafLabel} n3`,
+      "",
+      prompts.predictedLabel(3),
+      prompts.merge("n2", "n3"),
+    ].join("\n"));
+    expect(output).not.toContain("<context-reminder>");
+    expect(output).not.toContain(prompts.hint);
   });
 
-  test("renders a staged rebuild reminder against the provided estimate", () => {
+  test("wraps periodic and staged reminders with their own hint", () => {
     const state = restore(timeline(5), []);
     state.tokens = 5;
-    const output = status(state);
-    expect(output).not.toContain(prompts.rebuildHint(1, 192_000));
-    expect(output).toContain(prompts.hint);
+    const plain = status(state);
+    expect(plain).toBe([
+      `${prompts.contextLabel} 5 ${prompts.tokenUnit}`,
+      `${prompts.visibleSummariesLabel} 0`,
+      `${prompts.nextStepLabel} s0`,
+      `${prompts.nextLeafLabel} n0`,
+    ].join("\n"));
+
+    const periodic = status(state, "periodic");
+    expect(periodic).toBe(
+      `<context-reminder>\n${plain}\n\n${prompts.hint}\n</context-reminder>`,
+    );
 
     const reminder = status(state, {
       stage: 2,
       forceThreshold: 192_000,
       estimatedTokens: 160_000,
     });
-    expect(reminder).toContain(`${prompts.contextLabel} 160,000 ${prompts.tokenUnit}`);
-    expect(reminder).toContain(prompts.rebuildHint(2, 192_000));
+    expect(reminder).toBe(
+      "<context-reminder>\n" +
+        [
+          `${prompts.contextLabel} 160,000 ${prompts.tokenUnit}`,
+          `${prompts.visibleSummariesLabel} 0`,
+          `${prompts.nextStepLabel} s0`,
+          `${prompts.nextLeafLabel} n0`,
+        ].join("\n") +
+        `\n\n${prompts.rebuildHint(2, 192_000)}\n</context-reminder>`,
+    );
     expect(reminder).not.toContain(prompts.hint);
     expect(reminder).not.toContain(prompts.rebuildHint(1, 192_000));
   });
@@ -2197,17 +2217,28 @@ describe("renderSummary and status", () => {
     const first = prompts.merge("n0", "n1");
     const second = prompts.merge("n2", "n3");
     const preview = prompts.merge("n4", "n5");
-    expect(output).toContain(`${prompts.pendingLabel}\n${first}\n${second}`);
+    expect(output).toBe([
+      `${prompts.contextLabel} 0 ${prompts.tokenUnit}`,
+      `${prompts.visibleSummariesLabel} 0`,
+      `${prompts.nextStepLabel} s25`,
+      `${prompts.nextLeafLabel} n5`,
+      "",
+      prompts.pendingLabel,
+      first,
+      second,
+      "",
+      prompts.predictedLabel(5),
+      preview,
+    ].join("\n"));
     expect(output.indexOf(first)).toBeLessThan(output.indexOf(second));
-    expect(output).toContain(`${prompts.predictedLabel}\n${preview}`);
-    expect(output.indexOf(prompts.predictedLabel)).toBeGreaterThan(
+    expect(output.indexOf(prompts.predictedLabel(5))).toBeGreaterThan(
       output.lastIndexOf(second),
     );
     expect(output.split(first)).toHaveLength(2);
     expect(output.split(second)).toHaveLength(2);
     expect(output.split(preview)).toHaveLength(2);
     expect(output.split(prompts.pendingLabel)).toHaveLength(2);
-    expect(output.split(prompts.predictedLabel)).toHaveLength(2);
+    expect(output.split(prompts.predictedLabel(5))).toHaveLength(2);
     expect(output).not.toContain("n0-1");
     expect(output).not.toContain("n2-3");
     expect(output).not.toContain("n4-5");
@@ -2226,10 +2257,10 @@ describe("renderSummary and status", () => {
     state.visible = viewOf(state, "n0-1", "n2");
     const output = status(state);
     expect(output).not.toContain(prompts.pendingLabel);
-    expect(output).toContain(prompts.predictedLabel);
     const preview = prompts.merge("n2", "n3");
-    expect(output).toContain(`${prompts.predictedLabel}\n${preview}`);
+    expect(output).toContain(`\n\n${prompts.predictedLabel(3)}\n${preview}`);
     expect(output.split(preview)).toHaveLength(2);
+    expect(output).not.toContain("\n\n\n");
     expect(output).not.toContain("n2-3");
   });
 
@@ -2249,14 +2280,14 @@ describe("renderSummary and status", () => {
     const higher = prompts.merge("n0-1", "n2-3");
     expect(output).toContain(`${prompts.pendingLabel}\n${higher}`);
     expect(output.split(higher)).toHaveLength(2);
-    expect(output).not.toContain(prompts.predictedLabel);
+    expect(output).not.toContain(prompts.predictedLabel(state.nextLeaf));
     expect(output).not.toContain("n0-3");
 
     state.visibleBudget = 2;
     const relaxed = status(state);
     expect(relaxed).not.toContain(prompts.pendingLabel);
-    expect(relaxed.split(prompts.predictedLabel)).toHaveLength(2);
-    const preview = relaxed.slice(relaxed.indexOf(prompts.predictedLabel));
+    expect(relaxed.split(prompts.predictedLabel(state.nextLeaf))).toHaveLength(2);
+    const preview = relaxed.slice(relaxed.indexOf(prompts.predictedLabel(state.nextLeaf)));
     expect(preview).toContain(higher);
     expect(preview.split(higher)).toHaveLength(2);
     expect(relaxed).not.toContain("n0-3");
@@ -2275,7 +2306,7 @@ describe("renderSummary and status", () => {
     state.visible = viewOf(state, "n0-1", "n2-3", "n4-5", "n6", "n7");
     state.visibleBudget = 2;
     const output = status(state);
-    expect(output).not.toContain(prompts.predictedLabel);
+    expect(output).not.toContain(prompts.predictedLabel(state.nextLeaf));
     const leafMerge = prompts.merge("n6", "n7");
     const higher = prompts.merge("n0-1", "n2-3");
     expect(output).toContain(`${prompts.pendingLabel}\n${leafMerge}\n${higher}`);
@@ -2300,7 +2331,7 @@ describe("renderSummary and status", () => {
     state.visible = viewOf(state, "n0-1", "n2-3");
     const output = status(state);
     expect(output).not.toContain(prompts.pendingLabel);
-    expect(output).not.toContain(prompts.predictedLabel);
+    expect(output).not.toContain(prompts.predictedLabel(state.nextLeaf));
     expect(output).not.toContain(prompts.merge("n0", "n1"));
     expect(output).not.toContain(prompts.merge("n2", "n3"));
     expect(output).not.toContain(prompts.merge("n0-1", "n2-3"));
@@ -2326,6 +2357,10 @@ describe("renderSummary and status", () => {
     expect(output.split(first)).toHaveLength(2);
     expect(output.split(second)).toHaveLength(2);
     expect(output).toContain(prompts.rebuildHint(2, 192_000));
+    expect(output.startsWith("<context-reminder>\n")).toBe(true);
+    expect(output.endsWith(`\n\n${prompts.rebuildHint(2, 192_000)}\n</context-reminder>`)).toBe(
+      true,
+    );
   });
 });
 

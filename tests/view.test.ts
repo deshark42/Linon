@@ -1179,6 +1179,10 @@ describe('prepareView', () => {
     expect(reminderSteps(at40.view)).toEqual([39]);
     expect(reminderTexts(at40.view)[0]).toContain(prompts.hint);
     expect(reminderTexts(at40.view)[0]).not.toContain('will rebuild automatically');
+    expect(reminderTexts(at40.view)[0]!.startsWith('<context-reminder>\n')).toBe(true);
+    expect(reminderTexts(at40.view)[0]!.endsWith(`\n\n${prompts.hint}\n</context-reminder>`)).toBe(
+      true,
+    );
     expect(at40.view.reminders[0]!.atGapEnd).toBeUndefined();
     const at80 = run([], timeline(80, { 79: 1_000 }), at40.view, { now: 3_000 });
     expect(reminderSteps(at80.view)).toEqual([39, 79]);
@@ -1258,6 +1262,11 @@ describe('prepareView', () => {
     expect(text).not.toContain('ctx_note');
     expect(text).not.toContain('→');
     expect(text).toContain(prompts.rebuildHint(1, 115_200));
+    expect(text).toContain(`Context: 96,000 tokens`);
+    expect(text.startsWith('<context-reminder>\n')).toBe(true);
+    expect(text.endsWith(`\n\n${prompts.rebuildHint(1, 115_200)}\n</context-reminder>`)).toBe(
+      true,
+    );
   });
 
   test('does not backfill a periodic reminder onto an existing session', () => {

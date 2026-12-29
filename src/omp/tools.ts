@@ -73,7 +73,7 @@ export function registerTools(pi: ExtensionAPI, host: ToolHost): void {
   });
   const reviseParameters = z.object({
     node: z.string().describe(prompts.node),
-    summary: z.string().describe(prompts.summary),
+    summary: z.string().describe(prompts.replacementSummary),
   });
   const decompressParameters = z.object({
     target: z.string().describe(prompts.target),
@@ -135,7 +135,10 @@ export function registerTools(pi: ExtensionAPI, host: ToolHost): void {
           const text = withReport(result.error, result);
           return textResult(text, { error: result.error, report: result.report }, true);
         }
-        const text = withReport(prompts.revised(result.node.id), result);
+        const text = withReport(
+          prompts.revised(result.node.id, result.tokens, result.exact),
+          result,
+        );
         return textResult(text, { node: result.node.id, report: result.report });
       } catch (error) {
         return failure(error);

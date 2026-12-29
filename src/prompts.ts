@@ -4,6 +4,10 @@ function tokenCount(tokens: number): string {
   return `${tokens.toLocaleString('en-US')} ${tokens === 1 ? 'token' : 'tokens'}`;
 }
 
+function summaryUsage(tokens: number, exact: boolean): string {
+  return `${exact ? '' : '≤'}${tokens}/${summaryTokenLimit} tokens`;
+}
+
 export const prompts = {
   system: (threshold: number, forceThreshold: number): string => [
     '# Context Management',
@@ -40,21 +44,22 @@ export const prompts = {
     'Summarize what you said, did and learned during the specified steps. Include relevant harness messages within the range.',
     'When merging step summaries, include the user and harness messages preceding each group of steps. After a context rebuild, a higher-level summary may replace everything it covers, including user messages.',
   ].join('\n\n'),
-  revise: 'Correct a summary. Check the returned ancestors for related errors.',
-  zoom: 'Read original steps, gap messages or child summaries without replacing history.',
-  search: 'Search hidden history for exact, case-sensitive text. Returns excerpts, newest first.',
+  revise: 'Replace an existing summary. Check its ancestors for errors introduced by the original summary and revise them if necessary.',
+  zoom: 'Read earlier messages or expand a summary by one level. A step summary returns the original steps. A merged summary returns its two child summaries and any messages it covers directly.',
+  search: 'Search messages and lower-level summaries hidden by the summaries in your current context. Returns excerpts, newest first, with their sources and IDs for `ctx_zoom`.',
   searchHit: (id: string, source: string, excerpt: string): string => `${id} [${source}]: ${excerpt}`,
-  status: 'Check usage, summary progress and upcoming merges.',
-  rebuild: 'Request a rebuild after this response’s tools finish. No reminder required.',
-  rebuildRequested: 'Rebuild queued until all tools in this response finish.',
+  status: 'Check context usage, the next unsummarized step, and pending or upcoming merges.',
+  rebuild: 'Request a context rebuild using saved summaries. You can call this at any time, including alongside `ctx_note`. The harness waits for all tools in this response to finish before rebuilding.',
+  rebuildRequested: 'Done.',
   rebuildRetry: 'The harness could not rebuild context. You can retry with `ctx_rebuild`.',
   projectionFailed: 'The harness could not apply the saved context view to this request. Check the visible history before continuing.',
   source: 'Start at the first unsummarized step. Use `"s0"` for a single step or `"s0-5"` for an inclusive range containing no user messages. To merge summaries, pass the two IDs in the order shown, e.g. `["n0", "n1"]`.',
   summary: `One sentence or paragraph, at most ${summaryTokenLimit} tokens.`,
   node: 'Summary ID like `"n1"` or `"n0-3"`.',
-  target: 'Node `"n0-1"`, step `"s5"`, range `"s5-9"` or gap `"g5"` before s5.',
-  keyword: 'Text to find.',
-  page: 'Starts at `1`. Up to 10 matches per page.',
+  replacementSummary: `The complete replacement summary, at most ${summaryTokenLimit} tokens.`,
+  target: 'A single step `"s5"`, an inclusive range `"s5-9"`, the messages between s4 and s5 `"g5"`, or a summary `"n0"` or `"n0-1"`.',
+  keyword: 'Exact, case-sensitive text to find.',
+  page: 'Optional. Defaults to `1`. Up to 10 matches per page.',
   statsUnavailable: 'Could not read statistics for the selected session.',
   stats: (tokens: number, hitRate: number | undefined): string => [
     `Compression cost (summaries)  ~${tokenCount(tokens)}`,
@@ -69,17 +74,19 @@ export const prompts = {
   rebuildFailed: (detail: string): string => `Could not rebuild context. ${detail}`,
   blocked: 'Native context compaction is disabled. Run /compact without arguments to rebuild from saved summaries, or /handoff --local to export the session.',
   success: (id: string, tokens: number, exact: boolean): string =>
-    `Saved ${id} (${exact ? '' : '≤'}${tokens}/${summaryTokenLimit} tokens).`,
-  revised: (id: string): string => `Updated summary ${id}.`,
+    `Saved ${id} (${summaryUsage(tokens, exact)}).`,
+  revised: (id: string, tokens: number, exact: boolean): string =>
+    `Updated ${id} (${summaryUsage(tokens, exact)}).`,
   error: (detail: string): string => `Context error: ${detail}`,
   contextLabel: 'Context:',
   tokenUnit: 'tokens',
   visibleSummariesLabel: 'Visible summaries:',
   nextStepLabel: 'Next unsummarized step:',
   nextLeafLabel: 'Next leaf:',
-  predictedLabel: 'Save the next leaf before these merges:',
+  predictedLabel: (nextLeaf: number): string => `After saving n${nextLeaf}:`,
   pendingLabel: 'Pending merges:',
-  ancestorsLabel: 'Check these ancestors for the same issue:',
+  ancestorsLabel: 'Ancestors:',
+  ancestor: (id: string, summary: string): string => `${id}: ${summary}`,
   merge: (left: string, right: string): string => `${left}, ${right}`,
   hint: 'Consider summarizing completed steps at a natural pause.',
   rebuildHint: (stage: number, forceThreshold: number): string => {

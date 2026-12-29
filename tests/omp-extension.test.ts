@@ -604,8 +604,8 @@ describe("omp extension", () => {
       const revision = findResult(session, "ctx_revise");
       expect(revision.isError).not.toBe(true);
       expect(messageText(revision)).toBe(
-        `${prompts.revised("n0")}\n\n` +
-          `${prompts.ancestorsLabel}\n- n0-1: merged zero-one`,
+        `${prompts.revised("n0", tokenizer.countTokens("leaf zero revised", "strict"), true)}\n\n` +
+          `${prompts.ancestorsLabel}\n${prompts.ancestor("n0-1", "merged zero-one")}`,
       );
 
       const expanded = findResult(
@@ -636,8 +636,12 @@ describe("omp extension", () => {
       expect(messageText(searched)).toBe(prompts.noResults);
 
       const status = findResult(session, "ctx_status");
-      expect(messageText(status)).toContain(prompts.nextLeafLabel);
-      expect(messageText(status)).toContain("n2");
+      const statusText = messageText(status);
+      expect(statusText).toContain(prompts.nextLeafLabel);
+      expect(statusText).toContain("n2");
+      expect(statusText).not.toContain("<context-reminder>");
+      expect(statusText).not.toContain(prompts.hint);
+      expect(statusText).not.toContain(prompts.rebuildHint(1, 192_000));
 
       const final = serializedBody(server, 8);
       expect(final).toContain("alpha done");
@@ -1385,9 +1389,16 @@ describe("omp extension", () => {
         expect(sameFirst).toContain("enc-switch");
         expect(markerIds(sameModel.server, 0)).toEqual([0, 1, 2]);
         expect(sameFirst).not.toContain("[n0 | s0]");
+        const tokenizer = new Tokenizer(scriptedModel(sameModel.server.url));
         const revised = findResult(sameModel.session, "ctx_revise");
         expect(revised.isError).not.toBe(true);
-        expect(messageText(revised)).toContain(prompts.revised("n0"));
+        expect(messageText(revised)).toBe(
+          prompts.revised(
+            "n0",
+            tokenizer.countTokens("switch summary revised", "strict"),
+            true,
+          ),
+        );
         await sameModel.dispose();
 
         const switched = await startHarness([reply("delta reply")], {
