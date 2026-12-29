@@ -2,6 +2,7 @@
   "name": "omp-context-tree",
   "version": "0.1.0",
   "private": true,
+  "license": "SEE LICENSE IN LICENSE",
   "type": "module",
   "description": "Binary summary tree context compression for omp",
   "omp": {
