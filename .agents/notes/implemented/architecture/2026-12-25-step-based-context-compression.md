@@ -70,6 +70,8 @@ omp 的 `turnIndex` 在 `agent_start` 时归零，不能直接用作跨轮次的
 
 Agent 负责维护摘要之间的一致性。Harness 在纠错结果中列出该节点已有的祖先 ID 和摘要正文，供 Agent 检查错误是否向上传播。Agent 只修正实际受到影响的祖先。Harness 不自动使祖先失效，也不强制重新生成。
 
+[暂存叶子摘要提案](../../proposed/feature/2026-12-29-pending-step-summaries.md)讨论如何允许 Agent 先总结后面的 Step，并用 `ctx_revise` 按范围修订或删除尚未入树的摘要。
+
 ### 按 Gap 检索和解压消息
 
 Gap 指 Step 之间的间隔，编号等于该位置之前已完成的 Step 数。`g0` 在首个 Step 之前，`g5` 在 `s4` 之后、`s5` 之前，即使 `s5` 尚未生成也可以定位。Gap 号只用于检索和解压，无需在会话中插入标记。
