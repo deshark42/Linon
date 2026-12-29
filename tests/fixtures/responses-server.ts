@@ -231,6 +231,17 @@ export function scriptedModel(url: string): Model<"openai-responses"> {
   };
 }
 
+/** Same scripted endpoint, but without provider strict-mode schema rewriting. */
+export function scriptedLooseModel(url: string): Model<"openai-responses"> {
+  const model = scriptedModel(url);
+  return {
+    ...model,
+    id: "gpt-4.1-loose",
+    name: "Scripted Loose",
+    compat: { ...model.compat, supportsStrictMode: false },
+  };
+}
+
 export function scriptedVariantModel(url: string): Model<"openai-responses"> {
   const model = scriptedModel(url);
   return {

@@ -6,9 +6,9 @@ import {
   decompress,
   searchContext,
   status,
+  type Change,
   type CompressResult,
   type HistoryEvent,
-  type Operation,
 } from "../core.ts";
 import { prompts } from "../prompts.ts";
 import { imagesForEvents } from "./media.ts";
@@ -17,7 +17,7 @@ export interface QuerySnapshot {
   /** Branch entries before the invoking assistant response; their ids are `event.ids`. */
   entries: SessionEntry[];
   events: HistoryEvent[];
-  ops: Operation[];
+  ops: Change[];
   state: State;
 }
 
@@ -63,6 +63,34 @@ function withReport(text: string, result: CompressResult): string {
     : `${text}\n\n${result.report}`;
 }
 
+/**
+ * Render a successful compression receipt. Formal summaries, pending summaries
+ * and discarded pending summaries each report their own identity; the pending
+ * body itself is never echoed back.
+ */
+function receipt(
+  result: Exclude<CompressResult, { error: string }>,
+  saved: (id: string, tokens: number, exact: boolean) => string,
+  pendingText: (range: string, tokens: number, exact: boolean) => string,
+): ToolResult {
+  if ("node" in result) {
+    return textResult(withReport(saved(result.node.id, result.tokens, result.exact), result), {
+      node: result.node.id,
+      report: result.report,
+    });
+  }
+  if ("pending" in result) {
+    return textResult(withReport(pendingText(result.pending, result.tokens, result.exact), result), {
+      pending: result.pending,
+      report: result.report,
+    });
+  }
+  return textResult(withReport(prompts.discarded(result.discarded), result), {
+    discarded: result.discarded,
+    report: result.report,
+  });
+}
+
 export function registerTools(pi: ExtensionAPI, host: ToolHost): void {
   const z = pi.zod;
   const compressParameters = z.object({
@@ -72,8 +100,10 @@ export function registerTools(pi: ExtensionAPI, host: ToolHost): void {
     summary: z.string().describe(prompts.summary),
   });
   const reviseParameters = z.object({
-    node: z.string().describe(prompts.node),
-    summary: z.string().describe(prompts.replacementSummary),
+    target: z.string().describe(prompts.reviseTarget),
+    // Required and nullable: an omitted `summary` is invalid input, while an
+    // explicit `null` is the deliberate discard signal.
+    summary: z.string().nullable().describe(prompts.replacementSummary),
   });
   const decompressParameters = z.object({
     target: z.string().describe(prompts.target),
@@ -106,8 +136,7 @@ export function registerTools(pi: ExtensionAPI, host: ToolHost): void {
           const text = withReport(result.error, result);
           return textResult(text, { error: result.error, report: result.report }, true);
         }
-        const text = withReport(prompts.success(result.node.id, result.tokens, result.exact), result);
-        return textResult(text, { node: result.node.id, report: result.report });
+        return receipt(result, prompts.success, prompts.pending);
       } catch (error) {
         return failure(error);
       }
@@ -125,7 +154,7 @@ export function registerTools(pi: ExtensionAPI, host: ToolHost): void {
       try {
         const result = await host.compress(
           toolCallId,
-          params.node,
+          params.target,
           params.summary,
           true,
           signal,
@@ -135,11 +164,7 @@ export function registerTools(pi: ExtensionAPI, host: ToolHost): void {
           const text = withReport(result.error, result);
           return textResult(text, { error: result.error, report: result.report }, true);
         }
-        const text = withReport(
-          prompts.revised(result.node.id, result.tokens, result.exact),
-          result,
-        );
-        return textResult(text, { node: result.node.id, report: result.report });
+        return receipt(result, prompts.revised, prompts.pendingUpdated);
       } catch (error) {
         return failure(error);
       }

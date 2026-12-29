@@ -15,7 +15,7 @@ import {
   unlinkSync,
 } from "node:fs";
 import { basename, dirname, join } from "node:path";
-import type { HistoryEvent, Operation, SummaryNode } from "./core.ts";
+import type { Change, HistoryEvent, Operation, PendingOperation, SummaryNode } from "./core.ts";
 import type { ViewCheckpoint } from "./view.ts";
 
 const DATABASE_NAME = "context.sqlite";
@@ -25,6 +25,9 @@ const SCHEMA_VERSION = 4;
 const SQLITE_MAGIC = "SQLite format 3\u0000";
 const STAGING_RE = /^\.(.+)\.[0-9a-f]{16}\.tmp$/;
 const VIEW_DIGEST_SEED = "step-view-v1";
+const PENDING_CREATE = 2;
+const PENDING_REPLACE = 3;
+const PENDING_DELETE = 4;
 
 const STEP_TABLES = ["step_operations", "step_view_blobs", "step_views"] as const;
 
@@ -47,6 +50,13 @@ const STEP_COLUMNS: Record<string, readonly string[]> = {
   step_view_blobs: ["hash", "body"],
   step_views: ["prefix_digest", "event_count", "boundary_id", "blob_hash", "source_digest"],
 };
+
+const PENDING_INDEXES = `
+  CREATE UNIQUE INDEX IF NOT EXISTS step_operations_pending_creates
+    ON step_operations (anchor, node_id) WHERE revision = 2;
+  CREATE UNIQUE INDEX IF NOT EXISTS step_operations_pending_calls
+    ON step_operations (anchor, call_id) WHERE revision IN (2, 3, 4);
+`;
 
 const STEP_SCHEMA = `
   CREATE TABLE IF NOT EXISTS step_operations (
@@ -94,6 +104,59 @@ type StoredOperation = {
   node: SummaryNode;
   members: string[];
 };
+
+type StoredPending = {
+  seq: number;
+  code: typeof PENDING_CREATE | typeof PENDING_REPLACE | typeof PENDING_DELETE;
+  anchor: string;
+  anchorEvent: string;
+  callId: string;
+  range: string;
+  start: number;
+  end: number;
+  summary: string;
+  members: string[];
+};
+
+type PendingRecord = {
+  start: number;
+  end: number;
+  summary: string;
+  anchor: string;
+  anchorEvent: string;
+};
+
+type StoredChange = StoredOperation | StoredPending;
+
+function isStoredPending(entry: StoredChange): entry is StoredPending {
+  return "code" in entry;
+}
+
+function stepRange(start: number, end: number): string {
+  return start === end ? `s${start}` : `s${start}-${end}`;
+}
+
+function entryFor(
+  change: PendingOperation,
+  anchorEvent: string,
+  range: string,
+  summary: string | null,
+  members: string[],
+): StoredPending {
+  const edit = change.revision === true;
+  return {
+    seq: 0,
+    code: edit ? (summary === null ? PENDING_DELETE : PENDING_REPLACE) : PENDING_CREATE,
+    anchor: change.anchor,
+    anchorEvent,
+    callId: change.callId,
+    range,
+    start: change.pending.start,
+    end: change.pending.end,
+    summary: summary ?? "",
+    members,
+  };
+}
 
 type OperationRow = {
   seq: number;
@@ -360,8 +423,10 @@ export class Store {
   #steps = new Map<number, number>();
   #anchors = new Map<string, number>();
   #knownNodes = new Map<string, SummaryNode>();
-  #memoryOperations: StoredOperation[] = [];
+  #memoryChanges: StoredChange[] = [];
   #memorySequence = 0;
+  #pendingIndexes: Database | null = null;
+  #pending = new Map<number, PendingRecord>();
   #memoryViews = new Map<string, ViewRow>();
   #memoryBlobs = new Map<string, string>();
   #internedViews = new Map<string, ViewCheckpoint>();
@@ -378,16 +443,16 @@ export class Store {
     this.#databasePath = databasePath(sessionFile);
   }
 
-  load(events: readonly HistoryEvent[]): Operation[] {
+  load(events: readonly HistoryEvent[]): Change[] {
     this.#assertOpen();
     this.#events = events;
     this.#loaded = false;
     this.#indexEvents();
 
     if (this.#databasePath === null) {
-      const operations = this.#restoreOperations(this.#memoryOperations);
+      const changes = this.#restoreChanges(this.#memoryChanges);
       this.#loaded = true;
-      return operations;
+      return changes;
     }
 
     this.#inheritPrevious();
@@ -395,6 +460,7 @@ export class Store {
     if (database === null) {
       this.#knownNodes = new Map();
       this.#restored = [];
+      this.#pending = new Map();
       this.#loaded = true;
       return [];
     }
@@ -404,21 +470,27 @@ export class Store {
         "SELECT seq, revision, anchor, anchor_event, call_id, node_id, level, start_step, end_step, summary, left_id, right_id, members FROM step_operations ORDER BY seq",
       )
       .all() as OperationRow[];
-    const stored: StoredOperation[] = [];
+    const stored: StoredChange[] = [];
     for (const row of rows) {
-      const entry = this.#storedOperation(row);
+      const entry = this.#storedChange(row);
       if (entry !== null) stored.push(entry);
     }
-    const operations = this.#restoreOperations(stored);
+    const changes = this.#restoreChanges(stored);
     this.#loaded = true;
-    return operations;
+    return changes;
   }
 
-  commit(operation: Operation): void {
+  commit(change: Change): void {
     this.#assertOpen();
     if (this.#database !== null) this.#assertDatabaseFile();
     if (!this.#loaded) throw new Error("Store.commit requires load() with the current branch events first");
+    if ("pending" in change) {
+      this.#commitPending(change);
+      this.#assertDatabaseFile();
+      return;
+    }
 
+    const operation = change;
     const anchor = operation.anchor;
     const callId = operation.callId;
     const node = operation.node;
@@ -426,13 +498,8 @@ export class Store {
     if (anchor.length === 0) throw new Error("operation anchor must not be empty");
     if (callId.length === 0) throw new Error("operation callId must not be empty");
 
-    const anchorIndex = this.#anchors.get(anchor);
-    if (anchorIndex === undefined) throw new Error(`anchor ${anchor} is not on the current branch`);
-    const anchorEvent = this.#anchorIdentity(anchorIndex, anchor);
-    if (anchorEvent.length === 0) throw new Error(`anchor ${anchor} has no stable identity`);
-    const endIndex = this.#steps.get(node.end);
-    if (endIndex === undefined) throw new Error(`node ${node.id} covers step ${node.end} outside the current branch`);
-    if (anchorIndex <= endIndex) throw new Error(`anchor ${anchor} must follow step ${node.end}`);
+    const { index: anchorIndex, identity: anchorEvent } = this.#branchAnchor(anchor);
+    this.#assertAnchorAfter(anchor, anchorIndex, node.end, `node ${node.id}`);
 
     const seq = operation.revision === true
       ? this.#commitRevision(operation, anchorEvent)
@@ -449,6 +516,9 @@ export class Store {
         },
       });
       this.#sourceDigestCache.clear();
+    }
+    if (operation.revision !== true && node.children === undefined) {
+      this.#consumePending(node.start, node.end);
     }
     this.#assertDatabaseFile();
   }
@@ -708,30 +778,44 @@ export class Store {
     return new Error(`operation ${anchor}/${nodeId} already exists with different data; use a new node id`);
   }
 
-  #leafMembers(node: SummaryNode): string[] {
-    const startIndex = this.#steps.get(node.start);
-    if (startIndex === undefined) throw new Error(`node ${node.id} covers step ${node.start} outside the current branch`);
-    const endIndex = this.#steps.get(node.end);
-    if (endIndex === undefined) throw new Error(`node ${node.id} covers step ${node.end} outside the current branch`);
-    if (startIndex > endIndex) throw new Error(`node ${node.id} covers a gap in the current branch`);
+  #branchAnchor(anchor: string): { index: number; identity: string } {
+    const index = this.#anchors.get(anchor);
+    if (index === undefined) throw new Error(`anchor ${anchor} is not on the current branch`);
+    const identity = this.#anchorIdentity(index, anchor);
+    if (identity.length === 0) throw new Error(`anchor ${anchor} has no stable identity`);
+    return { index, identity };
+  }
+
+  #assertAnchorAfter(anchor: string, anchorIndex: number, end: number, label: string): void {
+    const endIndex = this.#steps.get(end);
+    if (endIndex === undefined) throw new Error(`${label} covers step ${end} outside the current branch`);
+    if (anchorIndex <= endIndex) throw new Error(`anchor ${anchor} must follow step ${end}`);
+  }
+
+  #rangeMembers(start: number, end: number, label: string): string[] {
+    const startIndex = this.#steps.get(start);
+    if (startIndex === undefined) throw new Error(`${label} covers step ${start} outside the current branch`);
+    const endIndex = this.#steps.get(end);
+    if (endIndex === undefined) throw new Error(`${label} covers step ${end} outside the current branch`);
+    if (startIndex > endIndex) throw new Error(`${label} covers a gap in the current branch`);
 
     const members: string[] = [];
-    let expected = node.start;
+    let expected = start;
     for (let index = startIndex; index <= endIndex; index += 1) {
       const event = this.#events[index];
       const identity = this.#identities[index] ?? "";
-      if (event === undefined) throw new Error(`node ${node.id} covers a gap in the current branch`);
+      if (event === undefined) throw new Error(`${label} covers a gap in the current branch`);
       if (identity.length === 0) {
-        throw new Error(`step range ${node.start}-${node.end} contains an event without a stable id`);
+        throw new Error(`step range ${start}-${end} contains an event without a stable id`);
       }
       if (event.kind === "step") {
-        if (event.step !== expected) throw new Error(`node ${node.id} covers a gap in the current branch`);
-        if (event.complete === false) throw new Error(`node ${node.id} covers incomplete step ${event.step}`);
+        if (event.step !== expected) throw new Error(`${label} covers a gap in the current branch`);
+        if (event.complete === false) throw new Error(`${label} covers incomplete step ${event.step}`);
         expected += 1;
       }
       members.push(identity);
     }
-    if (expected !== node.end + 1) throw new Error(`node ${node.id} covers a gap in the current branch`);
+    if (expected !== end + 1) throw new Error(`${label} covers a gap in the current branch`);
     return members;
   }
 
@@ -739,7 +823,7 @@ export class Store {
     const node = operation.node;
     let members: string[] = [];
     if (node.children === undefined) {
-      members = this.#leafMembers(node);
+      members = this.#rangeMembers(node.start, node.end, `node ${node.id}`);
     } else {
       const left = this.#knownNodes.get(node.children[0]);
       const right = this.#knownNodes.get(node.children[1]);
@@ -765,8 +849,9 @@ export class Store {
     };
 
     if (this.#databasePath === null) {
-      const duplicate = this.#memoryOperations.find(
-        stored => !stored.revision && stored.anchor === entry.anchor && stored.node.id === node.id,
+      const duplicate = this.#memoryChanges.find(
+        (stored): stored is StoredOperation =>
+          !isStoredPending(stored) && !stored.revision && stored.anchor === entry.anchor && stored.node.id === node.id,
       );
       if (duplicate !== undefined) {
         if (!this.#sameCreate(duplicate, entry)) throw this.#conflictError(entry.anchor, node.id);
@@ -774,7 +859,7 @@ export class Store {
         return null;
       }
       this.#memorySequence += 1;
-      this.#memoryOperations.push({ ...entry, seq: this.#memorySequence });
+      this.#memoryChanges.push({ ...entry, seq: this.#memorySequence });
       this.#knownNodes.set(node.id, copyNode(node));
       return this.#memorySequence;
     }
@@ -834,8 +919,9 @@ export class Store {
       members: [],
     };
     if (this.#databasePath === null) {
-      const duplicate = this.#memoryOperations.find(
-        stored =>
+      const duplicate = this.#memoryChanges.find(
+        (stored): stored is StoredOperation =>
+          !isStoredPending(stored) &&
           stored.revision &&
           stored.anchor === entry.anchor &&
           stored.node.id === node.id &&
@@ -847,7 +933,7 @@ export class Store {
         return null;
       }
       this.#memorySequence += 1;
-      this.#memoryOperations.push({ ...entry, seq: this.#memorySequence });
+      this.#memoryChanges.push({ ...entry, seq: this.#memorySequence });
       this.#knownNodes.set(node.id, copyNode(revised));
       return this.#memorySequence;
     }
@@ -882,6 +968,180 @@ export class Store {
     }
     this.#knownNodes.set(node.id, copyNode(revised));
     return Number(result.lastInsertRowid);
+  }
+
+  #commitPending(change: PendingOperation): void {
+    const { start, end, summary } = change.pending;
+    const range = stepRange(start, end);
+    if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || end < start) {
+      throw new Error(`pending range ${range} is not a valid step range`);
+    }
+    if (change.anchor.length === 0) throw new Error("operation anchor must not be empty");
+    if (change.callId.length === 0) throw new Error("operation callId must not be empty");
+    if (summary !== null && typeof summary !== "string") {
+      throw new Error(`pending summary ${range} must be text`);
+    }
+    const edit = change.revision === true;
+    if (!edit && summary === null) throw new Error(`pending summary ${range} must be text`);
+
+    const { index: anchorIndex, identity: anchorEvent } = this.#branchAnchor(change.anchor);
+    this.#assertAnchorAfter(change.anchor, anchorIndex, end, `pending range ${range}`);
+    const members = edit ? null : this.#rangeMembers(start, end, `pending range ${range}`);
+
+    const existing = this.#pendingRows(change.anchor);
+    const sameCall = existing.find(row => row.callId === change.callId);
+    if (sameCall !== undefined) {
+      const identical =
+        sameCall.anchorEvent === anchorEvent &&
+        sameCall.start === start &&
+        sameCall.end === end &&
+        (edit
+          ? (summary === null
+              ? sameCall.code === PENDING_DELETE
+              : sameCall.code === PENDING_REPLACE && sameCall.summary === summary)
+          : sameCall.code === PENDING_CREATE &&
+            sameCall.summary === summary &&
+            sameCall.members.length === members!.length &&
+            sameCall.members.every((value, position) => value === members![position]));
+      if (!identical) throw this.#pendingConflict(change.anchor, range);
+      return;
+    }
+
+    let target: PendingRecord | undefined;
+    if (edit) {
+      target = this.#pending.get(start);
+      if (target === undefined || target.end !== end) {
+        throw new Error(`no pending summary for ${range} on the current branch`);
+      }
+    } else {
+      const covered = this.#coveredEnd();
+      if (start <= covered) {
+        throw new Error(`pending range ${range} overlaps committed summaries through s${covered}`);
+      }
+      for (const record of this.#pending.values()) {
+        if (record.start <= end && start <= record.end) {
+          if (record.start === start && record.end === end) {
+            throw this.#pendingConflict(change.anchor, range);
+          }
+          throw new Error(`pending range ${range} overlaps pending summary ${stepRange(record.start, record.end)}`);
+        }
+      }
+    }
+
+    const entry = entryFor(change, anchorEvent, range, summary, edit ? [target!.anchor, target!.anchorEvent] : members!);
+    if (!this.#appendPending(entry)) {
+      const duplicate = this.#pendingRows(entry.anchor).find(row => row.callId === entry.callId);
+      if (duplicate === undefined || !this.#samePending(duplicate, entry)) {
+        throw this.#pendingConflict(change.anchor, range);
+      }
+    }
+    this.#rememberPending(entry);
+  }
+
+  #appendPending(entry: StoredPending): boolean {
+    if (this.#databasePath === null) {
+      this.#memorySequence += 1;
+      this.#memoryChanges.push({ ...entry, seq: this.#memorySequence });
+      return true;
+    }
+    const database = this.#openForWrite();
+    if (this.#pendingIndexes !== database) {
+      database.exec(PENDING_INDEXES);
+      this.#pendingIndexes = database;
+    }
+    const result = database
+      .query(
+        `INSERT OR IGNORE INTO step_operations
+          (revision, anchor, anchor_event, call_id, node_id, level, start_step, end_step, summary, left_id, right_id, members)
+        VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, NULL, NULL, ?)`,
+      )
+      .run(
+        entry.code,
+        entry.anchor,
+        entry.anchorEvent,
+        entry.callId,
+        entry.range,
+        entry.start,
+        entry.end,
+        entry.summary,
+        JSON.stringify(entry.members),
+      );
+    return result.changes !== 0;
+  }
+
+  #samePending(left: StoredPending, right: StoredPending): boolean {
+    return (
+      left.code === right.code &&
+      left.anchor === right.anchor &&
+      left.anchorEvent === right.anchorEvent &&
+      left.callId === right.callId &&
+      left.start === right.start &&
+      left.end === right.end &&
+      left.summary === right.summary &&
+      left.members.length === right.members.length &&
+      left.members.every((value, position) => value === right.members[position])
+    );
+  }
+
+  #pendingRows(anchor: string): StoredPending[] {
+    if (this.#databasePath === null) {
+      const rows: StoredPending[] = [];
+      for (const entry of this.#memoryChanges) {
+        if (isStoredPending(entry) && entry.anchor === anchor) rows.push(entry);
+      }
+      return rows;
+    }
+    const database = this.#openForWrite();
+    const rows = database
+      .query(
+        `SELECT seq, revision, anchor, anchor_event, call_id, node_id, level, start_step, end_step, summary, left_id, right_id, members
+        FROM step_operations WHERE revision IN (${PENDING_CREATE}, ${PENDING_REPLACE}, ${PENDING_DELETE}) AND anchor = ? ORDER BY seq`,
+      )
+      .all(anchor) as OperationRow[];
+    const stored: StoredPending[] = [];
+    for (const row of rows) {
+      const entry = this.#storedPending(row);
+      if (entry !== null) stored.push(entry);
+    }
+    return stored;
+  }
+
+  #rememberPending(entry: StoredPending): void {
+    if (entry.code === PENDING_CREATE) {
+      this.#pending.set(entry.start, {
+        start: entry.start,
+        end: entry.end,
+        summary: entry.summary,
+        anchor: entry.anchor,
+        anchorEvent: entry.anchorEvent,
+      });
+      return;
+    }
+    const target = this.#pending.get(entry.start);
+    if (target === undefined) return;
+    if (entry.code === PENDING_REPLACE) {
+      target.summary = entry.summary;
+      return;
+    }
+    this.#pending.delete(entry.start);
+  }
+
+  #consumePending(start: number, end: number): void {
+    for (const [key, record] of this.#pending) {
+      if (record.start <= end && start <= record.end) this.#pending.delete(key);
+    }
+  }
+
+  #coveredEnd(): number {
+    let covered = -1;
+    for (const node of this.#knownNodes.values()) {
+      if (node.children === undefined && node.end > covered) covered = node.end;
+    }
+    return covered;
+  }
+
+  #pendingConflict(anchor: string, range: string): Error {
+    return new Error(`operation ${anchor}/${range} already exists with different data`);
   }
 
   #sameCreate(stored: StoredOperation, entry: StoredOperation): boolean {
@@ -950,9 +1210,69 @@ export class Store {
     };
   }
 
-  #restoreOperations(entries: readonly StoredOperation[]): Operation[] {
+  #storedChange(row: OperationRow): StoredChange | null {
+    if (row.revision === PENDING_CREATE || row.revision === PENDING_REPLACE || row.revision === PENDING_DELETE) {
+      return this.#storedPending(row);
+    }
+    return this.#storedOperation(row);
+  }
+
+  #storedPending(row: OperationRow): StoredPending | null {
+    const code = row.revision;
+    if (code !== PENDING_CREATE && code !== PENDING_REPLACE && code !== PENDING_DELETE) return null;
+    if (typeof row.anchor !== "string" || row.anchor.length === 0) return null;
+    if (typeof row.anchor_event !== "string" || row.anchor_event.length === 0) return null;
+    if (typeof row.call_id !== "string" || row.call_id.length === 0) return null;
+    if (row.level !== 0) return null;
+    if (
+      !Number.isInteger(row.start_step) ||
+      !Number.isInteger(row.end_step) ||
+      row.start_step < 0 ||
+      row.end_step < row.start_step
+    ) {
+      return null;
+    }
+    const range = stepRange(row.start_step, row.end_step);
+    if (row.node_id !== range) return null;
+    if (typeof row.summary !== "string") return null;
+    if (row.left_id !== null || row.right_id !== null) return null;
+    if (code === PENDING_DELETE && row.summary !== "") return null;
+    let members: unknown;
+    try {
+      members = JSON.parse(row.members);
+    } catch {
+      return null;
+    }
+    if (!Array.isArray(members) || !members.every(member => typeof member === "string" && member.length > 0)) {
+      return null;
+    }
+    if (code === PENDING_CREATE) {
+      if (members.length === 0) return null;
+    } else if (members.length !== 2) {
+      return null;
+    }
+    return {
+      seq: row.seq,
+      code: code as StoredPending["code"],
+      anchor: row.anchor,
+      anchorEvent: row.anchor_event,
+      callId: row.call_id,
+      range,
+      start: row.start_step,
+      end: row.end_step,
+      summary: row.summary,
+      members,
+    };
+  }
+
+  #restoreChanges(entries: readonly StoredChange[]): Change[] {
     const valid: { entry: StoredOperation; anchorIndex: number }[] = [];
+    const pendingRows: StoredPending[] = [];
     for (const entry of entries) {
+      if (isStoredPending(entry)) {
+        pendingRows.push(entry);
+        continue;
+      }
       const anchorIndex = this.#anchors.get(entry.anchor);
       if (anchorIndex === undefined) continue;
       if (this.#anchorIdentity(anchorIndex, entry.anchor) !== entry.anchorEvent) continue;
@@ -979,7 +1299,7 @@ export class Store {
       for (let index = candidates.length - 1; index >= 0; index -= 1) {
         const candidate = candidates[index]!;
         if (candidate.entry.node.start !== expectedStart) continue;
-        if (!this.#coversLeaf(candidate.entry.node, candidate.entry.members)) continue;
+        if (!this.#coversLeaf(candidate.entry.node.start, candidate.entry.node.end, candidate.entry.members)) continue;
         picked = candidate;
         break;
       }
@@ -989,17 +1309,14 @@ export class Store {
     }
 
     const nodes = new Map<string, SummaryNode>();
-    const operations: Operation[] = [];
-    const restored: RestoredOperation[] = [];
-
+    const leafOperations = new Map<number, Operation>();
     for (const item of leaves) {
       const copy = copyNode(item.entry.node);
       nodes.set(copy.id, copy);
-      const operation: Operation = { anchor: item.entry.anchor, callId: item.entry.callId, node: copy };
-      operations.push(operation);
-      restored.push({ seq: item.entry.seq, anchorIndex: item.anchorIndex, operation });
+      leafOperations.set(item.entry.seq, { anchor: item.entry.anchor, callId: item.entry.callId, node: copy });
     }
 
+    const formal: { entry: StoredOperation; anchorIndex: number; operation: Operation }[] = [];
     for (const item of valid) {
       const { entry, anchorIndex } = item;
       if (entry.revision) {
@@ -1009,19 +1326,20 @@ export class Store {
         const revised = copyNode(target);
         revised.summary = entry.node.summary;
         nodes.set(revised.id, revised);
-        const operation: Operation = {
-          anchor: entry.anchor,
-          callId: entry.callId,
-          node: revised,
-          revision: true,
-        };
-        operations.push(operation);
-        restored.push({ seq: entry.seq, anchorIndex, operation });
+        formal.push({
+          entry,
+          anchorIndex,
+          operation: { anchor: entry.anchor, callId: entry.callId, node: revised, revision: true },
+        });
         continue;
       }
 
       const node = entry.node;
-      if (node.children === undefined) continue;
+      if (node.children === undefined) {
+        const operation = leafOperations.get(entry.seq);
+        if (operation !== undefined) formal.push({ entry, anchorIndex, operation });
+        continue;
+      }
       const left = nodes.get(node.children[0]);
       const right = nodes.get(node.children[1]);
       if (left === undefined || right === undefined) continue;
@@ -1029,24 +1347,104 @@ export class Store {
       if (node.start !== left.start || node.end !== right.end) continue;
       const copy = copyNode(node);
       nodes.set(copy.id, copy);
-      const operation: Operation = { anchor: entry.anchor, callId: entry.callId, node: copy };
-      operations.push(operation);
-      restored.push({ seq: entry.seq, anchorIndex, operation });
+      formal.push({ entry, anchorIndex, operation: { anchor: entry.anchor, callId: entry.callId, node: copy } });
     }
 
-    restored.sort((left, right) => left.seq - right.seq);
+    const pending = new Map<number, PendingRecord>();
+    const changes: Change[] = [];
+    const restored: RestoredOperation[] = [];
+    let formalIndex = 0;
+    let pendingIndex = 0;
+    let nextStep = 0;
+    while (formalIndex < formal.length || pendingIndex < pendingRows.length) {
+      const item = formal[formalIndex];
+      const row = pendingRows[pendingIndex];
+      if (row === undefined || (item !== undefined && item.entry.seq < row.seq)) {
+        formalIndex += 1;
+        const operation = item!.operation;
+        changes.push(operation);
+        restored.push({ seq: item!.entry.seq, anchorIndex: item!.anchorIndex, operation });
+        if (operation.revision !== true) {
+          const { start, end } = operation.node;
+          nextStep = Math.max(nextStep, end + 1);
+          if (operation.node.children === undefined) {
+            for (const [key, record] of pending) {
+              if (record.start <= end && start <= record.end) pending.delete(key);
+            }
+          }
+        }
+        continue;
+      }
+      pendingIndex += 1;
+      const change = this.#restorePending(row, pending, nextStep);
+      if (change !== null) changes.push(change);
+    }
+
     this.#restored = restored;
     this.#knownNodes = nodes;
-    return operations;
+    this.#pending = pending;
+    return changes;
   }
 
-  #coversLeaf(node: SummaryNode, members: readonly string[]): boolean {
-    const startIndex = this.#steps.get(node.start);
-    const endIndex = this.#steps.get(node.end);
+  #restorePending(
+    row: StoredPending,
+    pending: Map<number, PendingRecord>,
+    nextStep: number,
+  ): Change | null {
+    const anchorIndex = this.#anchors.get(row.anchor);
+    if (anchorIndex === undefined) return null;
+    if (this.#anchorIdentity(anchorIndex, row.anchor) !== row.anchorEvent) return null;
+    const endIndex = this.#steps.get(row.end);
+    if (endIndex === undefined || anchorIndex <= endIndex) return null;
+
+    if (row.code === PENDING_CREATE) {
+      if (row.start < nextStep) return null;
+      if (!this.#coversLeaf(row.start, row.end, row.members)) return null;
+      for (const record of pending.values()) {
+        if (record.start <= row.end && row.start <= record.end) return null;
+      }
+      pending.set(row.start, {
+        start: row.start,
+        end: row.end,
+        summary: row.summary,
+        anchor: row.anchor,
+        anchorEvent: row.anchorEvent,
+      });
+      return {
+        anchor: row.anchor,
+        callId: row.callId,
+        pending: { start: row.start, end: row.end, summary: row.summary },
+      };
+    }
+
+    const target = pending.get(row.start);
+    if (target === undefined || target.end !== row.end) return null;
+    if (row.members[0] !== target.anchor || row.members[1] !== target.anchorEvent) return null;
+    if (row.code === PENDING_REPLACE) {
+      target.summary = row.summary;
+      return {
+        anchor: row.anchor,
+        callId: row.callId,
+        pending: { start: row.start, end: row.end, summary: row.summary },
+        revision: true,
+      };
+    }
+    pending.delete(row.start);
+    return {
+      anchor: row.anchor,
+      callId: row.callId,
+      pending: { start: row.start, end: row.end, summary: null },
+      revision: true,
+    };
+  }
+
+  #coversLeaf(start: number, end: number, members: readonly string[]): boolean {
+    const startIndex = this.#steps.get(start);
+    const endIndex = this.#steps.get(end);
     if (startIndex === undefined || endIndex === undefined || startIndex > endIndex) return false;
     if (members.length !== endIndex - startIndex + 1) return false;
 
-    let expected = node.start;
+    let expected = start;
     for (let index = startIndex; index <= endIndex; index += 1) {
       const event = this.#events[index];
       if (event === undefined) return false;
@@ -1057,7 +1455,7 @@ export class Store {
         expected += 1;
       }
     }
-    return expected === node.end + 1;
+    return expected === end + 1;
   }
 
   #sourceDigest(count: number): string {

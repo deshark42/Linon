@@ -11,6 +11,7 @@ import {
   restore,
   searchContext,
   status,
+  type Change,
   type CompressResult as Outcome,
   type HistoryEvent,
   type Operation,
@@ -157,7 +158,9 @@ function merge(
 }
 
 function nodeOf(result: Outcome | undefined): SummaryNode {
-  if (result === undefined || "error" in result) throw new Error(result?.error ?? "missing result");
+  if (result === undefined || "error" in result || !("node" in result)) {
+    throw new Error(result !== undefined && "error" in result ? result.error : "missing node");
+  }
   return result.node;
 }
 
@@ -167,8 +170,21 @@ function errorOf(result: Outcome | undefined): string {
 }
 
 function measuredOf(result: Outcome | undefined): { tokens: number; exact: boolean } {
-  if (result === undefined || "error" in result) throw new Error(result?.error ?? "missing result");
+  if (result === undefined || "error" in result || !("tokens" in result)) {
+    throw new Error(result !== undefined && "error" in result ? result.error : "missing result");
+  }
   return { tokens: result.tokens, exact: result.exact };
+}
+
+/** The saved formal node IDs in the order they were written. */
+function createdIds(ops: readonly Change[]): string[] {
+  return ops.flatMap(op => ("node" in op ? [op.node.id] : []));
+}
+
+/** The canonical step range of a pending success. */
+function pendingOf(result: Outcome | undefined): string {
+  if (result === undefined || !("pending" in result)) throw new Error("expected a pending result");
+  return result.pending;
 }
 
 function run(
@@ -176,13 +192,13 @@ function run(
   events: HistoryEvent[],
   anchor: string,
   calls: Call[],
-  save?: (op: Operation) => void,
+  save?: (op: Change) => void,
   prepare?: (state: State) => void,
-): { results: Results; added: Operation[]; next: State } {
-  const added: Operation[] = [];
+): { results: Results; added: Change[]; next: State } {
+  const added: Change[] = [];
   const persist =
     save ??
-    ((op: Operation): void => {
+    ((op: Change): void => {
       added.push(op);
     });
   const state = restore(events, ops);
@@ -442,20 +458,25 @@ describe("compressBatch leaves", () => {
     expect(next.nextStep).toBe(0);
   });
 
-  test("rejects a first leaf that skips the next unsummarized step", () => {
+  test("stores a first leaf that skips the next unsummarized step as pending", () => {
     const events = timeline(40);
     const ops: Operation[] = [];
     leaf(ops, "n0", 0, 4, rid(5));
     const { results, added, next } = run(ops, events, rid(30), [
       { callId: "late", source: "s10-14", summary: "late" },
     ]);
-    expect(errorOf(results.get("late"))).toContain("Start at s5");
-    expect(added).toHaveLength(0);
+    expect(pendingOf(results.get("late"))).toBe("s10-14");
+    expect(measuredOf(results.get("late"))).toEqual({
+      tokens: tokenizer.countTokens("late", "strict"),
+      exact: true,
+    });
+    expect(added).toHaveLength(1);
     expect(next.nextStep).toBe(5);
+    expect(next.pending?.get(10)?.summary).toBe("late");
     expect([...next.nodes.keys()]).toEqual(["n0"]);
   });
 
-  test("keeps a gap failure when no later call closes it", () => {
+  test("keeps a skipped range pending when no later call closes the gap", () => {
     const events = timeline(40);
     const ops: Operation[] = [];
     const { results, added, next } = run(ops, events, rid(30), [
@@ -463,9 +484,11 @@ describe("compressBatch leaves", () => {
       { callId: "gap", source: "s10-14", summary: "gap" },
     ]);
     expect(nodeOf(results.get("ok")).id).toBe("n0");
-    expect(errorOf(results.get("gap")).length).toBeGreaterThan(0);
-    expect(added.map(op => op.node.id)).toEqual(["n0"]);
+    expect(pendingOf(results.get("gap"))).toBe("s10-14");
+    expect(createdIds(added)).toEqual(["n0"]);
+    expect(added).toHaveLength(2);
     expect(next.nextStep).toBe(5);
+    expect(next.pending?.get(10)?.summary).toBe("gap");
   });
 
   test("accepts a gapped leaf once a later call closes the hole", () => {
@@ -479,9 +502,13 @@ describe("compressBatch leaves", () => {
     expect(nodeOf(results.get("first")).id).toBe("n0");
     expect(nodeOf(results.get("middle")).id).toBe("n1");
     expect(nodeOf(results.get("late")).id).toBe("n2");
-    expect(added.map(op => op.node.id)).toEqual(["n0", "n1", "n2"]);
+    expect(createdIds(added)).toEqual(["n0", "n1", "n2"]);
     expect(next.nextStep).toBe(15);
-    expect(next.nodes.get("n2")?.start).toBe(10);
+    expect(next.nodes.get("n2")).toMatchObject({ start: 10, end: 14, summary: "late" });
+    expect(next.pending?.size ?? 0).toBe(0);
+    const report = results.get("middle")!.report ?? "";
+    expect(report).not.toContain(prompts.automaticLabel);
+    expect(report).not.toContain(prompts.automatic("n2", "s10-14"));
   });
 
   test("rejects a leaf that crosses a real user message", () => {
@@ -507,7 +534,7 @@ describe("compressBatch leaves", () => {
     expect(boundary).not.toContain("Context error:");
     expect(nodeOf(results.get("left")).id).toBe("n0");
     expect(nodeOf(results.get("right")).id).toBe("n1");
-    expect(added.map(op => op.node.id)).toEqual(["n0", "n1"]);
+    expect(createdIds(added)).toEqual(["n0", "n1"]);
     expect(next.nextStep).toBe(3);
   });
 
@@ -637,7 +664,7 @@ describe("compressBatch leaves", () => {
     expect(errorOf(results.get("out-of-branch")).length).toBeGreaterThan(0);
     expect(errorOf(results.get("bad-summary")).length).toBeGreaterThan(0);
     expect(nodeOf(results.get("good")).id).toBe("n0");
-    expect(added.map(op => op.node.id)).toEqual(["n0"]);
+    expect(createdIds(added)).toEqual(["n0"]);
     expect(next.nextLeaf).toBe(1);
   });
 
@@ -698,7 +725,7 @@ describe("compressBatch merges", () => {
       { callId: "right", source: ["n6", "n7"], summary: "six and seven" },
     ]);
     expect(nodeOf(results.get("right")).id).toBe("n6-7");
-    expect(added.map(op => op.node.id)).toEqual(["n6-7"]);
+    expect(createdIds(added)).toEqual(["n6-7"]);
   });
 
   test("rejects a pair that is not aligned in chronological order", () => {
@@ -737,7 +764,7 @@ describe("compressBatch merges", () => {
     expect(nodeOf(results.get("a")).id).toBe("n0-1");
     expect(nodeOf(results.get("b")).id).toBe("n2-3");
     expect(errorOf(results.get("root"))).toContain(prompts.errors.notNeeded);
-    expect(added.map(op => op.node.id)).toEqual(["n0-1", "n2-3"]);
+    expect(createdIds(added)).toEqual(["n0-1", "n2-3"]);
     expect(next.nodes.size).toBe(6);
     expect(pendingMerges(next)).toEqual([]);
   });
@@ -753,7 +780,7 @@ describe("compressBatch merges", () => {
     expect(nodeOf(results.get("left")).id).toBe("n0");
     expect(nodeOf(results.get("right")).id).toBe("n1");
     expect(nodeOf(results.get("pair")).id).toBe("n0-1");
-    expect(added.map(op => op.node.id)).toEqual(["n0", "n1", "n0-1"]);
+    expect(createdIds(added)).toEqual(["n0", "n1", "n0-1"]);
   });
 
   test("reports an unsatisfied dependency without losing its sibling success", () => {
@@ -768,7 +795,7 @@ describe("compressBatch merges", () => {
     ]);
     expect(errorOf(results.get("too-high")).length).toBeGreaterThan(0);
     expect(nodeOf(results.get("pair")).id).toBe("n0-1");
-    expect(added.map(op => op.node.id)).toEqual(["n0-1"]);
+    expect(createdIds(added)).toEqual(["n0-1"]);
   });
 
   test("creates an L3 only once both L2 children are displayed", () => {
@@ -801,7 +828,7 @@ describe("compressBatch merges", () => {
       summary: "all",
       children: ["n0-1", "n2-3"],
     });
-    expect(shown.added.map(op => op.node.id)).toEqual(["n0-3"]);
+    expect(createdIds(shown.added)).toEqual(["n0-3"]);
   });
 
   test("rejects creating a summary that already exists", () => {
@@ -872,7 +899,7 @@ describe("compressBatch merges", () => {
     );
     expect(nodeOf(results.get("leaf")).id).toBe("n4");
     expect(nodeOf(results.get("root")).id).toBe("n0-3");
-    expect(added.map(op => op.node.id)).toEqual(["n4", "n0-3"]);
+    expect(createdIds(added)).toEqual(["n4", "n0-3"]);
   });
 
 });
@@ -1183,17 +1210,18 @@ describe("same-response reports", () => {
     expect(nodeOf(results.get("first")).id).toBe("n0");
     expect(nodeOf(results.get("middle")).id).toBe("n1");
     expect(nodeOf(results.get("late")).id).toBe("n2");
+    expect(next.nodes.get("n2")?.start).toBe(10);
     expect(measuredOf(results.get("late"))).toEqual({ tokens: 7, exact: true });
     expect(measuredOf(results.get("first"))).toEqual({ tokens: 3, exact: true });
     expect(measuredOf(results.get("middle"))).toEqual({ tokens: 5, exact: true });
     expect(results.get("late")!.report).toBeUndefined();
     expect(results.get("first")!.report).toBeUndefined();
-    expect(results.get("middle")!.report).toBe(
-      [
-        prompts.pendingLabel,
-        ...pendingMerges(next).map(([left, right]) => prompts.merge(left, right)),
-      ].join("\n"),
-    );
+    const report = results.get("middle")!.report ?? "";
+    expect(report).not.toContain(prompts.automaticLabel);
+    expect(report).toContain(prompts.pendingLabel);
+    for (const [left, right] of pendingMerges(next)) {
+      expect(report).toContain(prompts.merge(left, right));
+    }
   });
 });
 
@@ -2367,10 +2395,10 @@ describe("renderSummary and status", () => {
 describe("independent failures and snapshots", () => {
   test("keeps a sibling merge when an independent save fails, then retries", () => {
     const { events, ops } = seededLeaves(4);
-    const added: Operation[] = [];
+    const added: Change[] = [];
     let failOnce = true;
-    const save = (op: Operation): void => {
-      if (failOnce && op.node.id === "n0-1") {
+    const save = (op: Change): void => {
+      if (failOnce && "node" in op && op.node.id === "n0-1") {
         failOnce = false;
         throw new Error("disk full");
       }
@@ -2391,7 +2419,7 @@ describe("independent failures and snapshots", () => {
     expect(errorOf(results.get("left"))).toContain("disk full");
     expect(nodeOf(results.get("right")).id).toBe("n2-3");
     expect(nodeOf(results.get("retry")).id).toBe("n0-1");
-    expect(added.map(op => op.node.id)).toEqual(["n2-3", "n0-1"]);
+    expect(createdIds(added)).toEqual(["n2-3", "n0-1"]);
     const next = restore(events, [...ops, ...added]);
     expect(next.nodes.get("n0-1")?.summary).toBe("left");
     next.visible = viewOf(next, "n0-1", "n2-3");
@@ -2410,7 +2438,7 @@ describe("independent failures and snapshots", () => {
     expect(nodeOf(results.get("good")).id).toBe("n0");
     expect(errorOf(results.get("broken")).length).toBeGreaterThan(0);
     expect(nodeOf(results.get("still-good")).id).toBe("n1");
-    expect(added.map(op => op.node.id)).toEqual(["n0", "n1"]);
+    expect(createdIds(added)).toEqual(["n0", "n1"]);
     expect(next.nextStep).toBe(10);
   });
 
@@ -2423,7 +2451,7 @@ describe("independent failures and snapshots", () => {
     snapshot.visible = [displayed];
     const before = decompress(snapshot, events, "n0");
 
-    const added: Operation[] = [];
+    const added: Change[] = [];
     compressBatch(
       snapshot,
       events,
@@ -2518,7 +2546,7 @@ describe("compressBatch summary budget", () => {
 
   test("keeps the conservative bound when the tokenizer cannot count exactly", () => {
     const events = timeline(10);
-    const added: Operation[] = [];
+    const added: Change[] = [];
     const checker = {
       checkTokenBudget: () => ({ fits: true, tokens: 200, exact: false }),
     };
@@ -2562,7 +2590,7 @@ describe("compressBatch summary budget", () => {
     ]);
     expect(errorOf(results.get("too-long"))).toContain("300/256 tokens");
     expect(nodeOf(results.get("valid")).id).toBe("n0");
-    expect(added.map(op => op.node.id)).toEqual(["n0"]);
+    expect(createdIds(added)).toEqual(["n0"]);
     expect(next.nodes.get("n0")?.summary).toBe(summary);
     expect(next.nextLeaf).toBe(1);
     expect(next.nextStep).toBe(5);
@@ -2602,7 +2630,7 @@ describe("compressBatch summary budget", () => {
     const state = restore(events, ops);
     expect(state.nodes.get("n0")?.summary).toBe(oversized);
     expect(decompress(state, events, "n0-1")).toContain(oversized);
-    const added: Operation[] = [];
+    const added: Change[] = [];
     const results = compressBatch(
       state,
       events,
@@ -2612,12 +2640,12 @@ describe("compressBatch summary budget", () => {
       tokenizer,
     );
     expect(nodeOf(results.get("revise")).summary).toBe("updated");
-    expect(added.map(op => op.node.id)).toEqual(["n1"]);
+    expect(createdIds(added)).toEqual(["n1"]);
   });
 
   test("reports a conservative upper bound when the tokenizer cannot count exactly", () => {
     const events = timeline(10);
-    const added: Operation[] = [];
+    const added: Change[] = [];
     const checker = {
       checkTokenBudget: () => ({ fits: false, tokens: 999, exact: false }),
     };

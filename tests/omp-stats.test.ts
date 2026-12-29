@@ -43,8 +43,8 @@ function note(id: string, summary: string) {
   return toolCall(id, "ctx_note", { source: "s0", summary });
 }
 
-function revise(id: string, summary: string) {
-  return toolCall(id, "ctx_revise", { node: "n0", summary });
+function revise(id: string, summary: string | null, target = "n0") {
+  return toolCall(id, "ctx_revise", { target, summary });
 }
 
 describe("context statistics", () => {
@@ -76,6 +76,7 @@ describe("context statistics", () => {
         toolCall("b", "ctx_note", { source: "s0", summary: 42 }),
         toolCall("c", "ctx_note", { source: "s0", summary: "" }),
         toolCall("d", "ctx_zoom", { summary: "not a compression summary" }),
+        toolCall("f", "ctx_revise", { target: "s13-20", summary: null }),
       ]),
       assistantEntry([note("e", "counted once")]),
       toolEntry("e", "ctx_note", "ignored tool result body"),

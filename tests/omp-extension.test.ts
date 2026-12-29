@@ -19,10 +19,12 @@ import { findScopedSettings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
 import { Tokenizer } from "@oh-my-pi/pi-agent-core";
 import memoryContextExtension from "../src/omp/index.ts";
+import { isRecord } from "../src/omp/serialize.ts";
 import { prompts, summaryTokenLimit } from "../src/prompts.ts";
 import {
   ScriptedResponsesServer,
   scriptedCodexModel,
+  scriptedLooseModel,
   scriptedModel,
   scriptedVariantModel,
   type ScriptedReply,
@@ -50,7 +52,7 @@ afterEach(async () => {
   while (cleanups.length > 0) await cleanups.pop()?.();
 });
 
-type HarnessModel = "base" | "codex";
+type HarnessModel = "base" | "codex" | "loose";
 type HarnessOptions = {
   model?: HarnessModel;
   contextWindow?: number;
@@ -74,7 +76,12 @@ type Harness = {
 };
 
 function modelFor(kind: HarnessModel, url: string, contextWindow?: number) {
-  const model = kind === "codex" ? scriptedCodexModel(url) : scriptedModel(url);
+  const model =
+    kind === "codex"
+      ? scriptedCodexModel(url)
+      : kind === "loose"
+        ? scriptedLooseModel(url)
+        : scriptedModel(url);
   return contextWindow === undefined ? model : { ...model, contextWindow };
 }
 
@@ -237,6 +244,13 @@ function itemTexts(item: Record<string, unknown>): string[] {
       return typeof block.text === "string" ? block.text : undefined;
     })
     .filter((text): text is string => text !== undefined);
+}
+
+function assistantText(server: ScriptedResponsesServer, index: number): string {
+  return inputItems(server, index)
+    .filter((item) => item.role === "assistant")
+    .flatMap((item) => itemTexts(item))
+    .join("\n");
 }
 
 function userInput(server: ScriptedResponsesServer, index: number): string {
@@ -531,7 +545,7 @@ describe("omp extension", () => {
         }),
         calls({
           name: "ctx_revise",
-          arguments: { node: "n0", summary: "leaf zero revised" },
+          arguments: { target: "n0", summary: "leaf zero revised" },
         }),
         calls(
           { name: "ctx_status" },
@@ -686,7 +700,7 @@ describe("omp extension", () => {
               ),
               calls({
                 name: "ctx_revise",
-                arguments: { node: "n0-1", summary: "REVISED_ROOT_MARK" },
+                arguments: { target: "n0-1", summary: "REVISED_ROOT_MARK" },
               }),
               calls(
                 { name: "ctx_search", arguments: { keyword: "REVISED_ROOT_MARK" } },
@@ -1119,7 +1133,7 @@ describe("omp extension", () => {
   );
 
   test(
-    "reports invalid ranges, duplicates, gaps and still applies valid calls",
+    "reports invalid ranges, duplicates and pending summaries, and still applies valid calls",
     async () => {
       const { session, server } = await startHarness([
         reply("alpha reply"),
@@ -1178,20 +1192,31 @@ describe("omp extension", () => {
         prompts.success("n0", tokenizer.countTokens("first leaf", "strict"), true),
       );
 
-      const gap = findResult(
+      const pending = findResult(
         session,
         "ctx_note",
-        (result) => messageText(result).includes(prompts.errors.gap(1)),
+        (result) => details(result).pending === "s2",
       );
-      expect(gap.isError).toBe(true);
-      expect(messageText(gap)).not.toContain("Context error:");
+      expect(pending.isError).not.toBe(true);
+      expect(
+        messageText(pending).startsWith(
+          prompts.pending("s2", tokenizer.countTokens("out of order", "strict"), true),
+        ),
+      ).toBe(true);
+      expect(messageText(pending)).toContain(prompts.fillGap("s1"));
 
       const second = findResult(session, "ctx_note", (result) => details(result).node === "n1");
       expect(second.isError).not.toBe(true);
-      expect(messageText(second)).toBe(
-        `${prompts.success("n1", tokenizer.countTokens("second leaf", "strict"), true)}\n\n` +
-          `${prompts.pendingLabel}\n${prompts.merge("n0", "n1")}`,
+      expect(
+        messageText(second).startsWith(
+          prompts.success("n1", tokenizer.countTokens("second leaf", "strict"), true),
+        ),
+      ).toBe(true);
+      expect(messageText(second)).toContain(prompts.automatic("n2", "s2"));
+      expect(messageText(second)).toContain(
+        `${prompts.pendingLabel}\n${prompts.merge("n0", "n1")}`,
       );
+      expect(count(messageText(second), prompts.automaticLabel)).toBe(1);
       expect(messageText(second)).not.toContain("n0-1");
 
       const final = serializedBody(server, 6);
@@ -1199,6 +1224,7 @@ describe("omp extension", () => {
       expect(final).toContain("bravo reply");
       expect(final).toContain("charlie");
       expect(count(final, "crosses user")).toBe(1);
+      expect(final).not.toContain("[n2 | s2]");
     },
     30_000,
   );
@@ -1375,7 +1401,7 @@ describe("omp extension", () => {
           [
             calls({
               name: "ctx_revise",
-              arguments: { node: "n0", summary: "switch summary revised" },
+              arguments: { target: "n0", summary: "switch summary revised" },
             }),
             reply("charlie reply"),
           ],
@@ -1724,7 +1750,7 @@ describe("omp extension agent rebuilds", () => {
           calls({ name: "ctx_note", arguments: { source: "s0", summary: "leaf v1" } }),
           reply("BETA_DONE"),
           calls(
-            { name: "ctx_revise", arguments: { node: "n0", summary: "leaf v2" } },
+            { name: "ctx_revise", arguments: { target: "n0", summary: "leaf v2" } },
             { name: "ctx_note", arguments: { source: "s1-2", summary: "later leaf" } },
             { name: "ctx_zoom", arguments: { target: "s0" } },
             { name: "ctx_status", arguments: {} },
@@ -3442,7 +3468,7 @@ describe("omp extension summary token limits", () => {
             reply("alpha reply", { input: 100, output: 5_000 }),
             calls({ name: "ctx_note", arguments: { source: "s0", summary: longSummary } }),
             calls({ name: "ctx_note", arguments: { source: "s0", summary: retrySummary } }),
-            calls({ name: "ctx_revise", arguments: { node: "n0", summary: longSummary } }),
+            calls({ name: "ctx_revise", arguments: { target: "n0", summary: longSummary } }),
             reply("revision rejected"),
             reply("shown"),
           ],
@@ -3490,5 +3516,569 @@ describe("omp extension summary token limits", () => {
       });
     },
     30_000,
+  );
+});
+
+describe("omp extension pending summaries", () => {
+  test(
+    "keeps a gapped summary pending across reads and promotes it after the gap fills",
+    async () => {
+      const { session, server } = await startHarness([
+        reply("ALPHA_RAW"),
+        reply("BRAVO_RAW"),
+        calls(
+          { name: "ctx_note", arguments: { source: "s1", summary: "pending body" } },
+          { name: "ctx_status", arguments: {} },
+          { name: "ctx_zoom", arguments: { target: "s1" } },
+        ),
+        calls(
+          { name: "ctx_zoom", arguments: { target: "s1" } },
+          { name: "ctx_search", arguments: { keyword: "pending body" } },
+        ),
+        calls(
+          { name: "ctx_note", arguments: { source: "s0", summary: "first leaf" } },
+          { name: "ctx_status", arguments: {} },
+        ),
+        reply("FILLED"),
+        calls({ name: "ctx_status", arguments: {} }),
+        reply("STATUS_DONE"),
+      ]);
+
+      await session.prompt("alpha");
+      await session.prompt("bravo");
+      await session.prompt("stash");
+      expect(server.requestCount).toBe(6);
+
+      const tokenizer = new Tokenizer(scriptedModel(server.url));
+      const pending = findResult(
+        session,
+        "ctx_note",
+        (result) => details(result).pending === "s1",
+      );
+      expect(pending.isError).not.toBe(true);
+      expect(
+        messageText(pending).startsWith(
+          prompts.pending("s1", tokenizer.countTokens("pending body", "strict"), true),
+        ),
+      ).toBe(true);
+      expect(messageText(pending)).toContain(prompts.fillGap("s0"));
+
+      const zooms = toolResults(session).filter((result) => result.toolName === "ctx_zoom");
+      expect(zooms).toHaveLength(2);
+      for (const zoom of zooms) {
+        expect(messageText(zoom)).toContain("BRAVO_RAW");
+        expect(messageText(zoom)).not.toContain("pending body");
+      }
+      expect(messageText(findResult(session, "ctx_search"))).toBe(prompts.noResults);
+
+      await session.prompt("status");
+      expect(server.requestCount).toBe(8);
+      const fill = findResult(
+        session,
+        "ctx_note",
+        (result) => details(result).node === "n0",
+      );
+      expect(
+        messageText(fill).startsWith(
+          prompts.success("n0", tokenizer.countTokens("first leaf", "strict"), true),
+        ),
+      ).toBe(true);
+      expect(messageText(fill)).toContain(prompts.automatic("n1", "s1"));
+      expect(count(messageText(fill), prompts.automaticLabel)).toBe(1);
+
+      const statuses = toolResults(session).filter(
+        (result) => result.toolName === "ctx_status",
+      );
+      expect(statuses).toHaveLength(3);
+      expect(messageText(statuses[0]!)).not.toContain(prompts.pendingSummariesLabel);
+      expect(messageText(statuses[0]!)).toContain(`${prompts.nextStepLabel} s0`);
+      expect(messageText(statuses[1]!)).toContain(`${prompts.pendingSummariesLabel}\ns1`);
+      expect(messageText(statuses[1]!)).toContain(`${prompts.nextLeafLabel} n0`);
+      const finalStatus = messageText(statuses[2]!);
+      expect(finalStatus).not.toContain(prompts.pendingSummariesLabel);
+      expect(finalStatus).toContain(`${prompts.nextStepLabel} s2`);
+      expect(finalStatus).toContain(`${prompts.nextLeafLabel} n2`);
+    },
+    30_000,
+  );
+
+  test(
+    "applies a pending revision before a same-batch fill promotes it",
+    async () => {
+      await withEnv({ OMP_CONTEXT_EXTRA_ORIGINAL_TOKENS: "0" }, async () => {
+        const { session, server } = await startHarness(
+          [
+            reply("ALPHA_RAW"),
+            reply("BRAVO_RAW"),
+            calls({
+              name: "ctx_note",
+              arguments: { source: "s1", summary: "pending original" },
+            }),
+            reply("STORED"),
+            calls(
+              { name: "ctx_note", arguments: { source: "s0", summary: "fill leaf" } },
+              {
+                name: "ctx_revise",
+                arguments: { target: "s1", summary: "pending revised" },
+              },
+            ),
+            reply("DONE"),
+            reply("SHOWN"),
+          ],
+          { mode: "tui", ui: recordingUi([]) },
+        );
+
+        await session.prompt("alpha");
+        await session.prompt("bravo");
+        await session.prompt("stash");
+        await session.prompt("fill");
+        expect(server.requestCount).toBe(6);
+
+        const tokenizer = new Tokenizer(scriptedModel(server.url));
+        const revise = findResult(session, "ctx_revise");
+        expect(revise.isError).not.toBe(true);
+        expect(details(revise).pending).toBe("s1");
+        expect(
+          messageText(revise).startsWith(
+            prompts.pendingUpdated(
+              "s1",
+              tokenizer.countTokens("pending revised", "strict"),
+              true,
+            ),
+          ),
+        ).toBe(true);
+
+        const note = findResult(
+          session,
+          "ctx_note",
+          (result) => details(result).node === "n0",
+        );
+        expect(
+          messageText(note).startsWith(
+            prompts.success("n0", tokenizer.countTokens("fill leaf", "strict"), true),
+          ),
+        ).toBe(true);
+
+        const writes = toolResults(session).filter(
+          (result) =>
+            result.toolName === "ctx_note" || result.toolName === "ctx_revise",
+        );
+        const automatic = writes.filter((result) =>
+          messageText(result).includes(prompts.automaticLabel),
+        );
+        expect(automatic).toHaveLength(1);
+        expect(messageText(automatic[0]!)).toContain(prompts.automatic("n1", "s1"));
+        expect(count(messageText(automatic[0]!), prompts.automaticLabel)).toBe(1);
+
+        const runner = session.extensionRunner;
+        if (runner === undefined) throw new Error("extension runner missing");
+        expect((await runner.emitInput("/compact", undefined, "interactive")).handled).toBe(true);
+        const rebuiltAt = server.requestCount;
+        await session.prompt("show");
+        expect(server.requestCount).toBe(rebuiltAt + 1);
+        const body = serializedBody(server, rebuiltAt);
+        expect(body).toContain("[n0 | s0]\\n\\nfill leaf");
+        expect(body).toContain("[n1 | s1]\\n\\npending revised");
+        expect(count(body, "[n1 | s1]")).toBe(1);
+        const assistantWire = assistantText(server, rebuiltAt);
+        expect(assistantWire).not.toContain("ALPHA_RAW");
+        expect(assistantWire).not.toContain("BRAVO_RAW");
+      });
+    },
+    30_000,
+  );
+
+  test(
+    "discards one pending summary with an explicit null and rejects formal deletions",
+    async () => {
+      const { session, server } = await startHarness([
+        reply("ALPHA_RAW"),
+        reply("BRAVO_RAW"),
+        calls({ name: "ctx_note", arguments: { source: "s1", summary: "delete me" } }),
+        reply("STORED"),
+        calls(
+          { name: "ctx_note", arguments: { source: "s0", summary: "fill leaf" } },
+          { name: "ctx_revise", arguments: { target: "s1", summary: null } },
+        ),
+        reply("DELETED"),
+        calls({ name: "ctx_note", arguments: { source: "s1", summary: "after delete" } }),
+        reply("REFILLED"),
+        calls(
+          { name: "ctx_revise", arguments: { target: "n0", summary: null } },
+          { name: "ctx_revise", arguments: { target: "s0-1", summary: null } },
+        ),
+        reply("REJECTED"),
+      ]);
+
+      await session.prompt("alpha");
+      await session.prompt("bravo");
+      await session.prompt("stash");
+      await session.prompt("delete");
+      await session.prompt("refill");
+      await session.prompt("reject");
+      expect(server.requestCount).toBe(10);
+
+      const tokenizer = new Tokenizer(scriptedModel(server.url));
+      const deletion = findResult(
+        session,
+        "ctx_revise",
+        (result) => details(result).discarded === "s1",
+      );
+      expect(deletion.isError).not.toBe(true);
+      expect(messageText(deletion).startsWith(prompts.discarded("s1"))).toBe(true);
+      expect(messageText(deletion)).not.toContain(prompts.automaticLabel);
+
+      const fill = findResult(
+        session,
+        "ctx_note",
+        (result) => details(result).node === "n0",
+      );
+      expect(messageText(fill)).toBe(
+        prompts.success("n0", tokenizer.countTokens("fill leaf", "strict"), true),
+      );
+
+      const refill = findResult(
+        session,
+        "ctx_note",
+        (result) => details(result).node === "n1",
+      );
+      expect(refill.isError).not.toBe(true);
+      expect(
+        messageText(refill).startsWith(
+          prompts.success("n1", tokenizer.countTokens("after delete", "strict"), true),
+        ),
+      ).toBe(true);
+      expect(messageText(refill)).not.toContain(prompts.automaticLabel);
+
+      const formal = findResult(
+        session,
+        "ctx_revise",
+        (result) => messageText(result).includes(prompts.errors.formalDelete("n0")),
+      );
+      expect(formal.isError).toBe(true);
+      expect(messageText(formal)).not.toContain("Context error:");
+
+      const missing = findResult(
+        session,
+        "ctx_revise",
+        (result) => messageText(result).includes(prompts.errors.pendingMissing("s0-1")),
+      );
+      expect(missing.isError).toBe(true);
+      expect(messageText(missing)).not.toContain("Context error:");
+    },
+    30_000,
+  );
+
+  test(
+    "rejects a missing summary without discarding and keeps the batch snapshot",
+    async () => {
+      await withEnv({ OMP_CONTEXT_EXTRA_ORIGINAL_TOKENS: "0" }, async () => {
+        const { session, server } = await startHarness(
+          [
+            reply("ALPHA_RAW"),
+            reply("BRAVO_RAW"),
+            calls({
+              name: "ctx_note",
+              arguments: { source: "s1", summary: "pending editable" },
+            }),
+            reply("STORED"),
+            calls(
+              { name: "ctx_revise", arguments: { target: "s1" } },
+              { name: "ctx_revise", arguments: { summary: "missing target" } },
+              { name: "ctx_note", arguments: { source: "s3", summary: "valid sibling" } },
+              { name: "ctx_status", arguments: {} },
+              { name: "ctx_zoom", arguments: { target: "s1" } },
+            ),
+            reply("DONE"),
+            calls({
+              name: "ctx_revise",
+              arguments: { target: "s1", summary: "edited after rejection" },
+            }),
+            reply("EDITED"),
+            calls({ name: "ctx_note", arguments: { source: "s0", summary: "fill now" } }),
+            reply("FILLED"),
+            reply("SHOWN"),
+          ],
+          { mode: "tui", ui: recordingUi([]) },
+        );
+
+        await session.prompt("alpha");
+        await session.prompt("bravo");
+        await session.prompt("stash");
+        expect(server.requestCount).toBe(4);
+        await session.prompt("invalid");
+        expect(server.requestCount).toBe(6);
+
+        const rejected = toolResults(session).filter(
+          (result) => result.toolName === "ctx_revise" && result.isError === true,
+        );
+        expect(rejected).toHaveLength(2);
+        for (const result of rejected) {
+          expect(messageText(result).length).toBeGreaterThan(0);
+        }
+
+        const sibling = findResult(
+          session,
+          "ctx_note",
+          (result) => details(result).pending === "s3",
+        );
+        expect(sibling.isError).not.toBe(true);
+
+        const status = findResult(session, "ctx_status");
+        expect(messageText(status)).toContain(`${prompts.pendingSummariesLabel}\ns1`);
+        expect(messageText(status)).not.toContain("s3");
+        expect(messageText(status)).toContain(`${prompts.nextLeafLabel} n0`);
+
+        const zoom = findResult(session, "ctx_zoom");
+        expect(messageText(zoom)).toContain("BRAVO_RAW");
+        expect(messageText(zoom)).not.toContain("pending editable");
+
+        await session.prompt("edit");
+        expect(server.requestCount).toBe(8);
+        const edit = findResult(
+          session,
+          "ctx_revise",
+          (result) => result.isError !== true,
+        );
+        expect(details(edit).pending).toBe("s1");
+        const tokenizer = new Tokenizer(scriptedModel(server.url));
+        expect(
+          messageText(edit).startsWith(
+            prompts.pendingUpdated(
+              "s1",
+              tokenizer.countTokens("edited after rejection", "strict"),
+              true,
+            ),
+          ),
+        ).toBe(true);
+
+        await session.prompt("fill");
+        expect(server.requestCount).toBe(10);
+        const fill = findResult(
+          session,
+          "ctx_note",
+          (result) => details(result).node === "n0",
+        );
+        expect(messageText(fill)).toContain(prompts.automatic("n1", "s1"));
+
+        const runner = session.extensionRunner;
+        if (runner === undefined) throw new Error("extension runner missing");
+        expect((await runner.emitInput("/compact", undefined, "interactive")).handled).toBe(true);
+        const rebuiltAt = server.requestCount;
+        await session.prompt("show");
+        expect(server.requestCount).toBe(rebuiltAt + 1);
+        const body = serializedBody(server, rebuiltAt);
+        expect(body).toContain("[n0 | s0]\\n\\nfill now");
+        expect(body).toContain("[n1 | s1]\\n\\nedited after rejection");
+        expect(count(body, "[n1 | s1]")).toBe(1);
+        const assistantWire = assistantText(server, rebuiltAt);
+        expect(assistantWire).not.toContain("ALPHA_RAW");
+        expect(assistantWire).not.toContain("BRAVO_RAW");
+      });
+    },
+    60_000,
+  );
+
+  test(
+    "displaces a pending summary when a later response fills across it",
+    async () => {
+      const { session, server } = await startHarness([
+        calls({ name: "ctx_status", arguments: {} }),
+        calls({ name: "ctx_status", arguments: {} }),
+        calls({ name: "ctx_status", arguments: {} }),
+        calls({ name: "ctx_note", arguments: { source: "s1", summary: "displace me" } }),
+        reply("BUILT"),
+        calls({ name: "ctx_note", arguments: { source: "s0-2", summary: "wide leaf" } }),
+        reply("WIDE"),
+        calls({ name: "ctx_status", arguments: {} }),
+        reply("STATUS_DONE"),
+      ]);
+
+      await session.prompt("build");
+      await session.prompt("mask");
+      await session.prompt("status");
+      expect(server.requestCount).toBe(9);
+
+      const tokenizer = new Tokenizer(scriptedModel(server.url));
+      const pending = findResult(
+        session,
+        "ctx_note",
+        (result) => details(result).pending === "s1",
+      );
+      expect(pending.isError).not.toBe(true);
+
+      const wide = findResult(
+        session,
+        "ctx_note",
+        (result) => details(result).node === "n0",
+      );
+      expect(wide.isError).not.toBe(true);
+      expect(
+        messageText(wide).startsWith(
+          prompts.success("n0", tokenizer.countTokens("wide leaf", "strict"), true),
+        ),
+      ).toBe(true);
+      expect(messageText(wide)).toContain(prompts.displaced("s1"));
+      expect(messageText(wide)).not.toContain(prompts.automaticLabel);
+
+      const status = messageText(findResult(session, "ctx_status"));
+      expect(status).not.toContain(prompts.pendingSummariesLabel);
+      expect(status).toContain(`${prompts.nextStepLabel} s3`);
+      expect(status).toContain(`${prompts.nextLeafLabel} n1`);
+    },
+    30_000,
+  );
+
+  test(
+    "attaches the failed batch report to its last call without storing its range",
+    async () => {
+      const { session, server } = await startHarness([
+        reply("ALPHA_RAW"),
+        reply("BRAVO_RAW"),
+        reply("CHARLIE_RAW"),
+        calls(
+          { name: "ctx_note", arguments: { source: "s2", summary: "pending survives" } },
+          { name: "ctx_note", arguments: { source: "s0-1", summary: "crosses user" } },
+        ),
+        reply("REPORTED"),
+      ]);
+
+      await session.prompt("alpha");
+      await session.prompt("bravo");
+      await session.prompt("charlie");
+      await session.prompt("stash");
+      expect(server.requestCount).toBe(5);
+
+      const tokenizer = new Tokenizer(scriptedModel(server.url));
+      const pending = findResult(
+        session,
+        "ctx_note",
+        (result) => details(result).pending === "s2",
+      );
+      expect(messageText(pending)).toBe(
+        prompts.pending("s2", tokenizer.countTokens("pending survives", "strict"), true),
+      );
+
+      const failed = findResult(
+        session,
+        "ctx_note",
+        (result) =>
+          messageText(result).includes(
+            prompts.errors.userBoundary([1], "s0-1", ["s0", "s1"]),
+          ),
+      );
+      expect(failed.isError).toBe(true);
+      expect(messageText(failed)).toContain(prompts.fillGaps(["s0", "s1"]));
+      expect(messageText(failed)).not.toContain("Context error:");
+    },
+    30_000,
+  );
+
+  test(
+    "keeps a pending summary across a reopen and rebuild, then promotes it",
+    async () => {
+      await withEnv({ OMP_CONTEXT_EXTRA_ORIGINAL_TOKENS: "0" }, async () => {
+        const first = await startHarness([
+          reply("ALPHA_RAW"),
+          reply("BRAVO_RAW"),
+          calls({
+            name: "ctx_note",
+            arguments: { source: "s1", summary: "PERSISTED_BODY_MARK" },
+          }),
+          reply("STORED"),
+        ]);
+        await first.session.prompt("alpha");
+        await first.session.prompt("bravo");
+        await first.session.prompt("stash");
+        expect(first.server.requestCount).toBe(4);
+        const stored = findResult(first.session, "ctx_note");
+        expect(details(stored).pending).toBe("s1");
+
+        const sessionFile = first.manager.getSessionFile();
+        if (sessionFile === undefined) throw new Error("session file missing");
+        await first.session.dispose();
+
+        const resumed = await startHarness(
+          [
+            reply("SHOWN"),
+            calls({ name: "ctx_note", arguments: { source: "s0", summary: "after reopen" } }),
+            reply("REOPENED"),
+            reply("SHOWN_AGAIN"),
+          ],
+          { dir: first.dir, sessionFile, mode: "tui", ui: recordingUi([]) },
+        );
+
+        const runner = resumed.session.extensionRunner;
+        if (runner === undefined) throw new Error("extension runner missing");
+        expect((await runner.emitInput("/compact", undefined, "interactive")).handled).toBe(true);
+        await resumed.session.prompt("show");
+        expect(resumed.server.requestCount).toBe(1);
+        const pendingBody = serializedBody(resumed.server, 0);
+        expect(pendingBody).toContain("BRAVO_RAW");
+        expect(pendingBody).not.toContain("[n1 | s1]");
+        expect(pendingBody).not.toContain("[n0 | s0]");
+
+        await resumed.session.prompt("fill");
+        expect(resumed.server.requestCount).toBe(3);
+        const fill = findResult(
+          resumed.session,
+          "ctx_note",
+          (result) => details(result).node === "n0",
+        );
+        expect(fill.isError).not.toBe(true);
+        expect(messageText(fill)).toContain(prompts.automatic("n1", "s1"));
+
+        expect((await runner.emitInput("/compact", undefined, "interactive")).handled).toBe(true);
+        await resumed.session.prompt("show again");
+        expect(resumed.server.requestCount).toBe(4);
+        const promotedBody = serializedBody(resumed.server, 3);
+        expect(promotedBody).toContain("[n0 | s0]\\n\\nafter reopen");
+        expect(promotedBody).toContain("[n1 | s1]\\n\\nPERSISTED_BODY_MARK");
+        expect(count(promotedBody, "[n1 | s1]")).toBe(1);
+        expect(promotedBody).not.toContain("ALPHA_RAW");
+        expect(promotedBody).not.toContain("BRAVO_RAW");
+      });
+    },
+    60_000,
+  );
+
+  test(
+    "declares target and summary as required ctx_revise inputs on the wire",
+    async () => {
+      const toolFor = (bodyText: string): Record<string, unknown> => {
+        const body: unknown = JSON.parse(bodyText);
+        if (!isRecord(body) || !Array.isArray(body.tools)) {
+          throw new Error("missing wire tools");
+        }
+        const tool = body.tools.find(
+          (entry: unknown) => isRecord(entry) && entry.name === "ctx_revise",
+        );
+        if (!isRecord(tool)) throw new Error("missing ctx_revise tool");
+        return tool;
+      };
+
+      for (const model of ["base", "loose"] as const) {
+        const { session, server, dispose } = await startHarness([reply("schema checked")], {
+          model,
+        });
+        try {
+          await session.prompt("schema");
+          const tool = toolFor(serializedBody(server, 0));
+          const parameters = tool.parameters;
+          if (!isRecord(parameters)) throw new Error("missing ctx_revise parameters");
+          const properties = isRecord(parameters.properties) ? parameters.properties : {};
+          const required = Array.isArray(parameters.required) ? parameters.required : [];
+          expect(required).toEqual(expect.arrayContaining(["target", "summary"]));
+          expect(Object.keys(properties)).toEqual(
+            expect.arrayContaining(["target", "summary"]),
+          );
+          expect(properties).not.toHaveProperty("node");
+          if (model === "loose") expect(tool.strict).toBeUndefined();
+        } finally {
+          await dispose();
+        }
+      }
+    },
+    60_000,
   );
 });

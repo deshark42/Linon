@@ -1,5 +1,5 @@
 import { protectedUsers, status } from './core.ts';
-import type { HistoryEvent, Operation, Reminder, State, SummaryNode } from './core.ts';
+import type { Change, HistoryEvent, Reminder, State, SummaryNode } from './core.ts';
 import { defaultVisibleSummaries, planCover } from './plan.ts';
 import { prompts } from './prompts.ts';
 import { selectOriginals, type RetentionMeter } from './retention.ts';
@@ -158,12 +158,14 @@ function hasUsageAfter(
 }
 
 function latestLeafReset(
-  operations: readonly Operation[],
+  operations: readonly Change[],
   events: readonly HistoryEvent[],
 ): number | undefined {
   let reset: number | undefined;
   for (const operation of operations) {
-    if (operation.revision === true) continue;
+    // Pending summaries advance neither the visible range nor the reminder
+    // anchor; only a formal leaf creation resets the periodic reminder count.
+    if ('pending' in operation || operation.revision === true) continue;
     if (operation.node.children !== undefined) continue;
     const event = events.find((entry) => entry.ids.includes(operation.anchor));
     if (event === undefined) continue;
@@ -283,7 +285,7 @@ export function applyView(state: State, view: ViewCheckpoint | undefined): void 
 export function prepareView(
   state: State,
   events: readonly HistoryEvent[],
-  operations: readonly Operation[],
+  operations: readonly Change[],
   previous: ViewCheckpoint | undefined,
   request: {
     model: string;

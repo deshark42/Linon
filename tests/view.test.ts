@@ -11,8 +11,11 @@ import {
 } from '../src/view.ts';
 import {
   pendingMerges,
+  restore,
+  type Change,
   type HistoryEvent,
   type Operation,
+  type PendingOperation,
   type State,
   type SummaryNode,
 } from '../src/core.ts';
@@ -226,6 +229,15 @@ function revisionOp(node: SummaryNode, anchor: string, summary: string): Operati
   return { anchor, callId: `revise-${node.id}`, node: { ...node, summary }, revision: true };
 }
 
+function pendingOp(
+  start: number,
+  end: number,
+  anchor = 'r0',
+  summary = `pending s${start}-${end}`,
+): PendingOperation {
+  return { anchor, callId: `call-pending-${start}`, pending: { start, end, summary } };
+}
+
 function stateFrom(ops: readonly Operation[], events: readonly HistoryEvent[]): State {
   const nodes = new Map<string, SummaryNode>();
   for (const op of ops) nodes.set(op.node.id, op.node);
@@ -255,6 +267,26 @@ function run(
 ): { state: State; view: ViewCheckpoint } {
   const state = stateFrom(ops, events);
   const view = prepareView(state, events, ops, previous, request(overrides), viewConfig, meter);
+  return { state, view };
+}
+
+/** Uses the real replay path so pending ranges come from `restore` itself. */
+function runChanges(
+  changes: readonly Change[],
+  events: readonly HistoryEvent[],
+  previous: ViewCheckpoint | undefined,
+  overrides: Partial<Request> = {},
+): { state: State; view: ViewCheckpoint } {
+  const state = restore(events, changes);
+  const view = prepareView(
+    state,
+    events,
+    changes,
+    previous,
+    request(overrides),
+    config(TIGHT),
+    createMeter(),
+  );
   return { state, view };
 }
 
@@ -1259,6 +1291,7 @@ describe('prepareView', () => {
     expect(text).toContain(`${prompts.pendingLabel}\n${higher}`);
     expect(text.split(higher)).toHaveLength(2);
     expect(text).not.toContain('n0-3');
+    expect(text).not.toContain(prompts.pendingSummariesLabel);
     expect(text).not.toContain('ctx_note');
     expect(text).not.toContain('→');
     expect(text).toContain(prompts.rebuildHint(1, 115_200));
@@ -1267,6 +1300,35 @@ describe('prepareView', () => {
     expect(text.endsWith(`\n\n${prompts.rebuildHint(1, 115_200)}\n</context-reminder>`)).toBe(
       true,
     );
+  });
+
+  test('lists pending ranges in a staged reminder', () => {
+    const { view: base, events } = settled({}, 30);
+    const ops = [pendingOp(21, 25), pendingOp(13, 20)];
+    const { view } = runChanges(ops, events, base, { now: 2_000, estimatedTokens: 96_000 });
+    expect(view.stage).toBe(1);
+    const text = reminderTexts(view)[0]!;
+    expect(text).toContain(
+      `${prompts.nextLeafLabel} n0\n\n${prompts.pendingSummariesLabel}\ns13-20\ns21-25`,
+    );
+    expect(text).toContain('Context: 96,000 tokens');
+    expect(text.endsWith(`\n\n${prompts.rebuildHint(1, 115_200)}\n</context-reminder>`)).toBe(
+      true,
+    );
+  });
+
+  test('lists pending ranges in a periodic reminder', () => {
+    const ops = [pendingOp(21, 25), pendingOp(13, 20)];
+    const { view: initial } = run([], timeline(0), undefined);
+    const { view } = runChanges(ops, timeline(40, { 39: 1_000 }), initial, { now: 1_000 });
+    expect(reminderSteps(view)).toEqual([39]);
+    const text = reminderTexts(view)[0]!;
+    expect(text).toContain(`${prompts.pendingSummariesLabel}\ns13-20\ns21-25`);
+    expect(text.indexOf(prompts.nextLeafLabel)).toBeLessThan(
+      text.indexOf(prompts.pendingSummariesLabel),
+    );
+    expect(text).not.toContain('pending s13');
+    expect(text).toContain(prompts.hint);
   });
 
   test('does not backfill a periodic reminder onto an existing session', () => {
@@ -1298,6 +1360,17 @@ describe('prepareView', () => {
     expect(merged.view.reminderAnchor).toBe(20);
     const at60 = run(ops, timeline(60, { 59: 1_000 }), merged.view, { now: 3_000 });
     expect(reminderSteps(at60.view)).toEqual([59]);
+  });
+
+  test('does not restart the periodic count after a pending write', () => {
+    const { view: initial } = run([], timeline(0), undefined);
+    const ops = [pendingOp(13, 20, 'r19')];
+    const staged = runChanges(ops, timeline(20, { 19: 1_000 }), initial, { now: 1_000 });
+    expect(staged.view.reminderAnchor).toBe(0);
+    expect(reminderSteps(staged.view)).toEqual([]);
+    const due = runChanges(ops, timeline(40, { 39: 1_000 }), staged.view, { now: 2_000 });
+    expect(due.view.reminderAnchor).toBe(40);
+    expect(reminderSteps(due.view)).toEqual([39]);
   });
 
   test('keeps the periodic count when only a stage reminder fires', () => {

@@ -47,6 +47,25 @@ export type Operation = {
   revision?: true;
 };
 
+export type PendingSummary = {
+  start: number;
+  end: number;
+  summary: string;
+};
+
+export type PendingOperation = {
+  anchor: string;
+  callId: string;
+  pending: {
+    start: number;
+    end: number;
+    summary: string | null;
+  };
+  revision?: true;
+};
+
+export type Change = Operation | PendingOperation;
+
 export type Reminder = {
   /**
    * Position by completed Step: an anchored reminder flushes after Step
@@ -70,6 +89,8 @@ export type State = {
   tokens: number;
   nextStep: number;
   nextLeaf: number;
+  /** Leaf summaries waiting for the formal coverage to reach their range. */
+  pending?: Map<number, PendingSummary>;
   /** IDs displayed by a real request; defaults to the current visible IDs. */
   displayed?: ReadonlySet<string>;
   /** Soft budget for the summary display, when a view froze one. */
@@ -80,6 +101,8 @@ export type State = {
 
 export type CompressResult =
   | { node: SummaryNode; tokens: number; exact: boolean; report?: string }
+  | { pending: string; tokens: number; exact: boolean; report?: string }
+  | { discarded: string; report?: string }
   | { error: string; report?: string };
 
 export type CompressCall = {
@@ -194,7 +217,7 @@ export function groupEvents(records: readonly RecordInput[]): HistoryEvent[] {
   });
 }
 
-export function restore(events: readonly HistoryEvent[], operations: readonly Operation[]): State {
+export function restore(events: readonly HistoryEvent[], operations: readonly Change[]): State {
   const state = createState();
   const anchorIndex = new Map<string, number>();
   events.forEach((event, index) => {
@@ -203,7 +226,7 @@ export function restore(events: readonly HistoryEvent[], operations: readonly Op
     }
   });
 
-  const opsByIndex = new Map<number, Operation[]>();
+  const opsByIndex = new Map<number, Change[]>();
   for (const op of operations) {
     const index = anchorIndex.get(op.anchor);
     if (index === undefined) continue;
@@ -216,7 +239,10 @@ export function restore(events: readonly HistoryEvent[], operations: readonly Op
     if (event.tokens !== undefined) state.tokens = event.tokens;
     const list = opsByIndex.get(index);
     if (list !== undefined) {
-      for (const op of list) replayOp(state, op);
+      for (const op of list) {
+        if ('pending' in op) replayPendingOp(state, op);
+        else replayOp(state, op);
+      }
     }
   });
 
@@ -228,7 +254,7 @@ export function compressBatch(
   events: readonly HistoryEvent[],
   anchor: string,
   calls: readonly CompressCall[],
-  save: (op: Operation) => void,
+  save: (op: Change) => void,
   budget: SummaryBudget,
 ): Map<string, CompressResult> {
   const anchorIndex = findAnchorIndex(events, anchor);
@@ -240,7 +266,9 @@ export function compressBatch(
     for (const call of calls) ordered.set(call.callId, { error });
     const lastKey = [...ordered.keys()].at(-1);
     if (lastKey !== undefined) {
-      const report = buildReport(state, []);
+      const report = buildReport(state, [], {
+        gap: firstPendingGap(state, events),
+      });
       if (report.length > 0) ordered.set(lastKey, { error, report });
     }
     return ordered;
@@ -262,11 +290,27 @@ export function compressBatch(
     return working;
   };
 
+  let persisted = false;
+  let lastCallId: string | undefined;
+  const markPersisted = (callId: string): void => {
+    persisted = true;
+    lastCallId = callId;
+  };
+
   const revised: string[] = [];
+  const automatic: { id: string; range: string }[] = [];
+  const displaced: string[] = [];
+  const autoFailures: { range: string; detail: string }[] = [];
+  const failedPromotions = new Set<number>();
 
   const fail = (callId: string, detail: string): void => {
     results.set(callId, { error: detail });
   };
+
+  const measure = (summary: string): { tokens: number; exact: boolean } =>
+    summary.length === 0
+      ? { tokens: 0, exact: true }
+      : budget.checkTokenBudget(summary, 0);
 
   type Measured = { tokens: number; exact: boolean };
   type Deferred = {
@@ -289,11 +333,10 @@ export function compressBatch(
     measured: Measured;
   };
   const deferred: Deferred[] = [];
-  const settled = new Set<Deferred>();
   const deferredMerges: (DeferredMerge | undefined)[] = [];
   const deferredRevisions: (DeferredRevision | undefined)[] = [];
 
-  const createLeaf = (request: Deferred): void => {
+  const createLeaf = (request: Deferred): boolean => {
     const node: SummaryNode = {
       id: `n${working.nextLeaf}`,
       start: request.start,
@@ -304,30 +347,47 @@ export function compressBatch(
     const op: Operation = { anchor, callId: request.callId, node };
     const failure = persist(save, op);
     if (failure !== undefined) {
+      failedPromotions.add(request.start);
       results.set(request.callId, { error: `${prompts.errors.persist} ${node.id}: ${failure}` });
-      return;
+      return false;
     }
-    applyCreated(ensureWorking(), op);
+    markPersisted(request.callId);
+    const consumed = applyCreated(ensureWorking(), op);
+    for (const entry of consumed) displaced.push(formatStepRange(entry.start, entry.end));
     results.set(request.callId, { node, ...request.measured });
+    return true;
   };
 
-  const drain = (): void => {
-    let progressed = true;
-    while (progressed) {
-      progressed = false;
-      for (const request of deferred) {
-        if (settled.has(request)) continue;
-        if (request.start < working.nextStep) {
-          settled.add(request);
-          fail(request.callId, prompts.errors.overlap(working.nextStep));
-        } else if (request.start === working.nextStep) {
-          settled.add(request);
-          createLeaf(request);
-          progressed = true;
-          break;
-        }
+  const promote = (entry: PendingSummary, callId: string): boolean => {
+    const node: SummaryNode = {
+      id: `n${working.nextLeaf}`,
+      start: entry.start,
+      end: entry.end,
+      level: 1,
+      summary: entry.summary,
+    };
+    const op: Operation = { anchor, callId, node };
+    const failure = persist(save, op);
+    if (failure !== undefined) {
+      const range = formatStepRange(entry.start, entry.end);
+      autoFailures.push({ range, detail: failure });
+      failedPromotions.add(entry.start);
+      return false;
+    }
+    markPersisted(callId);
+    const consumed = applyCreated(ensureWorking(), op);
+    for (const item of consumed) {
+      if (
+        item.start === entry.start &&
+        item.end === entry.end &&
+        item.summary === entry.summary
+      ) {
+        automatic.push({ id: node.id, range: formatStepRange(item.start, item.end) });
+      } else {
+        displaced.push(formatStepRange(item.start, item.end));
       }
     }
+    return true;
   };
 
   const mergeRequest = (
@@ -420,6 +480,7 @@ export function compressBatch(
       results.set(callId, { error: `${prompts.errors.persist} ${node.id}: ${failure}` });
       return;
     }
+    markPersisted(callId);
     applyCreated(ensureWorking(), op);
     results.set(callId, { node, ...measured });
   };
@@ -453,12 +514,13 @@ export function compressBatch(
       results.set(callId, { error: `${prompts.errors.persist} ${node.id}: ${failure}` });
       return;
     }
+    markPersisted(callId);
     ensureWorking().nodes.set(node.id, node);
     if (!revised.includes(node.id)) revised.push(node.id);
     results.set(callId, { node, ...measured });
   };
 
-  const retryDeferred = (): void => {
+  const resolveDeferred = (): void => {
     let progressed = true;
     while (progressed) {
       progressed = false;
@@ -478,6 +540,27 @@ export function compressBatch(
         progressed = true;
       });
     }
+  };
+
+  const finalized = new Set<Deferred>();
+  const settle = (): void => {
+    while (true) {
+      const request = deferred.find(
+        (entry) => !finalized.has(entry) && entry.start === working.nextStep,
+      );
+      if (request !== undefined) {
+        finalized.add(request);
+        if (!createLeaf(request)) return;
+        continue;
+      }
+      if (!persisted || lastCallId === undefined) return;
+      const entry = working.pending?.get(working.nextStep);
+      if (entry === undefined || failedPromotions.has(entry.start)) return;
+      if (!promote(entry, lastCallId)) return;
+    }
+  };
+
+  const finalizeDeferred = (): void => {
     for (const request of deferredRevisions) {
       if (request === undefined) continue;
       reviseRequest(request.callId, request.source, request.summary, request.measured, false);
@@ -488,24 +571,129 @@ export function compressBatch(
     }
   };
 
+  const handled = new Set<CompressCall>();
+  type PendingEdit = { call: CompressCall; start: number; end: number };
+  const pendingEdits = new Map<string, PendingEdit[]>();
   for (const call of calls) {
+    if (call.revision !== true || typeof call.source !== 'string') continue;
+    const parsed = parseStepRange(call.source);
+    if (parsed === undefined) continue;
+    const key = `${parsed.start}:${parsed.end}`;
+    const edit = { call, ...parsed };
+    const group = pendingEdits.get(key);
+    if (group === undefined) pendingEdits.set(key, [edit]);
+    else group.push(edit);
+  }
+
+  for (const group of [...pendingEdits.values()].sort(
+    (left, right) => left[0]!.start - right[0]!.start || left[0]!.end - right[0]!.end,
+  )) {
+    const first = group[0]!;
+    const range = formatStepRange(first.start, first.end);
+    const existing = working.pending?.get(first.start);
+    const present = existing !== undefined && existing.end === first.end;
+    if (present && group.length > 1) {
+      for (const edit of group) {
+        handled.add(edit.call);
+        fail(edit.call.callId, prompts.errors.pendingConflict(range));
+      }
+      continue;
+    }
+    if (!present) {
+      for (const edit of group) {
+        handled.add(edit.call);
+        fail(edit.call.callId, prompts.errors.pendingMissing(range));
+      }
+      continue;
+    }
+    const edit = first;
+    handled.add(edit.call);
+    const summary = edit.call.summary;
+    if (summary === null) {
+      const op: PendingOperation = {
+        anchor,
+        callId: edit.call.callId,
+        pending: { start: edit.start, end: edit.end, summary: null },
+        revision: true,
+      };
+      const failure = persist(save, op);
+      if (failure !== undefined) {
+        fail(edit.call.callId, prompts.errors.pendingPersist(range, failure));
+        continue;
+      }
+      markPersisted(edit.call.callId);
+      applyPendingOperation(ensureWorking(), op);
+      results.set(edit.call.callId, { discarded: range });
+      continue;
+    }
+    if (typeof summary !== 'string') {
+      fail(edit.call.callId, prompts.errors.summaryType);
+      continue;
+    }
+    const measured = measure(summary);
+    if (measured.tokens > summaryTokenLimit) {
+      fail(
+        edit.call.callId,
+        prompts.errors.summaryTooLong(measured.tokens, measured.exact),
+      );
+      continue;
+    }
+    const op: PendingOperation = {
+      anchor,
+      callId: edit.call.callId,
+      pending: { start: edit.start, end: edit.end, summary },
+      revision: true,
+    };
+    const failure = persist(save, op);
+    if (failure !== undefined) {
+      fail(edit.call.callId, prompts.errors.pendingPersist(range, failure));
+      continue;
+    }
+    markPersisted(edit.call.callId);
+    applyPendingOperation(ensureWorking(), op);
+    results.set(edit.call.callId, { pending: range, ...measured });
+  }
+
+  for (const call of calls) {
+    if (handled.has(call)) continue;
     const { callId } = call;
+
+    if (call.revision === true) {
+      if (typeof call.source !== 'string') {
+        fail(callId, prompts.errors.invalidRevision);
+        continue;
+      }
+      const target = call.source.trim();
+      if (!/^n\d+(?:-\d+)?$/.test(target)) {
+        const detail = target.length > 0 ? target : String(call.source);
+        fail(callId, `${prompts.errors.invalidTarget} ${detail}`);
+        continue;
+      }
+      if (call.summary === null) {
+        fail(callId, prompts.errors.formalDelete(target));
+        continue;
+      }
+      if (typeof call.summary !== 'string') {
+        fail(callId, prompts.errors.summaryType);
+        continue;
+      }
+      const measured = measure(call.summary);
+      if (measured.tokens > summaryTokenLimit) {
+        fail(callId, prompts.errors.summaryTooLong(measured.tokens, measured.exact));
+        continue;
+      }
+      reviseRequest(callId, target, call.summary, measured, true);
+      continue;
+    }
+
     if (typeof call.summary !== 'string') {
       fail(callId, prompts.errors.summaryType);
       continue;
     }
     const summary = call.summary;
-    const measured =
-      summary.length === 0
-        ? { tokens: 0, exact: true }
-        : budget.checkTokenBudget(summary, 0);
+    const measured = measure(summary);
     if (measured.tokens > summaryTokenLimit) {
       fail(callId, prompts.errors.summaryTooLong(measured.tokens, measured.exact));
-      continue;
-    }
-
-    if (call.revision === true) {
-      reviseRequest(callId, call.source, summary, measured, true);
       continue;
     }
 
@@ -570,7 +758,6 @@ export function compressBatch(
         continue;
       }
       createLeaf(request);
-      drain();
       continue;
     }
 
@@ -582,13 +769,87 @@ export function compressBatch(
     fail(callId, prompts.errors.sourceType);
   }
 
-  retryDeferred();
+  resolveDeferred();
+  settle();
+  resolveDeferred();
 
-  for (const request of deferred) {
-    if (settled.has(request)) continue;
-    settled.add(request);
-    fail(request.callId, prompts.errors.gap(working.nextStep));
+  const pendingCandidates = deferred
+    .filter((request) => {
+      if (finalized.has(request)) return false;
+      if (request.start < working.nextStep) {
+        fail(request.callId, prompts.errors.overlap(working.nextStep));
+        return false;
+      }
+      return true;
+    })
+    .sort((left, right) => left.start - right.start);
+
+  const peers = new Map<Deferred, Set<string>>();
+  for (let left = 0; left < pendingCandidates.length; left += 1) {
+    for (let right = left + 1; right < pendingCandidates.length; right += 1) {
+      const first = pendingCandidates[left]!;
+      const second = pendingCandidates[right]!;
+      if (second.start > first.end) break;
+      const firstRange = formatStepRange(first.start, first.end);
+      const secondRange = formatStepRange(second.start, second.end);
+      const firstPeers = peers.get(first);
+      if (firstPeers === undefined) peers.set(first, new Set([secondRange]));
+      else firstPeers.add(secondRange);
+      const secondPeers = peers.get(second);
+      if (secondPeers === undefined) peers.set(second, new Set([firstRange]));
+      else secondPeers.add(firstRange);
+    }
   }
+
+  for (const request of pendingCandidates) {
+    const range = formatStepRange(request.start, request.end);
+    const conflicts = peers.get(request);
+    if (conflicts !== undefined && conflicts.size > 0) {
+      fail(request.callId, prompts.errors.pendingOverlap(range, [...conflicts]));
+      continue;
+    }
+    const overlapping = overlappingPending(working, request.start, request.end);
+    if (overlapping.length > 0) {
+      const exact = overlapping.find(
+        (entry) => entry.start === request.start && entry.end === request.end,
+      );
+      if (exact !== undefined) {
+        fail(request.callId, prompts.errors.pendingDuplicate(range));
+      } else {
+        fail(
+          request.callId,
+          prompts.errors.pendingOverlap(
+            range,
+            overlapping.map((entry) => formatStepRange(entry.start, entry.end)),
+          ),
+        );
+      }
+      continue;
+    }
+    const op: PendingOperation = {
+      anchor,
+      callId: request.callId,
+      pending: { start: request.start, end: request.end, summary: request.summary },
+    };
+    const failure = persist(save, op);
+    if (failure !== undefined) {
+      fail(request.callId, prompts.errors.pendingPersist(range, failure));
+      continue;
+    }
+    markPersisted(request.callId);
+    applyPendingOperation(ensureWorking(), op);
+    results.set(request.callId, { pending: range, ...request.measured });
+  }
+
+  // These leaves are now pending, rejected, or already settled. The final pass
+  // may only promote stored pending entries; replaying a deferred request here
+  // would displace the pending entry just written for it.
+  deferred.length = 0;
+  if (persisted && lastCallId !== undefined) {
+    settle();
+    resolveDeferred();
+  }
+  finalizeDeferred();
 
   const ordered = new Map<string, CompressResult>();
   for (const call of calls) {
@@ -600,11 +861,16 @@ export function compressBatch(
   if (lastKey !== undefined) {
     const last = ordered.get(lastKey);
     if (last !== undefined) {
-      const report = buildReport(working, revised);
+      const report = buildReport(working, revised, {
+        automatic,
+        displaced,
+        autoFailures,
+        gap: firstPendingGap(working, events),
+      });
       if (report.length > 0) {
         ordered.set(
           lastKey,
-          'node' in last ? { ...last, report } : { error: last.error, report },
+          'error' in last ? { error: last.error, report } : { ...last, report },
         );
       }
     }
@@ -913,6 +1179,13 @@ export function status(state: State, reminder?: StatusReminder): string {
     `${prompts.nextStepLabel} s${state.nextStep}`,
     `${prompts.nextLeafLabel} n${state.nextLeaf}`,
   ];
+  const pendingStaged = pendingSummaries(state);
+  if (pendingStaged.length > 0) {
+    lines.push('', prompts.pendingSummariesLabel);
+    for (const entry of pendingStaged) {
+      lines.push(formatStepRange(entry.start, entry.end));
+    }
+  }
   const pending = pendingMerges(state);
   const planned = new Set(pending.map((pair) => pair.join('\u0000')));
   if (pending.length > 0) {
@@ -957,6 +1230,9 @@ function cloneState(state: State): State {
     tokens: state.tokens,
     nextStep: state.nextStep,
     nextLeaf: state.nextLeaf,
+    ...(state.pending !== undefined && state.pending.size > 0
+      ? { pending: new Map(state.pending) }
+      : {}),
     ...(state.displayed !== undefined ? { displayed: state.displayed } : {}),
     ...(state.visibleBudget !== undefined ? { visibleBudget: state.visibleBudget } : {}),
     ...(state.protectedUsers !== undefined ? { protectedUsers: state.protectedUsers } : {}),
@@ -978,33 +1254,150 @@ function replayOp(state: State, op: Operation): void {
   ) {
     return;
   }
-  state.nodes.set(node.id, node);
-  state.nextStep = Math.max(state.nextStep, node.end + 1);
-  const bounds = leafBounds(node.id);
-  if (bounds !== undefined) state.nextLeaf = Math.max(state.nextLeaf, bounds[1] + 1);
+  applyCreated(state, op);
 }
 
-function applyCreated(state: State, op: Operation): void {
+function applyCreated(state: State, op: Operation): PendingSummary[] {
   const node = op.node;
   state.nodes.set(node.id, node);
   state.nextStep = Math.max(state.nextStep, node.end + 1);
   const bounds = leafBounds(node.id);
   if (bounds !== undefined) state.nextLeaf = Math.max(state.nextLeaf, bounds[1] + 1);
+  if (node.children !== undefined) return [];
+  return consumeOverlappingPending(state, node.start, node.end);
 }
 
-function buildReport(state: State, revisedIds: readonly string[]): string {
-  const lines: string[] = [];
+function replayPendingOp(state: State, op: PendingOperation): void {
+  const { start, end, summary } = op.pending;
+  if (op.revision === true) {
+    applyPendingOperation(state, op);
+    return;
+  }
+  if (summary === null) return;
+  if (start < state.nextStep) return;
+  if (overlappingPending(state, start, end).length > 0) return;
+  applyPendingOperation(state, op);
+}
+
+function applyPendingOperation(state: State, op: PendingOperation): void {
+  const { start, end, summary } = op.pending;
+  if (op.revision === true) {
+    const pending = state.pending;
+    if (pending === undefined) return;
+    const existing = pending.get(start);
+    if (existing === undefined || existing.end !== end) return;
+    if (summary === null) {
+      pending.delete(start);
+      if (pending.size === 0) state.pending = undefined;
+      return;
+    }
+    pending.set(start, { start, end, summary });
+    return;
+  }
+  if (summary === null) return;
+  const pending = state.pending ?? new Map<number, PendingSummary>();
+  state.pending = pending;
+  pending.set(start, { start, end, summary });
+}
+
+function consumeOverlappingPending(
+  state: State,
+  start: number,
+  end: number,
+): PendingSummary[] {
+  const pending = state.pending;
+  if (pending === undefined) return [];
+  const consumed: PendingSummary[] = [];
+  for (const [key, entry] of pending) {
+    if (entry.start > end || entry.end < start) continue;
+    consumed.push(entry);
+    pending.delete(key);
+  }
+  if (pending.size === 0) state.pending = undefined;
+  return consumed.sort((left, right) => left.start - right.start);
+}
+
+function overlappingPending(
+  state: State,
+  start: number,
+  end: number,
+): PendingSummary[] {
+  const result: PendingSummary[] = [];
+  for (const entry of state.pending?.values() ?? []) {
+    if (entry.start > end || entry.end < start) continue;
+    result.push(entry);
+  }
+  return result.sort((left, right) => left.start - right.start);
+}
+
+function pendingSummaries(state: State): PendingSummary[] {
+  const result = [...(state.pending?.values() ?? [])];
+  return result.sort((left, right) => left.start - right.start);
+}
+
+function firstPendingGap(
+  state: State,
+  events: readonly HistoryEvent[],
+): string | undefined {
+  const entries = pendingSummaries(state);
+  if (entries.length === 0) return undefined;
+  const earliest = entries[0]!;
+  if (earliest.start <= state.nextStep) return undefined;
+  const start = state.nextStep;
+  const end = earliest.start - 1;
+  const boundaries = userBoundaries(events, start, end);
+  if (boundaries.length === 0) return prompts.fillGap(formatStepRange(start, end));
+  return prompts.fillGaps(splitRange(start, end, boundaries));
+}
+
+type ReportOptions = {
+  automatic?: readonly { id: string; range: string }[];
+  displaced?: readonly string[];
+  autoFailures?: readonly { range: string; detail: string }[];
+  gap?: string;
+};
+
+function buildReport(
+  state: State,
+  revisedIds: readonly string[],
+  options: ReportOptions = {},
+): string {
+  const sections: string[] = [];
+  const automatic = options.automatic ?? [];
+  if (automatic.length > 0) {
+    sections.push(
+      [
+        prompts.automaticLabel,
+        ...automatic.map((entry) => prompts.automatic(entry.id, entry.range)),
+      ].join('\n'),
+    );
+  }
+  const displaced = options.displaced ?? [];
+  if (displaced.length > 0) {
+    sections.push(displaced.map((range) => prompts.displaced(range)).join('\n'));
+  }
+  const autoFailures = options.autoFailures ?? [];
+  if (autoFailures.length > 0) {
+    sections.push(
+      autoFailures
+        .map((entry) => prompts.autoFailed(entry.range, entry.detail))
+        .join('\n'),
+    );
+  }
+  if (options.gap !== undefined) sections.push(options.gap);
   const pending = pendingMerges(state);
   if (pending.length > 0) {
-    lines.push(prompts.pendingLabel);
+    const lines = [prompts.pendingLabel];
     pushMergeLines(lines, pending);
+    sections.push(lines.join('\n'));
   }
   const ancestors = ancestorsOf(state, revisedIds);
   if (ancestors.length > 0) {
-    lines.push(prompts.ancestorsLabel);
+    const lines = [prompts.ancestorsLabel];
     for (const node of ancestors) lines.push(prompts.ancestor(node.id, node.summary));
+    sections.push(lines.join('\n'));
   }
-  return lines.join('\n');
+  return sections.join('\n\n');
 }
 
 function ancestorsOf(state: State, ids: readonly string[]): SummaryNode[] {
@@ -1060,7 +1453,7 @@ function findAnchorIndex(events: readonly HistoryEvent[], anchor: string): numbe
   return events.findIndex((event) => event.ids.includes(anchor));
 }
 
-function persist(save: (op: Operation) => void, op: Operation): string | undefined {
+function persist(save: (op: Change) => void, op: Change): string | undefined {
   try {
     save(op);
     return undefined;

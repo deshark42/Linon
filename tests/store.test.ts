@@ -12,7 +12,7 @@ import {
 } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { restore, type HistoryEvent, type Operation, type SummaryNode } from "../src/core.ts";
+import { restore, type Change, type HistoryEvent, type Operation, type SummaryNode } from "../src/core.ts";
 import type { RetentionMeter } from "../src/retention.ts";
 import { cleanupSessions, Store } from "../src/store.ts";
 import { prompts } from "../src/prompts.ts";
@@ -212,7 +212,8 @@ describe("Store", () => {
     const reopened = new Store(sessionFile);
     const loaded = reopened.load(events);
     expect(loaded).toEqual([first, passA, passB, passAAgain]);
-    expect(loaded[loaded.length - 1]?.node.summary).toBe("pass A");
+    const last = loaded[loaded.length - 1];
+    expect(last !== undefined && "node" in last ? last.node.summary : undefined).toBe("pass A");
     reopened.close();
 
     const memory = new Store(undefined);
@@ -1573,7 +1574,7 @@ describe("selected view checkpoints", () => {
   const range = (start: number, end: number): number[] =>
     Array.from({ length: end - start + 1 }, (_, index) => start + index);
 
-  function branchPrefix(): { events: HistoryEvent[]; operations: Operation[]; view: ViewCheckpoint; store: Store } {
+  function branchPrefix(): { events: HistoryEvent[]; operations: Change[]; view: ViewCheckpoint; store: Store } {
     const events = [
       ...timeline(10),
       userEvent("u9", 9),

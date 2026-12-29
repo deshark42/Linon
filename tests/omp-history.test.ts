@@ -362,7 +362,7 @@ describe("filtered history search", () => {
       toolCall("call_note", "ctx_note", { start: "s0", summary: "NOTE_ARG_MARK" }),
       toolCall("call_zoom", "ctx_zoom", { target: "ZOOM_ARG_MARK" }),
       toolCall("call_search", "ctx_search", { keyword: "SEARCH_ARG_MARK" }),
-      toolCall("call_revise", "ctx_revise", { node: "n0", summary: "REVISE_ARG_MARK" }),
+      toolCall("call_revise", "ctx_revise", { target: "n0", summary: "REVISE_ARG_MARK" }),
       toolCall("call_status", "ctx_status", {}),
       toolCall("call_rebuild", "ctx_rebuild", {}),
       toolCall("call_rebuild_fail", "ctx_rebuild", { reason: "REBUILD_ARG_MARK" }),
@@ -380,7 +380,9 @@ describe("filtered history search", () => {
       }),
       toolEntry("call_revise", "ctx_revise", "REVISE_ERROR_MARK", { isError: true }),
       toolEntry("call_search", "ctx_search", "SEARCH_RESULT_MARK"),
-      toolEntry("call_note", "ctx_note", "NOTE_RESULT_MARK"),
+      toolEntry("call_note", "ctx_note", "NOTE_RESULT_MARK", {
+        details: { pending: "PENDING_DETAIL_MARK" },
+      }),
       toolEntry("call_rebuild", "ctx_rebuild", "REBUILD_RESULT_MARK", {
         details: { rebuild: "queued" },
       }),
@@ -405,6 +407,7 @@ describe("filtered history search", () => {
       "call_note",
       "NOTE_ARG_MARK",
       "NOTE_RESULT_MARK",
+      "PENDING_DETAIL_MARK",
       "ctx_zoom",
       "call_zoom",
       "ZOOM_ARG_MARK",

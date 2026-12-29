@@ -7,9 +7,9 @@ import { outputFitHeadway } from "@oh-my-pi/pi-catalog/compat/output-limits";
 import {
   compressBatch,
   restore,
+  type Change,
   type CompressResult,
   type HistoryEvent,
-  type Operation,
   type State,
 } from "../core.ts";
 import type { RetentionMeter } from "../retention.ts";
@@ -919,7 +919,7 @@ class ContextRuntime implements ToolHost {
         anchor.events,
         anchor.id,
         calls,
-        (operation) => {
+        (operation: Change) => {
           this.#store!.commit(operation);
         },
         this.#tokenizer(response.ctx),
@@ -984,7 +984,7 @@ class ContextRuntime implements ToolHost {
     return this.#store!;
   }
 
-  #load(ctx: ExtensionContext, events: readonly HistoryEvent[]): Operation[] {
+  #load(ctx: ExtensionContext, events: readonly HistoryEvent[]): Change[] {
     try {
       const ops = this.#ensureStore(ctx).load(events);
       this.#previousSessionFile = undefined;
