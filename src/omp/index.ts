@@ -329,10 +329,10 @@ class ContextRuntime implements ToolHost {
   ): Promise<CompressResult> {
     const response = this.#response(callId, ctx);
     if (response.generation !== this.#generation) {
-      return { error: prompts.error(prompts.errors.outsideBranch) };
+      return { error: prompts.errors.outsideBranch };
     }
     if (response.started) {
-      return { error: prompts.error(prompts.errors.outsideBranch) };
+      return { error: prompts.errors.outsideBranch };
     }
     response.calls.add(callId);
     response.anchorCalls.add(callId);
@@ -353,7 +353,7 @@ class ContextRuntime implements ToolHost {
       void snapshot.catch(() => undefined);
     }
     const results = await this.#batch(response);
-    return results.get(callId) ?? { error: prompts.error(prompts.errors.outsideBranch) };
+    return results.get(callId) ?? { error: prompts.errors.outsideBranch };
   }
 
   onToolCall(callId: string, toolName: string, parentCallId: string | undefined, ctx: ExtensionContext): void {
@@ -904,7 +904,7 @@ class ContextRuntime implements ToolHost {
     const generation = response.generation;
     const run = this.#batchChain.then(async () => {
       if (generation !== this.#generation) {
-        throw new Error(prompts.error(prompts.errors.outsideBranch));
+        throw new Error(prompts.errors.outsideBranch);
       }
       // The anchor and its operations are loaded only after earlier batches in
       // this generation have committed, so every batch sees their leaves.
@@ -965,7 +965,7 @@ class ContextRuntime implements ToolHost {
         return { id: event.ids[0], events };
       }
     }
-    throw new Error(prompts.error(prompts.errors.anchorMissing));
+    throw new Error(prompts.errors.anchorMissing);
   }
 
   #ensureStore(ctx: ExtensionContext): Store {

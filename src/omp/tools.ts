@@ -106,7 +106,7 @@ export function registerTools(pi: ExtensionAPI, host: ToolHost): void {
           const text = withReport(result.error, result);
           return textResult(text, { error: result.error, report: result.report }, true);
         }
-        const text = withReport(prompts.success(result.node.id), result);
+        const text = withReport(prompts.success(result.node.id, result.tokens, result.exact), result);
         return textResult(text, { node: result.node.id, report: result.report });
       } catch (error) {
         return failure(error);

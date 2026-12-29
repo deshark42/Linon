@@ -11,6 +11,7 @@ import {
   restore,
   searchContext,
   status,
+  type CompressResult as Outcome,
   type HistoryEvent,
   type Operation,
   type RecordInput,
@@ -21,7 +22,6 @@ import { defaultVisibleSummaries, planCover } from "../src/plan.ts";
 import { prompts } from "../src/prompts.ts";
 
 type Call = { callId: string; source: unknown; summary: unknown; revision?: true };
-type Outcome = ({ node: SummaryNode } | { error: string }) & { report?: string };
 type Results = Map<string, Outcome>;
 
 const body = (i: number): string => `content ${String(i).padStart(3, "0")}`;
@@ -164,6 +164,11 @@ function nodeOf(result: Outcome | undefined): SummaryNode {
 function errorOf(result: Outcome | undefined): string {
   if (result === undefined || !("error" in result)) throw new Error("expected an error result");
   return result.error;
+}
+
+function measuredOf(result: Outcome | undefined): { tokens: number; exact: boolean } {
+  if (result === undefined || "error" in result) throw new Error(result?.error ?? "missing result");
+  return { tokens: result.tokens, exact: result.exact };
 }
 
 function run(
@@ -429,8 +434,9 @@ describe("compressBatch leaves", () => {
       { callId: "too-far", source: "s0-100", summary: "too much" },
       { callId: "also-far", source: "s99-100", summary: "self" },
     ]);
-    expect(errorOf(results.get("too-far")).length).toBeGreaterThan(0);
-    expect(errorOf(results.get("also-far")).length).toBeGreaterThan(0);
+    expect(errorOf(results.get("too-far"))).toContain("s99");
+    expect(errorOf(results.get("also-far"))).toContain("s99");
+    expect(errorOf(results.get("too-far"))).not.toContain("Context error:");
     expect(added).toHaveLength(0);
     expect(next.nodes.size).toBe(0);
     expect(next.nextStep).toBe(0);
@@ -443,7 +449,7 @@ describe("compressBatch leaves", () => {
     const { results, added, next } = run(ops, events, rid(30), [
       { callId: "late", source: "s10-14", summary: "late" },
     ]);
-    expect(errorOf(results.get("late"))).toContain("s5");
+    expect(errorOf(results.get("late"))).toContain("Start at s5");
     expect(added).toHaveLength(0);
     expect(next.nextStep).toBe(5);
     expect([...next.nodes.keys()]).toEqual(["n0"]);
@@ -493,11 +499,88 @@ describe("compressBatch leaves", () => {
       { callId: "left", source: "s0-1", summary: "before the change" },
       { callId: "right", source: "s2-2", summary: "after the change" },
     ]);
-    expect(errorOf(results.get("cross"))).toContain(prompts.errors.userBoundary);
+    const boundary = errorOf(results.get("cross"));
+    expect(boundary).toContain("User message before s2");
+    expect(boundary).toContain("s0-1");
+    expect(boundary).toContain("and s2.");
+    expect(boundary).not.toContain("s2-2");
+    expect(boundary).not.toContain("Context error:");
     expect(nodeOf(results.get("left")).id).toBe("n0");
     expect(nodeOf(results.get("right")).id).toBe("n1");
     expect(added.map(op => op.node.id)).toEqual(["n0", "n1"]);
     expect(next.nextStep).toBe(3);
+  });
+
+  test("lists every user boundary and a valid split when a range spans several gaps", () => {
+    const records: RecordInput[] = [
+      ...stepRecords(0),
+      ...stepRecords(1),
+      userRecord("u0", "first change"),
+      userRecord("u2", "another change before the same step"),
+      ...stepRecords(2),
+      ...stepRecords(3),
+      userRecord("u1", "second change"),
+      ...stepRecords(4),
+      ...stepRecords(5),
+      ...stepRecords(6),
+    ];
+    const events = groupEvents(records);
+    const { results } = run([], events, rid(6), [
+      { callId: "cross", source: "s0-5", summary: "spans gaps" },
+      { callId: "left", source: "s0-1", summary: "left" },
+      { callId: "middle", source: "s2-3", summary: "middle" },
+      { callId: "right", source: "s4-5", summary: "right" },
+    ]);
+    const boundary = errorOf(results.get("cross"));
+    expect(boundary).toContain("User messages before s2, s4");
+    expect(boundary.split("before s2, s4")).toHaveLength(2);
+    expect(boundary).not.toContain("s2, s2");
+    expect(boundary).toContain("s0-1");
+    expect(boundary).toContain("s2-3");
+    expect(boundary).toContain("s4-5");
+    expect(nodeOf(results.get("left")).id).toBe("n0");
+    expect(nodeOf(results.get("middle")).id).toBe("n1");
+    expect(nodeOf(results.get("right")).id).toBe("n2");
+  });
+
+  test("describes singleton splits at adjacent user boundaries", () => {
+    const records: RecordInput[] = [
+      ...stepRecords(0),
+      ...stepRecords(1),
+      userRecord("u0", "first change"),
+      ...stepRecords(2),
+      userRecord("u1", "second change"),
+      ...stepRecords(3),
+      ...stepRecords(4),
+    ];
+    const events = groupEvents(records);
+    const { results } = run([], events, rid(4), [
+      { callId: "cross", source: "s0-3", summary: "spans gaps" },
+    ]);
+    const boundary = errorOf(results.get("cross"));
+    expect(boundary).toContain("User messages before s2, s3");
+    expect(boundary).toContain("s0-1, s2, s3");
+    expect(boundary).not.toContain("s2-2");
+    expect(boundary).not.toContain("s3-3");
+  });
+
+  test("reports one boundary when two user messages share a gap", () => {
+    const records: RecordInput[] = [
+      ...stepRecords(0),
+      userRecord("u0", "first change"),
+      userRecord("u1", "second change"),
+      ...stepRecords(1),
+      ...stepRecords(2),
+      ...stepRecords(3),
+    ];
+    const events = groupEvents(records);
+    const { results } = run([], events, rid(3), [
+      { callId: "cross", source: "s0-2", summary: "spans gap" },
+    ]);
+    const boundary = errorOf(results.get("cross"));
+    expect(boundary).toContain("User message before s1.");
+    expect(boundary.split("before s1")).toHaveLength(2);
+    expect(boundary).toContain("s0 and s1-2");
   });
 
   test("summarizes across a harness message and keeps it for retrieval", () => {
@@ -527,7 +610,7 @@ describe("compressBatch leaves", () => {
     const blocked = run(ops, pending, rid(1), [
       { callId: "early", source: "s0-0", summary: "not finished" },
     ]);
-    expect(errorOf(blocked.results.get("early")).length).toBeGreaterThan(0);
+    expect(errorOf(blocked.results.get("early"))).toContain("s0 is not complete");
     expect(blocked.added).toHaveLength(0);
 
     const complete = groupEvents([
@@ -576,7 +659,9 @@ describe("compressBatch leaves", () => {
     const { results, added } = run(ops, events, rid(30), [
       { callId: "overlap", source: "s3-7", summary: "overlap" },
     ]);
-    expect(errorOf(results.get("overlap")).length).toBeGreaterThan(0);
+    const overlap = errorOf(results.get("overlap"));
+    expect(overlap).toContain("through s4");
+    expect(overlap).toContain("Start at s5");
     expect(added).toHaveLength(0);
   });
 });
@@ -626,8 +711,19 @@ describe("compressBatch merges", () => {
     ];
     const { results, added } = run(ops, events, rid(25), calls);
     for (const call of calls) expect(errorOf(results.get(call.callId)).length).toBeGreaterThan(0);
+    expect(errorOf(results.get("offset"))).toContain("Cannot merge n1 and n2");
     expect(added).toHaveLength(0);
     expect(restore(events, ops).nodes.size).toBe(4);
+  });
+
+  test("names every missing child of an unready merge", () => {
+    const { events, ops } = seededLeaves(2);
+    const { results, added } = run(ops, events, rid(15), [
+      { callId: "ghosts", source: ["n8", "n9"], summary: "ghost" },
+    ]);
+    expect(errorOf(results.get("ghosts"))).toContain("Summaries n8, n9 do not exist");
+    expect(errorOf(results.get("ghosts"))).not.toContain("Context error:");
+    expect(added).toHaveLength(0);
   });
 
   test("creates eager L2 parents but rejects an unrequested grandparent", () => {
@@ -716,7 +812,8 @@ describe("compressBatch merges", () => {
     ];
     const { results, added } = run(ops, events, rid(25), calls);
     expect(nodeOf(results.get("first")).id).toBe("n0-1");
-    expect(errorOf(results.get("again")).length).toBeGreaterThan(0);
+    expect(errorOf(results.get("again"))).toContain("n0-1 already exists");
+    expect(errorOf(results.get("again"))).toContain("ctx_revise");
     expect(added).toHaveLength(1);
   });
 
@@ -935,73 +1032,168 @@ describe("planCover", () => {
 });
 
 describe("same-response reports", () => {
-  test("puts one aggregate report on the last result with successes, failures and remaining merges", () => {
+  test("puts one compact report on the last result and leaves earlier results bare", () => {
     const events = timeline(40);
     const ops: Operation[] = [];
-    leaf(ops, "n0", 0, 4, rid(5));
-    leaf(ops, "n1", 5, 9, rid(10));
-    leaf(ops, "n2", 10, 14, rid(15));
-    leaf(ops, "n3", 15, 19, rid(20));
+    for (let index = 0; index < 6; index += 1) {
+      leaf(ops, `n${index}`, index * 5, index * 5 + 4, rid(index * 5 + 5));
+    }
     const calls: Call[] = [
       { callId: "pair", source: ["n0", "n1"], summary: "ready" },
       { callId: "broken", source: ["n2", "n9"], summary: "broken" },
+      { callId: "leaf", source: "s30-34", summary: "six" },
+      { callId: "range", source: "s9-3", summary: "bad range" },
     ];
-    const { results, next } = run(ops, events, rid(30), calls);
-    const first = results.get("pair")!;
-    const last = results.get("broken")!;
-    expect(first.report).toBeUndefined();
-    expect(errorOf(last).length).toBeGreaterThan(0);
-    expect(last.report).toBeDefined();
+    const { results, next } = run(ops, events, rid(39), calls);
+    expect(results.size).toBe(calls.length);
+    for (const call of calls) expect(results.has(call.callId)).toBe(true);
+    expect(results.get("pair")!.report).toBeUndefined();
+    expect(results.get("leaf")!.report).toBeUndefined();
+    expect(errorOf(results.get("broken"))).toBe(prompts.errors.missingChildren(["n9"]));
+    expect(errorOf(results.get("broken"))).not.toContain("Context error:");
+    expect(errorOf(results.get("broken"))).not.toBe(errorOf(results.get("range")));
+    expect(errorOf(results.get("range"))).toContain("s9-3");
+    expect(nodeOf(results.get("leaf")).id).toBe("n6");
+
+    const last = results.get("range")!;
     const report = last.report!;
-    expect(report).toContain("n0-1");
-    expect(report).toContain("broken");
-    const remaining = pendingMerges(next);
-    for (const [, , parent] of remaining) expect(report).toContain(parent);
+    const pairs = pendingMerges(next);
+    expect(pairs).toEqual([
+      ["n2", "n3", "n2-3"],
+      ["n4", "n5", "n4-5"],
+    ]);
+    expect(report).toBe(
+      [prompts.pendingLabel, ...pairs.map(([left, right]) => prompts.merge(left, right))].join("\n"),
+    );
+    expect(report).not.toContain("n0-1");
+    expect(report).not.toContain("n2-3");
+    expect(report).not.toContain("n4-5");
+    expect(report).not.toContain("pair");
+    expect(report).not.toContain("broken");
+    expect(report).not.toContain("range");
+    expect(report).not.toContain("ctx_note");
+    expect(report).not.toContain("→");
   });
 
-  test("lists only the pairs the next rebuild can still use after a failure", () => {
+  test("keeps the pairs the next rebuild can still use after a failure", () => {
     const { events, ops } = seededLeaves(8);
-    const { results } = run(ops, events, rid(45), [
+    const { results, next } = run(ops, events, rid(45), [
       { callId: "left", source: ["n0", "n1"], summary: "n01" },
       { callId: "right-head", source: ["n4", "n5"], summary: "n45" },
       { callId: "right-tail", source: ["n6", "n7"], summary: "n67" },
       { callId: "reversed", source: ["n6-7", "n4-5"], summary: "reversed" },
     ]);
     const last = results.get("reversed")!;
-    expect(errorOf(last).length).toBeGreaterThan(0);
-    expect(last.report).toContain("n2, n3");
-    expect(last.report).toContain("n2-3");
-    expect(last.report).not.toContain("n0-7");
-    expect(last.report).not.toContain("n4-7");
+    expect(errorOf(last)).toContain("n6-7");
+    expect(errorOf(last)).toContain("n4-5");
+    const report = last.report!;
+    expect(report).toBe(
+      [prompts.pendingLabel, ...pendingMerges(next).map(([left, right]) => prompts.merge(left, right))].join("\n"),
+    );
+    expect(report).not.toContain("n0-7");
+    expect(report).not.toContain("n4-7");
+    expect(report).not.toContain("→");
   });
 
-  test("still reports on the last result when that call failed", () => {
-    const events = timeline(20);
-    const ops: Operation[] = [];
-    leaf(ops, "n0", 0, 4, rid(5));
-    const { results } = run(ops, events, rid(15), [
-      { callId: "failed", source: "s0-4", summary: "duplicate" },
-    ]);
-    expect(errorOf(results.get("failed")).length).toBeGreaterThan(0);
-    expect(results.get("failed")!.report).toBeDefined();
-  });
-
-  test("lists the remaining L2 pair after a leaf is created", () => {
+  test("keeps remaining merges when the last call fails", () => {
     const events = timeline(30);
     const ops: Operation[] = [];
     leaf(ops, "n0", 0, 4, rid(5));
     leaf(ops, "n1", 5, 9, rid(10));
     leaf(ops, "n2", 10, 14, rid(15));
+    leaf(ops, "n3", 15, 19, rid(20));
     const { results, next } = run(ops, events, rid(25), [
-      { callId: "leaf", source: "s15-19", summary: "three" },
+      { callId: "pair", source: ["n0", "n1"], summary: "merged" },
+      { callId: "missing", source: ["n2", "n9"], summary: "missing right" },
     ]);
-    const report = results.get("leaf")!.report!;
-    expect(report).toContain("n3");
-    for (const [left, right, parent] of pendingMerges(next)) {
-      expect(report).toContain(left);
-      expect(report).toContain(right);
-      expect(report).toContain(parent);
+    expect(nodeOf(results.get("pair")).id).toBe("n0-1");
+    const last = results.get("missing")!;
+    expect(errorOf(last)).toBe(prompts.errors.missingChildren(["n9"]));
+    expect(last.report).toBe(`${prompts.pendingLabel}\n${prompts.merge("n2", "n3")}`);
+    expect(pendingMerges(next)).toEqual([["n2", "n3", "n2-3"]]);
+  });
+
+  test("omits the report when no merge and no ancestor remains", () => {
+    const { events, ops } = seededLeaves(2);
+    const { results } = run(ops, events, rid(15), [
+      { callId: "pair", source: ["n0", "n1"], summary: "merged" },
+    ]);
+    expect(nodeOf(results.get("pair")).id).toBe("n0-1");
+    expect(results.get("pair")!.report).toBeUndefined();
+  });
+
+  test("lists multiple outstanding leaf pairs in order", () => {
+    const events = timeline(40);
+    const ops: Operation[] = [];
+    for (let index = 0; index < 6; index += 1) {
+      leaf(ops, `n${index}`, index * 5, index * 5 + 4, rid(index * 5 + 5));
     }
+    const { results, next } = run(ops, events, rid(35), [
+      { callId: "pair", source: ["n0", "n1"], summary: "merged" },
+    ]);
+    const report = results.get("pair")!.report!;
+    const first = prompts.merge("n2", "n3");
+    const second = prompts.merge("n4", "n5");
+    expect(pendingMerges(next).map(([left, right]) => [left, right])).toEqual([
+      ["n2", "n3"],
+      ["n4", "n5"],
+    ]);
+    expect(report).toBe(`${prompts.pendingLabel}\n${first}\n${second}`);
+    expect(report.split(first)).toHaveLength(2);
+    expect(report.split(second)).toHaveLength(2);
+    expect(report).not.toContain("n0-1");
+  });
+
+  test("lists the higher merge after a leaf merge leaves that pair outstanding", () => {
+    const events = timeline(200);
+    const ops: Operation[] = [];
+    for (let index = 0; index < 8; index += 1) {
+      leaf(ops, `n${index}`, index * 5, index * 5 + 4, rid(index * 5 + 5));
+    }
+    merge(ops, "n0-1", "n0", "n1", 0, 9, 2, rid(10));
+    merge(ops, "n2-3", "n2", "n3", 10, 19, 2, rid(20));
+    merge(ops, "n4-5", "n4", "n5", 20, 29, 2, rid(30));
+    const { results } = run(
+      ops,
+      events,
+      rid(40),
+      [{ callId: "pair", source: ["n6", "n7"], summary: "merged" }],
+      undefined,
+      state => {
+        state.visible = viewOf(state, "n0-1", "n2-3", "n4-5", "n6", "n7");
+        state.visibleBudget = 2;
+      },
+    );
+    const report = results.get("pair")!.report!;
+    const higher = prompts.merge("n0-1", "n2-3");
+    expect(report).toBe(`${prompts.pendingLabel}\n${higher}`);
+    expect(report.split(higher)).toHaveLength(2);
+    expect(report).not.toContain("n6, n7");
+    expect(report).not.toContain("n0-3");
+  });
+
+  test("keeps each deferred leaf success measured from its own summary", () => {
+    const events = timeline(40);
+    const ops: Operation[] = [];
+    const { results, next } = run(ops, events, rid(30), [
+      { callId: "late", source: "s10-14", summary: summaryWithTokens(7) },
+      { callId: "first", source: "s0-4", summary: summaryWithTokens(3) },
+      { callId: "middle", source: "s5-9", summary: summaryWithTokens(5) },
+    ]);
+    expect(nodeOf(results.get("first")).id).toBe("n0");
+    expect(nodeOf(results.get("middle")).id).toBe("n1");
+    expect(nodeOf(results.get("late")).id).toBe("n2");
+    expect(measuredOf(results.get("late"))).toEqual({ tokens: 7, exact: true });
+    expect(measuredOf(results.get("first"))).toEqual({ tokens: 3, exact: true });
+    expect(measuredOf(results.get("middle"))).toEqual({ tokens: 5, exact: true });
+    expect(results.get("late")!.report).toBeUndefined();
+    expect(results.get("first")!.report).toBeUndefined();
+    expect(results.get("middle")!.report).toBe(
+      [
+        prompts.pendingLabel,
+        ...pendingMerges(next).map(([left, right]) => prompts.merge(left, right)),
+      ].join("\n"),
+    );
   });
 });
 
@@ -1037,11 +1229,14 @@ describe("revision", () => {
     expect(next.nodes.get("n0")?.end).toBe(4);
     expect(added).toHaveLength(1);
     expect(added[0]!.revision).toBe(true);
-    expect(result.report).toContain("n0-1");
-    expect(result.report).toContain("n0-3");
-    expect(result.report).toContain("left draft");
-    expect(result.report).toContain("root draft");
-    expect(result.report).toContain(`${prompts.pendingLabel} ${prompts.none}`);
+    expect(result.report).toBe(
+      [
+        prompts.ancestorsLabel,
+        "- n0-1: left draft",
+        "- n0-3: root draft",
+      ].join("\n"),
+    );
+    expect(result.report).not.toContain(prompts.pendingLabel);
     expect(decompress(next, events, "n0-1")).toContain("zero corrected");
     expect(labelsIn(searchContext(next, events, "zero corrected"))).toEqual(["n0"]);
     expect(searchContext(next, events, "zero draft")).toBe(prompts.noResults);
@@ -1067,7 +1262,8 @@ describe("revision", () => {
     const { results, added } = run(ops, events, rid(25), [
       { callId: "fix", source: "n9", summary: "ghost", revision: true },
     ]);
-    expect(errorOf(results.get("fix")).length).toBeGreaterThan(0);
+    expect(errorOf(results.get("fix"))).toContain("n9");
+    expect(errorOf(results.get("fix"))).not.toContain("Context error:");
     expect(added).toHaveLength(0);
     expect(state.nodes.size).toBe(before);
   });
@@ -1998,15 +2194,43 @@ describe("renderSummary and status", () => {
     }
     const state = restore(events, ops);
     const output = status(state);
-    expect(output).toContain("n0, n1 → n0-1");
-    expect(output).toContain("n2, n3 → n2-3");
-    expect(output).toContain(prompts.predictedLabel);
-    expect(output).toContain("n4, n5 → n4-5");
+    const first = prompts.merge("n0", "n1");
+    const second = prompts.merge("n2", "n3");
+    const preview = prompts.merge("n4", "n5");
+    expect(output).toContain(`${prompts.pendingLabel}\n${first}\n${second}`);
+    expect(output.indexOf(first)).toBeLessThan(output.indexOf(second));
+    expect(output).toContain(`${prompts.predictedLabel}\n${preview}`);
     expect(output.indexOf(prompts.predictedLabel)).toBeGreaterThan(
-      output.lastIndexOf("n2, n3 → n2-3"),
+      output.lastIndexOf(second),
     );
+    expect(output.split(first)).toHaveLength(2);
+    expect(output.split(second)).toHaveLength(2);
+    expect(output.split(preview)).toHaveLength(2);
     expect(output.split(prompts.pendingLabel)).toHaveLength(2);
     expect(output.split(prompts.predictedLabel)).toHaveLength(2);
+    expect(output).not.toContain("n0-1");
+    expect(output).not.toContain("n2-3");
+    expect(output).not.toContain("n4-5");
+    expect(output).not.toContain("ctx_note");
+    expect(output).not.toContain("→");
+  });
+
+  test("shows a predicted leaf pair without a pending section", () => {
+    const events = timeline(20);
+    const ops: Operation[] = [];
+    leaf(ops, "n0", 0, 4, rid(5));
+    leaf(ops, "n1", 5, 9, rid(10));
+    leaf(ops, "n2", 10, 14, rid(15));
+    merge(ops, "n0-1", "n0", "n1", 0, 9, 2, rid(10));
+    const state = restore(events, ops);
+    state.visible = viewOf(state, "n0-1", "n2");
+    const output = status(state);
+    expect(output).not.toContain(prompts.pendingLabel);
+    expect(output).toContain(prompts.predictedLabel);
+    const preview = prompts.merge("n2", "n3");
+    expect(output).toContain(`${prompts.predictedLabel}\n${preview}`);
+    expect(output.split(preview)).toHaveLength(2);
+    expect(output).not.toContain("n2-3");
   });
 
   test("reports a higher merge when the visible budget needs it and omits it from the preview", () => {
@@ -2022,15 +2246,86 @@ describe("renderSummary and status", () => {
     state.visible = viewOf(state, "n0-1", "n2-3");
     state.visibleBudget = 1;
     const output = status(state);
-    expect(output).toContain("n0-1, n2-3 → n0-3");
+    const higher = prompts.merge("n0-1", "n2-3");
+    expect(output).toContain(`${prompts.pendingLabel}\n${higher}`);
+    expect(output.split(higher)).toHaveLength(2);
     expect(output).not.toContain(prompts.predictedLabel);
+    expect(output).not.toContain("n0-3");
 
     state.visibleBudget = 2;
     const relaxed = status(state);
     expect(relaxed).not.toContain(prompts.pendingLabel);
-    expect(relaxed.slice(relaxed.indexOf(prompts.predictedLabel))).toContain(
-      "n0-1, n2-3 → n0-3",
-    );
+    expect(relaxed.split(prompts.predictedLabel)).toHaveLength(2);
+    const preview = relaxed.slice(relaxed.indexOf(prompts.predictedLabel));
+    expect(preview).toContain(higher);
+    expect(preview.split(higher)).toHaveLength(2);
+    expect(relaxed).not.toContain("n0-3");
+  });
+
+  test("lists pending leaf and higher merges in order", () => {
+    const events = timeline(200);
+    const ops: Operation[] = [];
+    for (let index = 0; index < 8; index += 1) {
+      leaf(ops, `n${index}`, index * 5, index * 5 + 4, rid(index * 5 + 5));
+    }
+    merge(ops, "n0-1", "n0", "n1", 0, 9, 2, rid(10));
+    merge(ops, "n2-3", "n2", "n3", 10, 19, 2, rid(20));
+    merge(ops, "n4-5", "n4", "n5", 20, 29, 2, rid(30));
+    const state = restore(events, ops);
+    state.visible = viewOf(state, "n0-1", "n2-3", "n4-5", "n6", "n7");
+    state.visibleBudget = 2;
+    const output = status(state);
+    expect(output).not.toContain(prompts.predictedLabel);
+    const leafMerge = prompts.merge("n6", "n7");
+    const higher = prompts.merge("n0-1", "n2-3");
+    expect(output).toContain(`${prompts.pendingLabel}\n${leafMerge}\n${higher}`);
+    expect(output.indexOf(leafMerge)).toBeLessThan(output.indexOf(higher));
+    expect(output.split(leafMerge)).toHaveLength(2);
+    expect(output.split(higher)).toHaveLength(2);
+    expect(output).not.toContain("n6-7");
+    expect(output).not.toContain("n0-3");
+    expect(output).not.toContain("ctx_note");
+    expect(output).not.toContain("→");
+  });
+
+  test("omits merge instructions when no merge is pending or predicted", () => {
+    const events = timeline(30);
+    const ops: Operation[] = [];
+    for (let index = 0; index < 4; index += 1) {
+      leaf(ops, `n${index}`, index * 5, index * 5 + 4, rid(index * 5 + 5));
+    }
+    merge(ops, "n0-1", "n0", "n1", 0, 9, 2, rid(10));
+    merge(ops, "n2-3", "n2", "n3", 10, 19, 2, rid(20));
+    const state = restore(events, ops);
+    state.visible = viewOf(state, "n0-1", "n2-3");
+    const output = status(state);
+    expect(output).not.toContain(prompts.pendingLabel);
+    expect(output).not.toContain(prompts.predictedLabel);
+    expect(output).not.toContain(prompts.merge("n0", "n1"));
+    expect(output).not.toContain(prompts.merge("n2", "n3"));
+    expect(output).not.toContain(prompts.merge("n0-1", "n2-3"));
+    expect(output).not.toContain("ctx_note");
+    expect(output).not.toContain("→");
+  });
+
+  test("keeps the staged rebuild reminder after merge instructions", () => {
+    const events = timeline(30);
+    const ops: Operation[] = [];
+    for (let index = 0; index < 4; index += 1) {
+      leaf(ops, `n${index}`, index * 5, index * 5 + 4, rid(index * 5 + 5));
+    }
+    const state = restore(events, ops);
+    const output = status(state, {
+      stage: 2,
+      forceThreshold: 192_000,
+      estimatedTokens: 160_000,
+    });
+    const first = prompts.merge("n0", "n1");
+    const second = prompts.merge("n2", "n3");
+    expect(output).toContain(`${prompts.pendingLabel}\n${first}\n${second}`);
+    expect(output.split(first)).toHaveLength(2);
+    expect(output.split(second)).toHaveLength(2);
+    expect(output).toContain(prompts.rebuildHint(2, 192_000));
   });
 });
 
@@ -2144,10 +2439,65 @@ describe("compressBatch summary budget", () => {
       { callId: "exact", source: "s0-4", summary },
     ]);
     expect(nodeOf(results.get("exact")).summary).toBe(summary);
+    expect(measuredOf(results.get("exact"))).toEqual({ tokens: 256, exact: true });
+    expect(prompts.success("n0", 256, true)).toBe("Saved n0 (256/256 tokens).");
     expect(added).toHaveLength(1);
     expect(next.nodes.get("n0")?.summary).toBe(summary);
     expect(next.nextLeaf).toBe(1);
     expect(next.nextStep).toBe(5);
+  });
+
+  test("reports the true token count for a short summary instead of its byte length", () => {
+    const events = timeline(10);
+    const ops: Operation[] = [];
+    const summary = "short";
+    const expected = tokenizer.countTokens(summary, "strict");
+    expect(expected).toBeLessThan(Buffer.byteLength(summary));
+    const { results, next } = run(ops, events, rid(5), [
+      { callId: "tiny", source: "s0-4", summary },
+    ]);
+    const measured = measuredOf(results.get("tiny"));
+    expect(measured).toEqual({ tokens: expected, exact: true });
+    expect(prompts.success("n0", measured.tokens, measured.exact)).toBe(
+      `Saved n0 (${expected}/256 tokens).`,
+    );
+    expect(next.nodes.get("n0")?.summary).toBe(summary);
+  });
+
+  test("accepts a short non-ASCII summary at its true token count", () => {
+    const events = timeline(10);
+    const ops: Operation[] = [];
+    const summary = "要約：日本語の内容";
+    const expected = tokenizer.countTokens(summary, "strict");
+    expect(expected).toBeLessThan(Buffer.byteLength(summary));
+    const { results, next } = run(ops, events, rid(5), [
+      { callId: "cjk", source: "s0-4", summary },
+    ]);
+    const measured = measuredOf(results.get("cjk"));
+    expect(measured).toEqual({ tokens: expected, exact: true });
+    expect(prompts.success("n0", measured.tokens, measured.exact)).toBe(
+      `Saved n0 (${expected}/256 tokens).`,
+    );
+    expect(next.nodes.get("n0")?.summary).toBe(summary);
+  });
+
+  test("keeps the conservative bound when the tokenizer cannot count exactly", () => {
+    const events = timeline(10);
+    const added: Operation[] = [];
+    const checker = {
+      checkTokenBudget: () => ({ fits: true, tokens: 200, exact: false }),
+    };
+    const results = compressBatch(
+      restore(events, []),
+      events,
+      rid(5),
+      [{ callId: "bound", source: "s0-4", summary: "draft" }],
+      op => added.push(op),
+      checker,
+    );
+    expect(measuredOf(results.get("bound"))).toEqual({ tokens: 200, exact: false });
+    expect(prompts.success("n0", 200, false)).toBe("Saved n0 (≤200/256 tokens).");
+    expect(added).toHaveLength(1);
   });
 
   test("rejects 257-token and far-over-limit summaries with their actual count and excess", () => {
@@ -2159,8 +2509,9 @@ describe("compressBatch summary budget", () => {
       { callId: "one-over", source: "s0-4", summary: oneOver },
       { callId: "far-over", source: "s0-4", summary: farOver },
     ]);
-    expect(errorOf(results.get("one-over"))).toMatch(/257 tokens.*1 token over.*256/);
-    expect(errorOf(results.get("far-over"))).toMatch(/1000 tokens.*744 tokens over.*256/);
+    expect(errorOf(results.get("one-over"))).toContain("257/256 tokens");
+    expect(errorOf(results.get("far-over"))).toContain("1000/256 tokens");
+    expect(errorOf(results.get("one-over"))).not.toContain("1 token over");
     expect(added).toHaveLength(0);
     expect(next.nextLeaf).toBe(0);
     expect(next.nextStep).toBe(0);
@@ -2174,7 +2525,7 @@ describe("compressBatch summary budget", () => {
       { callId: "too-long", source: "s0-4", summary: summaryWithTokens(300) },
       { callId: "valid", source: "s0-4", summary },
     ]);
-    expect(errorOf(results.get("too-long"))).toMatch(/300 tokens.*44 tokens over.*256/);
+    expect(errorOf(results.get("too-long"))).toContain("300/256 tokens");
     expect(nodeOf(results.get("valid")).id).toBe("n0");
     expect(added.map(op => op.node.id)).toEqual(["n0"]);
     expect(next.nodes.get("n0")?.summary).toBe(summary);
@@ -2187,7 +2538,7 @@ describe("compressBatch summary budget", () => {
     const { results, added, next } = run(ops, events, rid(15), [
       { callId: "merge", source: ["n0", "n1"], summary: summaryWithTokens(257) },
     ]);
-    expect(errorOf(results.get("merge"))).toMatch(/257 tokens.*1 token over.*256/);
+    expect(errorOf(results.get("merge"))).toContain("257/256 tokens");
     expect(added).toHaveLength(0);
     expect(next.nodes.size).toBe(2);
     expect(pendingMerges(next)).toEqual([["n0", "n1", "n0-1"]]);
@@ -2200,7 +2551,7 @@ describe("compressBatch summary budget", () => {
     const { results, added, next } = run(ops, events, rid(10), [
       { callId: "revise", source: "n0", summary: summaryWithTokens(257), revision: true },
     ]);
-    expect(errorOf(results.get("revise"))).toMatch(/257 tokens.*1 token over.*256/);
+    expect(errorOf(results.get("revise"))).toContain("257/256 tokens");
     expect(added).toHaveLength(0);
     expect(next.nodes.get("n0")?.summary).toBe("zero");
     expect(next.nextLeaf).toBe(1);
@@ -2243,9 +2594,9 @@ describe("compressBatch summary budget", () => {
       op => added.push(op),
       checker,
     );
-    expect(errorOf(results.get("conservative"))).toMatch(
-      /conservative upper bound.*999 tokens.*743 tokens over.*256/,
-    );
+    expect(errorOf(results.get("conservative"))).toContain("conservative upper bound");
+    expect(errorOf(results.get("conservative"))).toContain("999/256 tokens");
+    expect(errorOf(results.get("conservative"))).not.toContain("743 tokens over");
     expect(added).toHaveLength(0);
   });
 });

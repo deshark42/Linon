@@ -78,7 +78,9 @@ export type State = {
   protectedUsers?: readonly string[];
 };
 
-export type CompressResult = ({ node: SummaryNode } | { error: string }) & { report?: string };
+export type CompressResult =
+  | { node: SummaryNode; tokens: number; exact: boolean; report?: string }
+  | { error: string; report?: string };
 
 export type CompressCall = {
   callId: string;
@@ -99,7 +101,6 @@ const SEARCH_PAGE_SIZE = 10;
 const SEARCH_RESULT_LIMIT = 200;
 const SUMMARY_SEPARATOR = '\n\n';
 const ELLIPSIS = '…';
-const MERGE_ARROW = '→';
 const REMINDER_OPEN = '<context-reminder>';
 const REMINDER_CLOSE = '</context-reminder>';
 
@@ -234,13 +235,13 @@ export function compressBatch(
   const results = new Map<string, CompressResult>();
 
   if (anchorIndex < 0) {
-    const error = prompts.error(`${prompts.errors.anchorMissing} ${anchor}`);
-    const failures = calls.map((call) => ({ callId: call.callId, error }));
+    const error = prompts.errors.anchorMissing;
     const ordered = new Map<string, CompressResult>();
-    for (const failure of failures) ordered.set(failure.callId, { error });
+    for (const call of calls) ordered.set(call.callId, { error });
     const lastKey = [...ordered.keys()].at(-1);
     if (lastKey !== undefined) {
-      ordered.set(lastKey, { error, report: buildReport(state, [], [], failures) });
+      const report = buildReport(state, []);
+      if (report.length > 0) ordered.set(lastKey, { error, report });
     }
     return ordered;
   }
@@ -261,19 +262,32 @@ export function compressBatch(
     return working;
   };
 
-  const created: string[] = [];
   const revised: string[] = [];
-  const failures: { callId: string; error: string }[] = [];
 
   const fail = (callId: string, detail: string): void => {
-    const error = prompts.error(detail);
-    failures.push({ callId, error });
-    results.set(callId, { error });
+    results.set(callId, { error: detail });
   };
 
-  type Deferred = { callId: string; start: number; end: number; summary: string };
-  type DeferredMerge = { callId: string; source: [string, string]; summary: string };
-  type DeferredRevision = { callId: string; source: string; summary: string };
+  type Measured = { tokens: number; exact: boolean };
+  type Deferred = {
+    callId: string;
+    start: number;
+    end: number;
+    summary: string;
+    measured: Measured;
+  };
+  type DeferredMerge = {
+    callId: string;
+    source: [string, string];
+    summary: string;
+    measured: Measured;
+  };
+  type DeferredRevision = {
+    callId: string;
+    source: string;
+    summary: string;
+    measured: Measured;
+  };
   const deferred: Deferred[] = [];
   const settled = new Set<Deferred>();
   const deferredMerges: (DeferredMerge | undefined)[] = [];
@@ -290,14 +304,11 @@ export function compressBatch(
     const op: Operation = { anchor, callId: request.callId, node };
     const failure = persist(save, op);
     if (failure !== undefined) {
-      const error = prompts.error(`${prompts.errors.persist} ${node.id}: ${failure}`);
-      failures.push({ callId: request.callId, error });
-      results.set(request.callId, { error });
+      results.set(request.callId, { error: `${prompts.errors.persist} ${node.id}: ${failure}` });
       return;
     }
     applyCreated(ensureWorking(), op);
-    created.push(node.id);
-    results.set(request.callId, { node });
+    results.set(request.callId, { node, ...request.measured });
   };
 
   const drain = (): void => {
@@ -308,10 +319,7 @@ export function compressBatch(
         if (settled.has(request)) continue;
         if (request.start < working.nextStep) {
           settled.add(request);
-          fail(
-            request.callId,
-            `${prompts.errors.overlap} ${formatStepRange(request.start, request.end)}`,
-          );
+          fail(request.callId, prompts.errors.overlap(working.nextStep));
         } else if (request.start === working.nextStep) {
           settled.add(request);
           createLeaf(request);
@@ -326,6 +334,7 @@ export function compressBatch(
     callId: string,
     source: readonly unknown[],
     summary: string,
+    measured: Measured,
     deferrable: boolean,
   ): void => {
     const rawLeft = source[0];
@@ -344,13 +353,13 @@ export function compressBatch(
     const right = working.nodes.get(rightId);
     if (left === undefined || right === undefined) {
       if (deferrable) {
-        deferredMerges.push({ callId, source: [leftId, rightId], summary });
+        deferredMerges.push({ callId, source: [leftId, rightId], summary, measured });
         return;
       }
       const missing: string[] = [];
       if (left === undefined) missing.push(leftId);
       if (right === undefined) missing.push(rightId);
-      fail(callId, `${prompts.errors.missingChildren} ${missing.join(', ')}`);
+      fail(callId, prompts.errors.missingChildren(missing));
       return;
     }
     const leftBounds = leafBounds(leftId);
@@ -360,7 +369,7 @@ export function compressBatch(
       return;
     }
     if (left.end + 1 !== right.start) {
-      fail(callId, `${prompts.errors.metadata} ${leftId}, ${rightId}`);
+      fail(callId, prompts.errors.notAligned(leftId, rightId));
       return;
     }
     const leftSize = leftBounds[1] - leftBounds[0] + 1;
@@ -374,12 +383,12 @@ export function compressBatch(
       rightBounds[0] === leftBounds[0] + leftSize &&
       rightBounds[1] === rightBounds[0] + rightSize - 1;
     if (!aligned) {
-      fail(callId, `${prompts.errors.notAligned} ${leftId}, ${rightId}`);
+      fail(callId, prompts.errors.notAligned(leftId, rightId));
       return;
     }
     const parentId = `n${leftBounds[0]}-${rightBounds[1]}`;
     if (working.nodes.has(parentId)) {
-      fail(callId, `${prompts.errors.duplicate} ${parentId}`);
+      fail(callId, prompts.errors.duplicate(parentId));
       return;
     }
     // Only merges the next display can use may be created. L2 pairs are always
@@ -408,20 +417,18 @@ export function compressBatch(
     const op: Operation = { anchor, callId, node };
     const failure = persist(save, op);
     if (failure !== undefined) {
-      const error = prompts.error(`${prompts.errors.persist} ${node.id}: ${failure}`);
-      failures.push({ callId, error });
-      results.set(callId, { error });
+      results.set(callId, { error: `${prompts.errors.persist} ${node.id}: ${failure}` });
       return;
     }
     applyCreated(ensureWorking(), op);
-    created.push(node.id);
-    results.set(callId, { node });
+    results.set(callId, { node, ...measured });
   };
 
   const reviseRequest = (
     callId: string,
     source: unknown,
     summary: string,
+    measured: Measured,
     deferrable: boolean,
   ): void => {
     const nodeId = typeof source === 'string' ? source.trim() : '';
@@ -433,7 +440,7 @@ export function compressBatch(
     const existing = working.nodes.get(nodeId);
     if (existing === undefined) {
       if (deferrable) {
-        deferredRevisions.push({ callId, source: nodeId, summary });
+        deferredRevisions.push({ callId, source: nodeId, summary, measured });
         return;
       }
       fail(callId, `${prompts.errors.unknownNode} ${nodeId}`);
@@ -443,14 +450,12 @@ export function compressBatch(
     const op: Operation = { anchor, callId, node, revision: true };
     const failure = persist(save, op);
     if (failure !== undefined) {
-      const error = prompts.error(`${prompts.errors.persist} ${node.id}: ${failure}`);
-      failures.push({ callId, error });
-      results.set(callId, { error });
+      results.set(callId, { error: `${prompts.errors.persist} ${node.id}: ${failure}` });
       return;
     }
     ensureWorking().nodes.set(node.id, node);
     if (!revised.includes(node.id)) revised.push(node.id);
-    results.set(callId, { node });
+    results.set(callId, { node, ...measured });
   };
 
   const retryDeferred = (): void => {
@@ -460,7 +465,7 @@ export function compressBatch(
       deferredRevisions.forEach((request, index) => {
         if (request === undefined || !working.nodes.has(request.source)) return;
         deferredRevisions[index] = undefined;
-        reviseRequest(request.callId, request.source, request.summary, false);
+        reviseRequest(request.callId, request.source, request.summary, request.measured, false);
         progressed = true;
       });
       deferredMerges.forEach((request, index) => {
@@ -469,17 +474,17 @@ export function compressBatch(
           return;
         }
         deferredMerges[index] = undefined;
-        mergeRequest(request.callId, request.source, request.summary, false);
+        mergeRequest(request.callId, request.source, request.summary, request.measured, false);
         progressed = true;
       });
     }
     for (const request of deferredRevisions) {
       if (request === undefined) continue;
-      reviseRequest(request.callId, request.source, request.summary, false);
+      reviseRequest(request.callId, request.source, request.summary, request.measured, false);
     }
     for (const request of deferredMerges) {
       if (request === undefined) continue;
-      mergeRequest(request.callId, request.source, request.summary, false);
+      mergeRequest(request.callId, request.source, request.summary, request.measured, false);
     }
   };
 
@@ -490,14 +495,17 @@ export function compressBatch(
       continue;
     }
     const summary = call.summary;
-    const measured = budget.checkTokenBudget(summary, summaryTokenLimit);
-    if (!measured.fits) {
+    const measured =
+      summary.length === 0
+        ? { tokens: 0, exact: true }
+        : budget.checkTokenBudget(summary, 0);
+    if (measured.tokens > summaryTokenLimit) {
       fail(callId, prompts.errors.summaryTooLong(measured.tokens, measured.exact));
       continue;
     }
 
     if (call.revision === true) {
-      reviseRequest(callId, call.source, summary, true);
+      reviseRequest(callId, call.source, summary, measured, true);
       continue;
     }
 
@@ -509,22 +517,11 @@ export function compressBatch(
         continue;
       }
       if (range.end >= anchorStep) {
-        fail(
-          callId,
-          `${prompts.errors.notBeforeAnchor} ${formatStepRange(range.start, range.end)}`,
-        );
+        fail(callId, prompts.errors.notBeforeAnchor(anchorStep));
         continue;
       }
       if (range.start < working.nextStep) {
-        fail(
-          callId,
-          `${prompts.errors.overlap} ${formatStepRange(range.start, range.end)}`,
-        );
-        continue;
-      }
-      const boundary = userBoundary(events, range.start, range.end);
-      if (boundary !== undefined) {
-        fail(callId, `${prompts.errors.userBoundary} ${formatStepRange(range.start, range.end)}`);
+        fail(callId, prompts.errors.overlap(working.nextStep));
         continue;
       }
       let incomplete: number | undefined;
@@ -545,7 +542,20 @@ export function compressBatch(
         continue;
       }
       if (incomplete !== undefined) {
-        fail(callId, `${prompts.errors.incomplete} s${incomplete}`);
+        fail(callId, prompts.errors.incomplete(incomplete));
+        continue;
+      }
+      const boundaries = userBoundaries(events, range.start, range.end);
+      if (boundaries.length > 0) {
+        const original = formatStepRange(range.start, range.end);
+        fail(
+          callId,
+          prompts.errors.userBoundary(
+            boundaries,
+            original,
+            splitRange(range.start, range.end, boundaries),
+          ),
+        );
         continue;
       }
       const request: Deferred = {
@@ -553,6 +563,7 @@ export function compressBatch(
         start: range.start,
         end: range.end,
         summary,
+        measured,
       };
       if (request.start > working.nextStep) {
         deferred.push(request);
@@ -564,7 +575,7 @@ export function compressBatch(
     }
 
     if (Array.isArray(call.source)) {
-      mergeRequest(callId, call.source, summary, true);
+      mergeRequest(callId, call.source, summary, measured, true);
       continue;
     }
 
@@ -576,7 +587,7 @@ export function compressBatch(
   for (const request of deferred) {
     if (settled.has(request)) continue;
     settled.add(request);
-    fail(request.callId, `${prompts.errors.gap} s${working.nextStep}`);
+    fail(request.callId, prompts.errors.gap(working.nextStep));
   }
 
   const ordered = new Map<string, CompressResult>();
@@ -589,11 +600,13 @@ export function compressBatch(
   if (lastKey !== undefined) {
     const last = ordered.get(lastKey);
     if (last !== undefined) {
-      const report = buildReport(working, created, revised, failures);
-      ordered.set(
-        lastKey,
-        'node' in last ? { node: last.node, report } : { error: last.error, report },
-      );
+      const report = buildReport(working, revised);
+      if (report.length > 0) {
+        ordered.set(
+          lastKey,
+          'node' in last ? { ...last, report } : { error: last.error, report },
+        );
+      }
     }
   }
 
@@ -619,7 +632,10 @@ export function decompress(
     const left = state.nodes.get(node.children[0]);
     const right = state.nodes.get(node.children[1]);
     if (left === undefined || right === undefined) {
-      throw new Error(prompts.error(`${prompts.errors.missingChildren} ${node.id}`));
+      const missing: string[] = [];
+      if (left === undefined) missing.push(node.children[0]);
+      if (right === undefined) missing.push(node.children[1]);
+      throw new Error(prompts.error(prompts.errors.missingChildren(missing)));
     }
     // Child raw steps never leak into a parent read; only the child summaries
     // and the gap messages the summaries do not already own (including their
@@ -899,18 +915,14 @@ export function status(state: State, reminder?: StatusReminder): string {
   const planned = new Set(pending.map((pair) => pair.join('\u0000')));
   if (pending.length > 0) {
     lines.push(prompts.pendingLabel);
-    for (const [left, right, parent] of pending) {
-      lines.push(`${left}, ${right} ${MERGE_ARROW} ${parent}`);
-    }
+    pushMergeLines(lines, pending);
   }
   const predicted = predictedMerges(state).filter(
     (pair) => !planned.has(pair.join('\u0000')),
   );
   if (predicted.length > 0) {
     lines.push(prompts.predictedLabel);
-    for (const [left, right, parent] of predicted) {
-      lines.push(`${left}, ${right} ${MERGE_ARROW} ${parent}`);
-    }
+    pushMergeLines(lines, predicted);
   }
   lines.push(
     reminder === undefined
@@ -979,28 +991,12 @@ function applyCreated(state: State, op: Operation): void {
   if (bounds !== undefined) state.nextLeaf = Math.max(state.nextLeaf, bounds[1] + 1);
 }
 
-function buildReport(
-  state: State,
-  createdIds: readonly string[],
-  revisedIds: readonly string[],
-  failures: readonly { callId: string; error: string }[],
-): string {
+function buildReport(state: State, revisedIds: readonly string[]): string {
   const lines: string[] = [];
-  if (createdIds.length > 0) {
-    lines.push(`${prompts.createdLabel} ${createdIds.join(', ')}`);
-  }
-  if (failures.length > 0) {
-    lines.push(prompts.failedLabel);
-    for (const failure of failures) lines.push(`- ${failure.callId}: ${failure.error}`);
-  }
   const pending = pendingMerges(state);
-  if (pending.length === 0) {
-    lines.push(`${prompts.pendingLabel} ${prompts.none}`);
-  } else {
+  if (pending.length > 0) {
     lines.push(prompts.pendingLabel);
-    for (const [left, right, parent] of pending) {
-      lines.push(`- ${left}, ${right} ${MERGE_ARROW} ${parent}`);
-    }
+    pushMergeLines(lines, pending);
   }
   const ancestors = ancestorsOf(state, revisedIds);
   if (ancestors.length > 0) {
@@ -1038,6 +1034,16 @@ function parentNode(state: State, node: SummaryNode): SummaryNode | undefined {
   return state.nodes.get(`n${start}-${end}`);
 }
 
+/** Appends each remaining or predicted pair's merge instructions, in plan order. */
+function pushMergeLines(
+  lines: string[],
+  pairs: readonly (readonly [string, string, string])[],
+): void {
+  for (const [left, right] of pairs) {
+    lines.push(prompts.merge(left, right));
+  }
+}
+
 function predictedMerges(state: State): [string, string, string][] {
   if (state.nextStep === 0) return [];
   return planCover(
@@ -1062,16 +1068,34 @@ function persist(save: (op: Operation) => void, op: Operation): string | undefin
   }
 }
 
-function userBoundary(
+function userBoundaries(
   events: readonly HistoryEvent[],
   start: number,
   end: number,
-): HistoryEvent | undefined {
+): number[] {
+  const boundaries: number[] = [];
   for (const event of events) {
     if (event.kind !== 'user') continue;
-    if (event.step > start && event.step <= end) return event;
+    if (event.step <= start || event.step > end) continue;
+    if (!boundaries.includes(event.step)) boundaries.push(event.step);
   }
-  return undefined;
+  return boundaries.sort((left, right) => left - right);
+}
+
+/** Splits `start`-`end` around each user boundary, inclusive. */
+function splitRange(
+  start: number,
+  end: number,
+  boundaries: readonly number[],
+): string[] {
+  const parts: string[] = [];
+  let from = start;
+  for (const boundary of boundaries) {
+    parts.push(formatStepRange(from, boundary - 1));
+    from = boundary;
+  }
+  parts.push(formatStepRange(from, end));
+  return parts;
 }
 
 function parseStepRange(source: string): { start: number; end: number } | undefined {

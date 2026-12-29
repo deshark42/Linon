@@ -1184,6 +1184,82 @@ describe('prepareView', () => {
     expect(reminderSteps(at80.view)).toEqual([39, 79]);
   });
 
+  test('includes pending leaf merges in a periodic reminder', () => {
+    const ops = [
+      leafOp('n0', 0, 9, 'r9'),
+      leafOp('n1', 10, 19, 'r19'),
+      leafOp('n2', 20, 29, 'r29'),
+      leafOp('n3', 30, 39, 'r39'),
+    ];
+    const { view: first } = run(ops, timeline(40), undefined);
+    const { view } = run(ops, timeline(80, { 79: 1_000 }), first, { now: 1_000 });
+    expect(reminderSteps(view)).toEqual([79]);
+    const text = reminderTexts(view)[0]!;
+    const leafOne = prompts.merge('n0', 'n1');
+    const leafTwo = prompts.merge('n2', 'n3');
+    expect(text).toContain(`${prompts.pendingLabel}\n${leafOne}\n${leafTwo}`);
+    expect(text.indexOf(leafOne)).toBeLessThan(text.indexOf(leafTwo));
+    expect(text.split(leafOne)).toHaveLength(2);
+    expect(text.split(leafTwo)).toHaveLength(2);
+    expect(text).not.toContain('n0-1');
+    expect(text).not.toContain('n2-3');
+    expect(text).not.toContain('ctx_note');
+    expect(text).not.toContain('→');
+    expect(text).toContain(prompts.hint);
+  });
+
+  test('includes the higher merge in a staged reminder', () => {
+    const events = timeline(20);
+    const n0 = leafOp('n0', 0, 4, 'r9');
+    const n1 = leafOp('n1', 5, 9, 'r9');
+    const n2 = leafOp('n2', 10, 14, 'r19');
+    const n3 = leafOp('n3', 15, 19, 'r19');
+    const ops = [
+      n0,
+      n1,
+      n2,
+      n3,
+      mergeOp('n0-1', n0.node, n1.node, 'r9'),
+      mergeOp('n2-3', n2.node, n3.node, 'r19'),
+    ];
+    const tight = config({ ...TIGHT, visibleSummaries: 1 });
+    const initial = stateFrom(ops, events);
+    initial.displayed = new Set(
+      ops.filter(op => op.node.level === 1).map(op => op.node.id),
+    );
+    const first = prepareView(
+      initial,
+      events,
+      ops,
+      undefined,
+      request({ now: 0 }),
+      tight,
+      createMeter(),
+    );
+    expect(ids(first.visible)).toEqual(['n0-1', 'n2-3']);
+    const nextEvents = timeline(21, { 20: 50_000 });
+    const nextState = stateFrom(ops, nextEvents);
+    const view = prepareView(
+      nextState,
+      nextEvents,
+      ops,
+      first,
+      request({ now: 1_000, estimatedTokens: 96_000 }),
+      tight,
+      createMeter(),
+    );
+    expect(view.stage).toBe(1);
+    expect(reminderSteps(view)).toEqual([20]);
+    const text = reminderTexts(view)[0]!;
+    const higher = prompts.merge('n0-1', 'n2-3');
+    expect(text).toContain(`${prompts.pendingLabel}\n${higher}`);
+    expect(text.split(higher)).toHaveLength(2);
+    expect(text).not.toContain('n0-3');
+    expect(text).not.toContain('ctx_note');
+    expect(text).not.toContain('→');
+    expect(text).toContain(prompts.rebuildHint(1, 115_200));
+  });
+
   test('does not backfill a periodic reminder onto an existing session', () => {
     const { view: first } = run([], timeline(30), undefined);
     expect(first.reminderAnchor).toBe(30);

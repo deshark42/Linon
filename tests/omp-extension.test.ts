@@ -328,8 +328,11 @@ function systemPayload(server: ScriptedResponsesServer, index: number): string {
 }
 
 function thresholdValues(payload: string): string[] {
-  const threshold = /starts reminding you at ([\d,]+)/.exec(payload);
-  const force = /estimated to reach ([\d,]+)/.exec(payload);
+  const threshold = /At ([\d,]+) tokens?, the harness will remind you/.exec(payload);
+  const force =
+    /(?:The harness rebuilds automatically at|automatically rebuilding at) ([\d,]+) tokens?\./.exec(
+      payload,
+    );
   return [threshold?.[1], force?.[1]].filter((value): value is string => value !== undefined);
 }
 
@@ -564,6 +567,12 @@ describe("omp extension", () => {
       expect(replayedOutputs.length).toBeGreaterThan(0);
       expect(JSON.stringify(replayedOutputs)).not.toContain("<step-end");
 
+      const tokenizer = new Tokenizer(scriptedModel(server.url));
+      // Short summaries often cost fewer model tokens than their UTF-8 bytes.
+      expect(tokenizer.countTokens("leaf zero", "strict")).not.toBe(
+        Buffer.byteLength("leaf zero"),
+      );
+
       const [firstLeaf, secondLeaf] = toolResults(session).filter(
         (result) => result.toolName === "ctx_note" && details(result).node !== "n0-1",
       );
@@ -572,23 +581,32 @@ describe("omp extension", () => {
       }
       expect(firstLeaf.isError).not.toBe(true);
       expect(details(firstLeaf).node).toBe("n0");
-      expect(messageText(firstLeaf)).toContain(prompts.success("n0"));
-      expect(messageText(firstLeaf)).not.toContain("n0-1");
+      expect(messageText(firstLeaf)).toBe(
+        prompts.success("n0", tokenizer.countTokens("leaf zero", "strict"), true),
+      );
+      expect(messageText(firstLeaf)).not.toContain(prompts.pendingLabel);
       expect(secondLeaf.isError).not.toBe(true);
       expect(details(secondLeaf).node).toBe("n1");
-      expect(messageText(secondLeaf)).toContain(prompts.success("n1"));
-      expect(messageText(secondLeaf)).toContain("n0-1");
+      expect(messageText(secondLeaf)).toBe(
+        `${prompts.success("n1", tokenizer.countTokens("leaf one", "strict"), true)}\n\n` +
+          `${prompts.pendingLabel}\n${prompts.merge("n0", "n1")}`,
+      );
+      expect(messageText(secondLeaf)).not.toContain("n0-1");
 
       const merge = findResult(session, "ctx_note", (result) => details(result).node === "n0-1");
       expect(merge.isError).not.toBe(true);
-      expect(messageText(merge)).toContain(prompts.success("n0-1"));
+      expect(messageText(merge)).toBe(
+        prompts.success("n0-1", tokenizer.countTokens("merged zero-one", "strict"), true),
+      );
+      expect(messageText(merge)).not.toContain(prompts.pendingLabel);
       expect(details(merge).node).toBe("n0-1");
 
       const revision = findResult(session, "ctx_revise");
       expect(revision.isError).not.toBe(true);
-      expect(messageText(revision)).toContain(prompts.revised("n0"));
-      expect(messageText(revision)).toContain("n0-1");
-      expect(messageText(revision)).toContain("merged zero-one");
+      expect(messageText(revision)).toBe(
+        `${prompts.revised("n0")}\n\n` +
+          `${prompts.ancestorsLabel}\n- n0-1: merged zero-one`,
+      );
 
       const expanded = findResult(
         session,
@@ -1123,41 +1141,54 @@ describe("omp extension", () => {
       expect(markerIds(server, 2)).toEqual([0, 1]);
       expect(markerIds(server, 6)).toEqual([0, 1, 2, 3, 4, 5]);
 
+      const tokenizer = new Tokenizer(scriptedModel(server.url));
       const crossing = findResult(
         session,
         "ctx_note",
-        (result) => messageText(result).includes(prompts.errors.userBoundary),
+        (result) =>
+          messageText(result).includes(
+            prompts.errors.userBoundary([1], "s0-1", ["s0", "s1"]),
+          ),
       );
       expect(crossing.isError).toBe(true);
+      expect(messageText(crossing)).not.toContain("Context error:");
       const orphan = findResult(
         session,
         "ctx_note",
-        (result) => messageText(result).includes(prompts.errors.missingChildren),
+        (result) => messageText(result).includes(prompts.errors.missingChildren(["n6", "n7"])),
       );
       expect(orphan.isError).toBe(true);
+      expect(messageText(orphan)).not.toContain("Context error:");
 
       const duplicate = findResult(
         session,
         "ctx_note",
-        (result) => messageText(result).includes(prompts.errors.overlap),
+        (result) => messageText(result).includes(prompts.errors.overlap(1)),
       );
       expect(duplicate.isError).toBe(true);
+      expect(messageText(duplicate)).not.toContain("Context error:");
 
       const first = findResult(session, "ctx_note", (result) => details(result).node === "n0");
       expect(first.isError).not.toBe(true);
-      expect(messageText(first)).toContain(prompts.success("n0"));
+      expect(messageText(first)).toBe(
+        prompts.success("n0", tokenizer.countTokens("first leaf", "strict"), true),
+      );
 
       const gap = findResult(
         session,
         "ctx_note",
-        (result) => messageText(result).includes(prompts.errors.gap),
+        (result) => messageText(result).includes(prompts.errors.gap(1)),
       );
       expect(gap.isError).toBe(true);
+      expect(messageText(gap)).not.toContain("Context error:");
 
       const second = findResult(session, "ctx_note", (result) => details(result).node === "n1");
       expect(second.isError).not.toBe(true);
-      expect(messageText(second)).toContain(prompts.success("n1"));
-      expect(messageText(second)).toContain("n0-1");
+      expect(messageText(second)).toBe(
+        `${prompts.success("n1", tokenizer.countTokens("second leaf", "strict"), true)}\n\n` +
+          `${prompts.pendingLabel}\n${prompts.merge("n0", "n1")}`,
+      );
+      expect(messageText(second)).not.toContain("n0-1");
 
       const final = serializedBody(server, 6);
       expect(final).toContain("alpha reply");
@@ -1262,7 +1293,8 @@ describe("omp extension", () => {
         expect(reminderTexts(server, 1)).toEqual([]);
 
         const invalid = findResult(session, "ctx_note", (result) => result.isError === true);
-        expect(messageText(invalid)).toContain("s0-1");
+        expect(messageText(invalid)).toBe(prompts.errors.notBeforeAnchor(1));
+        expect(messageText(invalid)).not.toContain("Context error:");
         const note = findResult(session, "ctx_note", (result) => result.isError !== true);
         expect(details(note).node).toBe("n0");
         const queued = findResult(session, "ctx_rebuild");
@@ -3106,6 +3138,14 @@ describe("omp extension demand-driven summaries", () => {
           const leaves = toolResults(session).filter((result) => result.toolName === "ctx_note");
           expect(leaves.every((result) => result.isError !== true)).toBe(true);
           expect(leaves.map((result) => details(result).node)).toEqual(["n0", "n1", "n2", "n3"]);
+          const tokenizer = new Tokenizer(scriptedModel(server.url));
+          expect(messageText(leaves[3]!)).toBe(
+            `${prompts.success("n3", tokenizer.countTokens("leaf three", "strict"), true)}\n\n` +
+              `${prompts.pendingLabel}\n${prompts.merge("n0", "n1")}\n${prompts.merge("n2", "n3")}`,
+          );
+          expect(
+            leaves.slice(0, 3).some((result) => messageText(result).includes(prompts.pendingLabel)),
+          ).toBe(false);
 
           const runner = session.extensionRunner;
           if (runner === undefined) throw new Error("extension runner missing");
@@ -3128,12 +3168,18 @@ describe("omp extension demand-driven summaries", () => {
           const merges = toolResults(session).filter((result) => result.toolName === "ctx_note");
           const early = merges.filter((result) => result.isError === true);
           expect(early).toHaveLength(1);
-          expect(messageText(early[0]!)).toContain(prompts.errors.notNeeded);
+          expect(messageText(early[0]!)).toBe(prompts.errors.notNeeded);
           expect(
             merges
               .filter((result) => result.isError !== true)
               .map((result) => details(result).node),
           ).toEqual(["n0", "n1", "n2", "n3", "n0-1", "n2-3"]);
+          expect(messageText(merges[4]!)).toBe(
+            prompts.success("n0-1", tokenizer.countTokens("pair zero", "strict"), true),
+          );
+          expect(messageText(merges[5]!)).toBe(
+            prompts.success("n2-3", tokenizer.countTokens("pair two", "strict"), true),
+          );
 
           expect((await runner.emitInput("/compact", undefined, "interactive")).handled).toBe(true);
           const pairsAt = server.requestCount;
@@ -3145,8 +3191,9 @@ describe("omp extension demand-driven summaries", () => {
           expect(pairBody).not.toContain("[n0 | s0]");
           expect(pairBody).not.toContain("[n3 | s3]");
           const status = findResult(session, "ctx_status");
-          expect(messageText(status)).toContain("n0-1, n2-3 → n0-3");
-          expect(messageText(status)).not.toContain("n0-3 →");
+          expect(messageText(status)).toContain(
+            `${prompts.pendingLabel}\n${prompts.merge("n0-1", "n2-3")}`,
+          );
           expect(messageText(findResult(session, "ctx_search"))).toContain(
             "n0 [summary]: leaf zero",
           );
@@ -3158,6 +3205,9 @@ describe("omp extension demand-driven summaries", () => {
           const root = findResult(session, "ctx_note");
           expect(root.isError).not.toBe(true);
           expect(details(root).node).toBe("n0-3");
+          expect(messageText(root)).toBe(
+            prompts.success("n0-3", tokenizer.countTokens("root summary", "strict"), true),
+          );
 
           expect((await runner.emitInput("/compact", undefined, "interactive")).handled).toBe(true);
           const finalAt = server.requestCount;
@@ -3396,22 +3446,25 @@ describe("omp extension summary token limits", () => {
         expect(tokenizer.countTokens(retrySummary, "strict")).toBe(summaryTokenLimit);
         const tokens = tokenizer.countTokens(longSummary, "strict");
         expect(tokens).toBeGreaterThan(summaryTokenLimit);
-        const excess = tokens - summaryTokenLimit;
-        const expected = `Context error: Summary has ${tokens} tokens, ${excess} tokens over the ${summaryTokenLimit}-token limit. Shorten it and retry.`;
+        const expected = prompts.errors.summaryTooLong(tokens, true);
 
         const failedNote = findResult(session, "ctx_note", (result) => result.isError === true);
         expect(details(failedNote).error).toBe(expected);
-        expect(messageText(failedNote)).toContain(expected);
+        expect(messageText(failedNote)).toBe(expected);
+        expect(messageText(failedNote)).not.toContain("Context error:");
         expect(serializedBody(server, 2)).toContain(expected);
 
         const saved = findResult(session, "ctx_note", (result) => result.isError !== true);
         expect(details(saved).node).toBe("n0");
-        expect(messageText(saved)).toContain(prompts.success("n0"));
+        expect(messageText(saved)).toBe(
+          prompts.success("n0", tokenizer.countTokens(retrySummary, "strict"), true),
+        );
 
         const failedRevision = findResult(session, "ctx_revise");
         expect(failedRevision.isError).toBe(true);
         expect(details(failedRevision).error).toBe(expected);
-        expect(messageText(failedRevision)).toContain(expected);
+        expect(messageText(failedRevision)).toBe(expected);
+        expect(messageText(failedRevision)).not.toContain("Context error:");
 
         const runner = session.extensionRunner;
         if (runner === undefined) throw new Error("extension runner missing");
