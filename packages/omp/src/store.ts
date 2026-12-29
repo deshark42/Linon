@@ -15,8 +15,8 @@ import {
   unlinkSync,
 } from "node:fs";
 import { basename, dirname, join } from "node:path";
-import type { Change, HistoryEvent, Operation, PendingOperation, SummaryNode } from "./core.ts";
-import type { ViewCheckpoint } from "./view.ts";
+import type { Change, HistoryEvent, Operation, PendingOperation, SummaryNode } from "@linon/core";
+import type { ViewCheckpoint } from "@linon/core/view";
 
 const DATABASE_NAME = "context.sqlite";
 const SIDECAR_SUFFIXES = ["-wal", "-shm", "-journal"] as const;

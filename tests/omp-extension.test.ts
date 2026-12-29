@@ -18,9 +18,10 @@ import { lookup as lookupSetting } from "@oh-my-pi/pi-coding-agent/config/regist
 import { findScopedSettings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
 import { Tokenizer } from "@oh-my-pi/pi-agent-core";
-import memoryContextExtension from "../src/omp/index.ts";
-import { isRecord } from "../src/omp/serialize.ts";
-import { prompts, summaryTokenLimit } from "../src/prompts.ts";
+import memoryContextExtension from "omp-linon";
+import { ompPrompts } from "../packages/omp/src/prompts.ts";
+import { isRecord } from "../packages/omp/src/serialize.ts";
+import { prompts, summaryTokenLimit } from "@linon/core/prompts";
 import {
   ScriptedResponsesServer,
   scriptedCodexModel,
@@ -31,7 +32,7 @@ import {
 } from "./fixtures/responses-server.ts";
 
 const REPO = join(import.meta.dir, "..");
-const OMP_EXTENSION_PATH = join(REPO, "src/omp/index.ts");
+const OMP_EXTENSION_PATH = join(REPO, "packages/omp/src/index.ts");
 /**
  * Bind the extension from this process's module graph. The SDK's normal
  * `additionalExtensionPaths` loader imports a rewritten copy tagged with
@@ -143,7 +144,7 @@ async function startHarness(
       enableLsp: false,
       disableExtensionDiscovery: true,
       ...(options.preparedExtensions === undefined
-        ? { additionalExtensionPaths: [join(REPO, "src/omp/index.ts")] }
+        ? { additionalExtensionPaths: [OMP_EXTENSION_PATH] }
         : { preloadedPreparedExtensions: options.preparedExtensions }),
       ...(options.taskDepth === undefined ? {} : { taskDepth: options.taskDepth }),
       ...(options.parentTaskPrefix === undefined
@@ -1977,7 +1978,7 @@ describe("omp extension manual compaction", () => {
         if (rebuiltBreakdown === undefined) throw new Error("breakdown missing");
         expect(rebuiltUsage.tokens).toBeLessThan(usageBefore.tokens);
         expect(rebuiltBreakdown.usedTokens).toBe(rebuiltUsage.tokens);
-        const expectedNotice = prompts.rebuilt(rebuiltUsage.tokens, rebuiltUsage.contextWindow);
+        const expectedNotice = ompPrompts.rebuilt(rebuiltUsage.tokens, rebuiltUsage.contextWindow);
         expect(
           notices.slice(noticesBefore).filter((notice) => notice.message === expectedNotice),
         ).toHaveLength(1);
@@ -2120,19 +2121,19 @@ describe("omp extension manual compaction", () => {
 
       const handoff = await runner.emitInput("/handoff", undefined, "interactive");
       expect(handoff.handled).toBe(true);
-      expect(ui.at(-1)).toEqual({ message: prompts.blocked, type: "warning" });
+      expect(ui.at(-1)).toEqual({ message: ompPrompts.blocked, type: "warning" });
 
       const shake = await runner.emitInput("/shake", undefined, "interactive");
       expect(shake.handled).toBe(true);
-      expect(ui.at(-1)).toEqual({ message: prompts.blocked, type: "warning" });
+      expect(ui.at(-1)).toEqual({ message: ompPrompts.blocked, type: "warning" });
 
       const withArgs = await runner.emitInput("/compact focus", undefined, "interactive");
       expect(withArgs.handled).toBe(true);
-      expect(ui.at(-1)).toEqual({ message: prompts.blocked, type: "warning" });
+      expect(ui.at(-1)).toEqual({ message: ompPrompts.blocked, type: "warning" });
 
       const compactMode = await runner.emitInput("/compact:deep", undefined, "interactive");
       expect(compactMode.handled).toBe(true);
-      expect(ui.at(-1)).toEqual({ message: prompts.blocked, type: "warning" });
+      expect(ui.at(-1)).toEqual({ message: ompPrompts.blocked, type: "warning" });
       expect(server.requestCount).toBe(0);
       expect(JSON.stringify(manager.getBranch())).toBe(branch);
 
@@ -2172,7 +2173,7 @@ describe("omp extension manual compaction", () => {
         await started.promise;
         const busy = await runner.emitInput("/compact", undefined, "interactive");
         expect(busy.handled).toBe(true);
-        expect(ui.at(-1)).toEqual({ message: prompts.compactBusy, type: "warning" });
+        expect(ui.at(-1)).toEqual({ message: ompPrompts.compactBusy, type: "warning" });
         expect(notices).toEqual([]);
       } finally {
         await active;

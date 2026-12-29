@@ -18,7 +18,7 @@ import {
   type Reminder,
   type State,
   type SummaryNode,
-} from '../core.ts';
+} from '@linon/core';
 import { toolResultSearch } from './search-sources.ts';
 import { isRecord, messageTimestamp, prefixRead, serializeMessage } from './serialize.ts';
 

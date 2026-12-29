@@ -12,11 +12,11 @@ import {
   wrapSteeringForModel,
 } from "@oh-my-pi/pi-coding-agent/session/messages";
 import type { Model } from "@oh-my-pi/pi-ai";
-import { restore, type HistoryEvent, type Operation } from "../src/core.ts";
-import { estimateContext } from "../src/omp/estimate.ts";
-import { collectHistory, project } from "../src/omp/history.ts";
-import { ManualMeter } from "../src/omp/meter.ts";
-import { prompts } from "../src/prompts.ts";
+import { restore, type HistoryEvent, type Operation } from "@linon/core";
+import { estimateContext } from "../packages/omp/src/estimate.ts";
+import { collectHistory, project } from "../packages/omp/src/history.ts";
+import { ManualMeter } from "../packages/omp/src/meter.ts";
+import { prompts } from "@linon/core/prompts";
 import { scriptedModel } from "./fixtures/responses-server.ts";
 import {
   assistantEntry,

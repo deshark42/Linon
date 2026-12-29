@@ -1,6 +1,6 @@
 export const summaryTokenLimit = 256;
 
-function tokenCount(tokens: number): string {
+export function tokenCount(tokens: number): string {
   return `${tokens.toLocaleString('en-US')} ${tokens === 1 ? 'token' : 'tokens'}`;
 }
 
@@ -60,19 +60,6 @@ export const prompts = {
   target: 'A single step `"s5"`, an inclusive range `"s5-9"`, the messages between s4 and s5 `"g5"`, or a summary `"n0"` or `"n0-1"`.',
   keyword: 'Exact, case-sensitive text to find.',
   page: 'Optional. Defaults to `1`. Up to 10 matches per page.',
-  statsUnavailable: 'Could not read statistics for the selected session.',
-  stats: (tokens: number, hitRate: number | undefined): string => [
-    `Compression cost (summaries)  ~${tokenCount(tokens)}`,
-    `Cache hit rate  ${hitRate === undefined ? 'unknown' : `${(hitRate * 100).toFixed(2)}%`}`,
-  ].join('\n'),
-  compactBusy: 'Wait for the current response to finish, then run /compact again.',
-  rebuilt: (tokens: number, window: number): string => {
-    const used = tokens.toLocaleString('en-US');
-    const total = window > 0 ? ` of ${window.toLocaleString('en-US')}` : '';
-    return `Context rebuilt. Estimated usage is ${used}${total} tokens.`;
-  },
-  rebuildFailed: (detail: string): string => `Could not rebuild context. ${detail}`,
-  blocked: 'Native context compaction is disabled. Run /compact without arguments to rebuild from saved summaries, or /handoff --local to export the session.',
   success: (id: string, tokens: number, exact: boolean): string =>
     `Saved ${id} (${summaryUsage(tokens, exact)}).`,
   revised: (id: string, tokens: number, exact: boolean): string =>

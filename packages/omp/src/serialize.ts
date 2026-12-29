@@ -9,7 +9,7 @@ import type {
   VideoReferenceContent,
 } from '@oh-my-pi/pi-ai';
 import type { FileMentionMessage } from '@oh-my-pi/pi-coding-agent/session/transcript/messages';
-import type { ReadMode } from '../core.ts';
+import type { ReadMode } from '@linon/core';
 import { CONTEXT_TOOLS } from './context-tools.ts';
 
 export function isRecord(value: unknown): value is Record<string, unknown> {

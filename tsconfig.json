@@ -16,5 +16,5 @@
     "noImplicitOverride": true,
     "types": ["bun"]
   },
-  "include": ["src", "tests"]
+  "include": ["packages", "tests", "scripts/build-omp.ts"]
 }

@@ -10,8 +10,8 @@ import { isLegacyImageDescription } from "@oh-my-pi/pi-coding-agent/session/queu
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { formatLocalCalendarDate } from "@oh-my-pi/pi-coding-agent/utils/local-date";
 import { normalizePromptPath } from "@oh-my-pi/pi-coding-agent/utils/prompt-path";
-import type { State } from "../core.ts";
-import { prompts } from "../prompts.ts";
+import type { State } from "@linon/core";
+import { prompts } from "@linon/core/prompts";
 import { project, type HistorySnapshot } from "./history.ts";
 
 /**

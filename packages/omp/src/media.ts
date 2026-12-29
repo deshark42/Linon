@@ -1,7 +1,7 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
-import type { HistoryEvent } from "../core.ts";
+import type { HistoryEvent } from "@linon/core";
 
 /**
  * Persisted images belonging to the events a decompression actually returned.

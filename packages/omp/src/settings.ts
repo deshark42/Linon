@@ -1,7 +1,7 @@
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 import { findScopedSettings, type Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { lookup, type AnySetting } from "@oh-my-pi/pi-coding-agent/config/registry";
-import { defaultConfig, type ViewConfig } from "../view.ts";
+import { defaultConfig, type ViewConfig } from "@linon/core/view";
 
 const NATIVE_COMPACTION_SETTINGS = [
   "compaction.enabled",

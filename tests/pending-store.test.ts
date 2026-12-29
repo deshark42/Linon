@@ -10,9 +10,9 @@ import {
   type Operation,
   type PendingOperation,
   type State,
-} from "../src/core.ts";
-import { Store } from "../src/store.ts";
-import type { ViewCheckpoint } from "../src/view.ts";
+} from "@linon/core";
+import { Store } from "../packages/omp/src/store.ts";
+import type { ViewCheckpoint } from "@linon/core/view";
 
 const scratch = join(homedir(), "tmp", "memory", "pending-store-tests");
 let root = "";

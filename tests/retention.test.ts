@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test';
-import type { SummaryNode } from '../src/core.ts';
-import { selectOriginals, type RetentionMeter } from '../src/retention.ts';
-import type { ViewCheckpoint, ViewConfig } from '../src/view.ts';
+import type { SummaryNode } from '@linon/core';
+import { selectOriginals, type RetentionMeter } from '@linon/core/retention';
+import type { ViewCheckpoint, ViewConfig } from '@linon/core/view';
 
 const leaf = (index: number, start: number, end = start): SummaryNode => ({
   id: `n${index}`,

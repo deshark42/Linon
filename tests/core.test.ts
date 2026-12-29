@@ -18,9 +18,9 @@ import {
   type RecordInput,
   type State,
   type SummaryNode,
-} from "../src/core.ts";
-import { defaultVisibleSummaries, planCover } from "../src/plan.ts";
-import { prompts } from "../src/prompts.ts";
+} from "@linon/core";
+import { defaultVisibleSummaries, planCover } from "@linon/core/plan";
+import { prompts } from "@linon/core/prompts";
 
 type Call = { callId: string; source: unknown; summary: unknown; revision?: true };
 type Results = Map<string, Outcome>;

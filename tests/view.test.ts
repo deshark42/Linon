@@ -8,7 +8,7 @@ import {
   selectVisible,
   type ViewCheckpoint,
   type ViewConfig,
-} from '../src/view.ts';
+} from '@linon/core/view';
 import {
   pendingMerges,
   restore,
@@ -18,9 +18,9 @@ import {
   type PendingOperation,
   type State,
   type SummaryNode,
-} from '../src/core.ts';
-import { prompts } from '../src/prompts.ts';
-import type { RetentionMeter } from '../src/retention.ts';
+} from '@linon/core';
+import { prompts } from '@linon/core/prompts';
+import type { RetentionMeter } from '@linon/core/retention';
 
 const HOUR = 3_600_000;
 const TIGHT = { extraOriginalTokens: 0 };

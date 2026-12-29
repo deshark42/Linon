@@ -2,7 +2,7 @@ import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { isAgentViewSession } from "@oh-my-pi/pi-coding-agent/session/agent-session-handle";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
-import { prompts } from "../prompts.ts";
+import { ompPrompts } from "./prompts.ts";
 import { contextStatistics } from "./statistics.ts";
 
 const COMMAND = "/ctx-stats";
@@ -71,10 +71,10 @@ export function registerStats(pi: ExtensionAPI): void {
       ctx.ui.setEditorText("");
       const entries = branch();
       if (entries === undefined) {
-        ctx.ui.notify(prompts.statsUnavailable, "warning");
+        ctx.ui.notify(ompPrompts.statsUnavailable, "warning");
       } else {
         const { tokens, hitRate } = contextStatistics(entries);
-        ctx.ui.notify(prompts.stats(tokens, hitRate), "info");
+        ctx.ui.notify(ompPrompts.stats(tokens, hitRate), "info");
       }
       return true;
     });

@@ -14,8 +14,8 @@ import {
   type PendingOperation,
   type RecordInput,
   type State,
-} from "../src/core.ts";
-import { prompts } from "../src/prompts.ts";
+} from "@linon/core";
+import { prompts } from "@linon/core/prompts";
 
 type Call = { callId: string; source: unknown; summary: unknown; revision?: true };
 type Results = Map<string, Outcome>;

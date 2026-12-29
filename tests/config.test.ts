@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test';
-import { readViewConfig } from '../src/omp/settings.ts';
-import { defaultConfig } from '../src/view.ts';
+import { readViewConfig } from '../packages/omp/src/settings.ts';
+import { defaultConfig } from '@linon/core/view';
 
 describe('readViewConfig', () => {
   test('uses every default when nothing is configured', () => {

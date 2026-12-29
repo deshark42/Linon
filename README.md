@@ -4,28 +4,15 @@ Linon 帮助 Agent 在长会话中保留近期原文，逐层概括更早的交�
 
 设计依据见 [Step 与展示策略](.agents/notes/implemented/architecture/2026-12-25-step-based-context-compression.md)、[二叉摘要树](.agents/notes/implemented/architecture/2026-12-22-binary-summary-tree.md)、[额外原文预算](.agents/notes/implemented/architecture/2026-12-26-original-text-token-budget.md)、[原文选择算法](.agents/notes/implemented/architecture/2026-12-26-time-weighted-original-selection.md)和 [omp 上下文适配](.agents/notes/implemented/architecture/2026-12-24-omp-context-adapter.md)。
 
-## 快速开始
+## 安装到 omp
 
-当前支持 [omp](https://github.com/can1357/oh-my-pi)。需要 Bun 1.4.4 或更新版本，以及 omp 19.8.12。先克隆仓库并安装依赖。
-
-```sh
-git clone https://github.com/deshark42/Linon.git
-cd Linon
-bun install --frozen-lockfile
-```
-
-`bun install` 不是可选的准备步骤。插件在运行时使用 `@oh-my-pi/pi-coding-agent` 的子路径导入（设置注册表、会话历史辅助函数等）；omp 会优先把这类导入解析到宿主自带的 SDK，编译版 omp 找不到宿主文件时会回退到 checkout 的 `node_modules`，所以依赖目录必须存在。入口由 `package.json` 的 `omp.extensions` 指向 `./src/omp/index.ts`，无需构建。
-
-选择一种方式加载入口：
+安装 [omp](https://github.com/can1357/oh-my-pi) 后，从 `omp` 分支获取打包好的插件。
 
 ```sh
-omp -e ./src/omp/index.ts  # 仅本次命令
-omp plugin install .       # 链接当前仓库，之后启动的会话可用
+omp plugin install github:deshark42/Linon#omp
 ```
 
-`omp plugin install .` 会把当前目录链接到 omp，改动 `src/` 后新会话直接生效。Linon 在 omp 中的注册名是 `linon`，卸载时运行 `omp plugin uninstall linon`。
-
-支持的安装形态是上述 checkout 链接安装。本包为 `private`，不发布到 npm，也不支持 npm/git 打包安装：打包产物不会包含 devDependencies，编译版 omp 的 SDK 子路径回退将无法工作。
+重新启动 omp，在主会话里输入 `/ctx-stats` 查看统计。插件注册名为 `omp-linon`，卸载时运行 `omp plugin uninstall omp-linon`。
 
 ## 每个 Agent 管理自己的上下文
 
@@ -120,7 +107,7 @@ n2, n3
 
 检索 Step 原文时，`ctx_search` 跳过上表中所有上下文工具的调用和结果。例如，同一步里同时调用了 `read` 和 `ctx_zoom`，搜索仍能找到 `read` 读到的内容和助手的分析。要查看这一步的全部调用和结果，可以用 `ctx_zoom` 直接读取该 Step。
 
-[系统提示词和工具说明](src/prompts.ts)引导 Agent 用一句话或一段话保留继续交互所需的信息。**每份摘要正文最多 256 tokens**。`ctx_note` 创建叶子或合并子节点、`ctx_revise` 修订摘要时，都按当前模型的 omp 分词器逐份检查。自动添加的节点 ID 和 Step 范围不计入上限。
+[系统提示词和工具说明](packages/core/src/prompts.ts)引导 Agent 用一句话或一段话保留继续交互所需的信息。**每份摘要正文最多 256 tokens**。`ctx_note` 创建叶子或合并子节点、`ctx_revise` 修订摘要时，都按当前模型的 omp 分词器逐份检查。自动添加的节点 ID 和 Step 范围不计入上限。
 
 超限时，工具会显示正文用量和上限，例如 `270/256 tokens`。Agent 可以精简摘要，或把较长的 Step 范围拆成多份摘要。范围跨越用户消息时，`ctx_note` 会指出拆分位置和建议的范围。每个调用单独报告结果，失败不会截断正文、占用节点编号或覆盖旧摘要，同批其他有效调用仍可成功。恢复会话和切换模型时，已保存的摘要保持原样。
 
@@ -195,7 +182,7 @@ n2, n3
 在启动 omp 的环境中设置以下变量。例如，想把额外原文预算减半，同时让较早的原文更久地参与选择，可以运行以下命令。
 
 ```sh
-OMP_CONTEXT_EXTRA_ORIGINAL_TOKENS=4000 OMP_CONTEXT_RETENTION_HORIZON=150 omp -e ./src/omp/index.ts
+OMP_CONTEXT_EXTRA_ORIGINAL_TOKENS=4000 OMP_CONTEXT_RETENTION_HORIZON=150 omp
 ```
 
 | 环境变量 | 默认值 | 含义 |
@@ -225,8 +212,6 @@ OMP_CONTEXT_EXTRA_ORIGINAL_TOKENS=4000 OMP_CONTEXT_RETENTION_HORIZON=150 omp -e 
 
 直接从文件系统删除会话时，插件在下次 `session_start` 扫描并清理仅带本插件标记、且同名 `.jsonl` 与 `.jsonl.gz` 都不存在的数据库及其辅助文件；归档为 `.jsonl.gz`、正在迁移的目录和其他文件不会被删除。
 
-从分级提醒功能上线前的版本升级时，当前数据库中已有的摘要和修正记录仍可使用。旧的展示快照会被跳过，插件重新选择要展示的历史，重新计算提醒进度。首次请求的缓存命中率可能因此下降。
-
 插件只打开属于当前会话、格式受支持的数据库。版本不符或表结构损坏时，插件拒绝写入，保留原文件。数据库丢失后，插件不会从会话记录推断原有摘要和展示状态。
 
 ## 许可证
@@ -239,21 +224,45 @@ Agent Note 是 agent 编写的 RFC 式文档，记录一项长期决策背后的
 
 ## 仓库结构
 
+Linon 使用 Bun workspaces。每个 Harness 的插件都有独立的入口、注册名和依赖，通过 `@linon/core` 共享摘要与展示策略。新增适配层时，宿主 SDK、消息转换和会话存储留在对应的插件包里。
+
 ```text
-AGENTS.md        agent 指令：契约指针、命令与检查选择
+packages/
+  core/          @linon/core，摘要树、检索、原文选择、展示策略和模型提示词
+  omp/           omp-linon，omp 扩展、SQLite 存储和终端命令
 .agents/         Agent Notes 契约、笔记树与技能
-scripts/         笔记门禁：路径/类别、头部/章节、封存归档
-src/             插件源码：压缩核心、存储与 omp 适配
+scripts/         插件构建、发布和 Agent Notes 检查脚本
 tests/           bun:test 单元与集成测试
-package.json     插件入口、依赖、bun test/typecheck 与 npm run verify 聚合
-tsconfig.json    src 与 tests 的严格类型检查配置
+package.json     工作区声明和仓库级命令
+tsconfig.json    工作区和测试的严格类型检查配置
 ```
 
-## 命令
+## 本地开发
+
+工作区使用 Bun 1.4.4 和 omp SDK 19.8.12。在仓库根目录安装依赖后，可以直接加载源码。开发时只加载一份插件，避免重复注册工具和会话钩子。
 
 ```sh
-bun install --frozen-lockfile # 安装依赖：运行时 SDK 子路径、TypeScript、Bun 类型
-bun run typecheck             # src 与 tests 的严格类型检查
+bun install --frozen-lockfile
+omp --no-extensions -e ./packages/omp/src/index.ts
+```
+
+`--no-extensions` 会关闭本次启动的扩展自动发现，显式指定的 `-e` 入口仍然生效。
+
+### 构建和发布
+
+在仓库根目录运行以下命令，生成 `dist/omp/` 并用独立的 omp 配置验证插件能否加载。
+
+```sh
+bun run build:omp
+bash scripts/check-omp.sh
+```
+
+[`master` 上的发布工作流](.github/workflows/publish-omp.yml)在检查通过后才更新 `omp` 分支。该分支只存放 `package.json`、`LICENSE` 和 `dist/index.js`。修改源码请在 `master` 上进行。分支用途和依赖边界见[分发决策](.agents/notes/implemented/process/2026-12-29-omp-distribution.md)。
+
+### 其他检查
+
+```sh
+bun run typecheck             # 检查 packages 与 tests
 bun test                      # 单元测试与集成测试
 npm run verify                # 全部门禁：路径/类别、头部/章节、封存归档
 ```

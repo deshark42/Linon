@@ -4,9 +4,9 @@ import type { AgentToolResult, ExtensionAPI, ExtensionContext } from "@oh-my-pi/
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import type { ImageContent, TextContent } from "@oh-my-pi/pi-ai";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import { restore, type SummaryNode } from "../src/core.ts";
-import { history, project } from "../src/omp/history.ts";
-import { registerTools, type QuerySnapshot, type ToolHost } from "../src/omp/tools.ts";
+import { restore, type SummaryNode } from "@linon/core";
+import { history, project } from "../packages/omp/src/history.ts";
+import { registerTools, type QuerySnapshot, type ToolHost } from "../packages/omp/src/tools.ts";
 import {
   assistantEntry,
   chain,

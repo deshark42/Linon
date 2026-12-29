@@ -1,7 +1,7 @@
 import type { Tokenizer } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import type { ExtensionContext } from "@oh-my-pi/pi-coding-agent";
-import type { RetentionMeter } from "../retention.ts";
+import type { RetentionMeter } from "@linon/core/retention";
 import {
   type HistorySnapshot,
   stepMarkerMessage,

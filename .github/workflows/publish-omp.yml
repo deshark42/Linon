@@ -1,0 +1,49 @@
+name: Publish omp
+
+on:
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    name: Publish omp
+    if: github.ref == 'refs/heads/master'
+    concurrency:
+      group: publish-omp-${{ github.ref }}
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - name: Check out master
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.4
+          token: ""
+
+      - name: Build omp-linon
+        run: |
+          bun install --frozen-lockfile
+          bun run typecheck
+          bun run build:omp
+
+      - name: Verify the distribution
+        run: bash scripts/check-omp.sh
+
+      - name: Publish the omp branch
+        env:
+          OMP_SOURCE_SHA: "${{ github.sha }}"
+          OMP_REMOTE: "${{ github.server_url }}/${{ github.repository }}.git"
+          OMP_AUTH_TOKEN: "${{ github.token }}"
+        run: bash scripts/publish-omp.sh

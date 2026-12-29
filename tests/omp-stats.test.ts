@@ -7,9 +7,9 @@ import type {
 } from "@oh-my-pi/pi-coding-agent";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
-import { contextStatistics } from "../src/omp/statistics.ts";
-import { registerStats } from "../src/omp/stats.ts";
-import { prompts } from "../src/prompts.ts";
+import { contextStatistics } from "../packages/omp/src/statistics.ts";
+import { registerStats } from "../packages/omp/src/stats.ts";
+import { ompPrompts } from "../packages/omp/src/prompts.ts";
 import {
   assistantEntry,
   chain,
@@ -369,7 +369,7 @@ describe("ctx-stats command", () => {
     fire("agent_view_changed", { agentId: id, sessionId: "child-manager" }, ctx);
     expect(terminal.key()).toBe(true);
     expect(notices[0]).toEqual({
-      message: prompts.stats(tokenCount("tiny child summary"), 0.5),
+      message: ompPrompts.stats(tokenCount("tiny child summary"), 0.5),
       type: "info",
     });
     expect(notices[0]!.message).not.toContain("parent fallback");
@@ -377,7 +377,7 @@ describe("ctx-stats command", () => {
     editor.text = "/ctx-stats";
     fire("agent_view_changed", { agentId: id, sessionId: "provider-old" }, ctx);
     expect(terminal.key()).toBe(true);
-    expect(notices[1]).toEqual({ message: prompts.statsUnavailable, type: "warning" });
+    expect(notices[1]).toEqual({ message: ompPrompts.statsUnavailable, type: "warning" });
     fire("session_shutdown", {}, ctx);
   });
 
@@ -398,13 +398,13 @@ describe("ctx-stats command", () => {
     fire("session_start", {}, ctx);
     fire("agent_view_changed", { agentId: id, sessionId: "stale" }, ctx);
     expect(terminal.key()).toBe(true);
-    expect(notices).toEqual([{ message: prompts.statsUnavailable, type: "warning" }]);
+    expect(notices).toEqual([{ message: ompPrompts.statsUnavailable, type: "warning" }]);
 
     editor.text = "/ctx-stats";
     fire("agent_view_changed", { agentId: id, sessionId: "child" }, ctx);
     expect(terminal.key()).toBe(true);
     expect(notices[1]).toEqual({
-      message: prompts.stats(tokenCount("child summary"), 0.5),
+      message: ompPrompts.stats(tokenCount("child summary"), 0.5),
       type: "info",
     });
     fire("session_shutdown", {}, ctx);
@@ -430,7 +430,7 @@ describe("ctx-stats command", () => {
     fire("session_switch", { reason: "new", previousSessionFile: "/tmp/old" }, mainContextWithUi(newEntries, terminal.ui));
     expect(terminal.key()).toBe(true);
     expect(notices[1]).toEqual({
-      message: prompts.stats(tokenCount("new main summary"), 0.5),
+      message: ompPrompts.stats(tokenCount("new main summary"), 0.5),
       type: "info",
     });
     expect(notices[1]!.message).not.toContain("old main summary");
@@ -457,7 +457,7 @@ describe("ctx-stats command", () => {
     fire("session_branch", { entryId: "m-0" }, mainContextWithUi(newEntries, terminal.ui));
     expect(terminal.key()).toBe(true);
     expect(notices[1]).toEqual({
-      message: prompts.stats(tokenCount("branched summary"), 0.5),
+      message: ompPrompts.stats(tokenCount("branched summary"), 0.5),
       type: "info",
     });
     expect(notices[1]!.message).not.toContain("old branch summary");
@@ -557,7 +557,7 @@ describe("ctx-stats command", () => {
     fire("agent_view_changed", { agentId: "missing-child", sessionId: "missing" }, ctx);
     expect(terminal.key()).toBe(true);
 
-    expect(notices).toEqual([{ message: prompts.statsUnavailable, type: "warning" }]);
+    expect(notices).toEqual([{ message: ompPrompts.statsUnavailable, type: "warning" }]);
     expect(editor.text).toBe("");
     fire("session_shutdown", {}, ctx);
   });

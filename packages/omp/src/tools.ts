@@ -1,7 +1,7 @@
 import type { ImageContent } from "@oh-my-pi/pi-ai";
 import type { AgentToolResult, ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
-import type { State } from "../core.ts";
+import type { State } from "@linon/core";
 import {
   decompress,
   searchContext,
@@ -9,8 +9,8 @@ import {
   type Change,
   type CompressResult,
   type HistoryEvent,
-} from "../core.ts";
-import { prompts } from "../prompts.ts";
+} from "@linon/core";
+import { prompts } from "@linon/core/prompts";
 import { imagesForEvents } from "./media.ts";
 
 export interface QuerySnapshot {

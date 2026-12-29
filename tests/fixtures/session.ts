@@ -10,7 +10,7 @@ import type {
   ToolResultMessage,
   UserMessage,
 } from "@oh-my-pi/pi-ai";
-import { prompts } from "../../src/prompts.ts";
+import { prompts } from "@linon/core/prompts";
 
 let stamp = 1_700_000_000_000;
 let sequence = 0;

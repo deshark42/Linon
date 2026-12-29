@@ -1,8 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import { Tokenizer } from "@oh-my-pi/pi-agent-core";
-import { renderSummary, type HistoryEvent, type SummaryNode } from "../src/core.ts";
-import { collectHistory, stepMarkerMessage, summaryMessage } from "../src/omp/history.ts";
-import { createRetentionMeter } from "../src/omp/retention.ts";
+import { renderSummary, type HistoryEvent, type SummaryNode } from "@linon/core";
+import { collectHistory, stepMarkerMessage, summaryMessage } from "../packages/omp/src/history.ts";
+import { createRetentionMeter } from "../packages/omp/src/retention.ts";
 import { scriptedModel } from "./fixtures/responses-server.ts";
 import {
   assistantEntry,

@@ -1,10 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent";
 import type { ToolCall, ToolResultMessage } from "@oh-my-pi/pi-ai";
-import { fileOperations } from "../src/omp/file-operations.ts";
-import { collectHistory } from "../src/omp/history.ts";
-import { prompts } from "../src/prompts.ts";
-import { defaultConfig } from "../src/view.ts";
+import { fileOperations } from "../packages/omp/src/file-operations.ts";
+import { collectHistory } from "../packages/omp/src/history.ts";
+import { prompts } from "@linon/core/prompts";
+import { defaultConfig } from "@linon/core/view";
 import {
   assistantEntry,
   chain,

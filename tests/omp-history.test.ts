@@ -7,9 +7,9 @@ import {
   type HistoryEvent,
   type Operation,
   type State,
-} from "../src/core.ts";
-import { history } from "../src/omp/history.ts";
-import { prompts } from "../src/prompts.ts";
+} from "@linon/core";
+import { history } from "../packages/omp/src/history.ts";
+import { prompts } from "@linon/core/prompts";
 import {
   assistantEntry,
   chain,

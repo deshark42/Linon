@@ -10,9 +10,9 @@ import {
   type Operation,
   type State,
   type SummaryNode,
-} from "../src/core.ts";
-import { history, project } from "../src/omp/history.ts";
-import { prompts } from "../src/prompts.ts";
+} from "@linon/core";
+import { history, project } from "../packages/omp/src/history.ts";
+import { prompts } from "@linon/core/prompts";
 import {
   assistantEntry,
   chain,

@@ -3,7 +3,7 @@ import type { ToolResultMessage } from '@oh-my-pi/pi-ai';
 import { splitMagicSections } from '@oh-my-pi/pi-coding-agent/edit/magic-sections';
 import { getEditInputPaths } from '@oh-my-pi/pi-coding-agent/tools/details/edit';
 import { patchInputDialect, patchInputPaths } from '@oh-my-pi/pi-utils/edit-input-paths';
-import { prompts } from '../prompts.ts';
+import { prompts } from '@linon/core/prompts';
 import type { HistorySnapshot } from './history.ts';
 import { isRecord } from './serialize.ts';
 

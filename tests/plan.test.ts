@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test';
-import type { State, SummaryNode } from '../src/core.ts';
-import { defaultVisibleSummaries, planCover } from '../src/plan.ts';
+import type { State, SummaryNode } from '@linon/core';
+import { defaultVisibleSummaries, planCover } from '@linon/core/plan';
 
 function leaf(index: number): SummaryNode {
   return { id: `n${index}`, start: index, end: index, level: 1, summary: `leaf ${index}` };

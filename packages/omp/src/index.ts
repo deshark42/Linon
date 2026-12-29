@@ -11,22 +11,23 @@ import {
   type CompressResult,
   type HistoryEvent,
   type State,
-} from "../core.ts";
-import type { RetentionMeter } from "../retention.ts";
-import { prompts } from "../prompts.ts";
-import { cleanupSessions, Store } from "../store.ts";
+} from "@linon/core";
+import type { RetentionMeter } from "@linon/core/retention";
+import { prompts } from "@linon/core/prompts";
 import {
   adjustmentThreshold,
   applyView,
   forceThreshold,
   prepareView,
   type ViewCheckpoint,
-} from "../view.ts";
+} from "@linon/core/view";
+import { cleanupSessions, Store } from "./store.ts";
 import { CONTEXT_TOOLS } from "./context-tools.ts";
 import { estimateContext } from "./estimate.ts";
 import { fileOperations } from "./file-operations.ts";
 import { collectHistory, history, project, type HistorySnapshot } from "./history.ts";
 import { ManualMeter } from "./meter.ts";
+import { ompPrompts } from "./prompts.ts";
 import { createRetentionMeter } from "./retention.ts";
 import { NativeCompactionPolicy, nativeCompactionCommand, readViewConfig } from "./settings.ts";
 import { registerStats } from "./stats.ts";
@@ -710,7 +711,7 @@ class ContextRuntime implements ToolHost {
    */
   rebuild(ctx: ExtensionContext): void {
     if (!ctx.isIdle()) {
-      ctx.ui?.notify?.(prompts.compactBusy, "warning");
+      ctx.ui?.notify?.(ompPrompts.compactBusy, "warning");
       return;
     }
     try {
@@ -754,11 +755,11 @@ class ContextRuntime implements ToolHost {
         this.lastGuidance(ctx),
       );
       this.saveView(view, events);
-      this.#meter.show(session, estimated, prompts.rebuilt(estimated, window));
+      this.#meter.show(session, estimated, ompPrompts.rebuilt(estimated, window));
     } catch (error) {
       const detail = error instanceof Error ? error.message : String(error);
       this.#pi.logger.error(`memory: context rebuild failed: ${detail}`);
-      ctx.ui?.notify?.(prompts.rebuildFailed(detail), "error");
+      ctx.ui?.notify?.(ompPrompts.rebuildFailed(detail), "error");
     }
   }
 
@@ -1049,7 +1050,7 @@ export default function memoryContextExtension(pi: ExtensionAPI): void {
     if (command === "compact" && event.text.trim() === "/compact") {
       runtime.rebuild(ctx);
     } else {
-      ctx.ui?.notify?.(prompts.blocked, "warning");
+      ctx.ui?.notify?.(ompPrompts.blocked, "warning");
     }
     return { handled: true };
   });

@@ -10,9 +10,11 @@ omp 保存的会话记录、界面显示的内容和模型收到的消息并不�
 
 [二叉摘要树](2026-12-22-binary-summary-tree.md)定义通用的节点和工具语义。[按 Step 压缩长会话](2026-12-25-step-based-context-compression.md)取代了按事件注入前缀和改写原生回复的规则。此处保留 omp 19.8.12 的来源判断、分支隔离、存储和原生压缩边界。自动管理覆盖[各 Agent 的独立会话](2026-12-26-agent-session-isolation.md)，手动命令和用量显示仅适用于终端 TUI 主会话。
 
+`packages/omp` 以 `omp-linon` 注册扩展。它负责把 omp 原生消息转换成核心可处理的记录，并在 `packages/omp/src/prompts.ts` 中维护终端命令反馈。[独立分发分支](../process/2026-12-29-omp-distribution.md)将共享核心与适配层打包，运行时由 omp 提供宿主模块。
+
 ### 关闭 omp 原生压缩
 
-适配层使用公开 Extension 钩子，避免让另一套摘要流程在插件之外改变历史。`src/omp/settings.ts` 在当前会话的 settings scope 覆盖以下开关，值均为 `false`，不改动磁盘配置。
+适配层使用公开 Extension 钩子，避免让另一套摘要流程在插件之外改变历史。`packages/omp/src/settings.ts` 在当前会话的 settings scope 覆盖以下开关，值均为 `false`，不改动磁盘配置。
 
 - `compaction.enabled`
 - `compaction.idleEnabled`
@@ -36,7 +38,7 @@ omp 19.8.12 的扩展接口能读取用量，不能直接设置状态栏和 `/co
 
 ### 用持久化记录判定来源
 
-`src/omp/history.ts` 按 `getBranch()` 读取当前路径，只使用最近一次 `reset_boundary` 之后仍能作为会话历史重放的记录。已有原生压缩记录的会话按当前模型可读取的压缩边界处理。`SessionEntry.id` 标识原始记录，`toolCallId` 把工具结果关联到对应的调用。一次同时使用两个工具的助手回复和两条结果共有三个原生记录 ID，只占一个 Step。
+`packages/omp/src/history.ts` 按 `getBranch()` 读取当前路径，只使用最近一次 `reset_boundary` 之后仍能作为会话历史重放的记录。已有原生压缩记录的会话按当前模型可读取的压缩边界处理。`SessionEntry.id` 标识原始记录，`toolCallId` 把工具结果关联到对应的调用。一次同时使用两个工具的助手回复和两条结果共有三个原生记录 ID，只占一个 Step。
 
 | omp 消息 | 在上下文中的归属 |
 |---|---|
@@ -60,7 +62,7 @@ omp 19.8.12 的扩展接口能读取用量，不能直接设置状态栏和 `/co
 
 同模型重放时，OpenAI Responses 和 Codex 可能优先读取 `providerPayload.items`。在助手正文中插入标记需要同时改写原生项，还可能改变此前的请求前缀。独立标记让保留的回复、工具参数、调用顺序和推理项可以原样重放。原始 `encrypted_content` 保持不变也不保证 Provider 会在重建后继续使用全部推理。
 
-`src/omp/serialize.ts` 从原生记录读取文本，`src/omp/media.ts` 只从本次解压返回的记录中取回已保存的图片。原始消息只在 omp session 中保存一份。超长文本按 `tools.artifactSpillThreshold` 由 omp 处理，转存成功后可通过 `local://<id>.log` 分段读取。
+`packages/omp/src/serialize.ts` 从原生记录读取文本，`packages/omp/src/media.ts` 只从本次解压返回的记录中取回已保存的图片。原始消息只在 omp session 中保存一份。超长文本按 `tools.artifactSpillThreshold` 由 omp 处理，转存成功后可通过 `local://<id>.log` 分段读取。
 
 ### 估算请求大小
 
@@ -84,7 +86,7 @@ omp 的公开接口没有提供下一次请求的精确输出上限。适配层�
 
 ### SQLite 与清理
 
-每个本地 session 的数据库放在对应的 artifacts 目录中，例如 `abc.jsonl` 对应 `abc/context.sqlite`。`src/store.ts` 使用固定的 `application_id` 确认归属，以 `user_version` 区分存储格式。存储内容包括原生记录映射、摘要操作和展示状态。模型已见的摘要与最新正文可以不同，恢复时需要同时区分这两者。
+每个本地 session 的数据库放在对应的 artifacts 目录中，例如 `abc.jsonl` 对应 `abc/context.sqlite`。`packages/omp/src/store.ts` 使用固定的 `application_id` 确认归属，以 `user_version` 区分存储格式。存储内容包括原生记录映射、摘要操作和展示状态。模型已见的摘要与最新正文可以不同，恢复时需要同时区分这两者。
 
 打开已有数据库时，先校验归属、版本和表结构。校验失败就停止写入，避免把损坏的摘要树当作空树继续编号。节点的[消息覆盖范围](2026-12-27-demand-driven-summary-tree.md#用户消息随其后的回应进入-l2)由层级和 Step 范围确定。
 

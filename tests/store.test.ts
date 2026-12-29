@@ -12,11 +12,11 @@ import {
 } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { restore, type Change, type HistoryEvent, type Operation, type SummaryNode } from "../src/core.ts";
-import type { RetentionMeter } from "../src/retention.ts";
-import { cleanupSessions, Store } from "../src/store.ts";
-import { prompts } from "../src/prompts.ts";
-import { applyView, defaultConfig, prepareView, type ViewCheckpoint } from "../src/view.ts";
+import { restore, type Change, type HistoryEvent, type Operation, type SummaryNode } from "@linon/core";
+import type { RetentionMeter } from "@linon/core/retention";
+import { cleanupSessions, Store } from "../packages/omp/src/store.ts";
+import { prompts } from "@linon/core/prompts";
+import { applyView, defaultConfig, prepareView, type ViewCheckpoint } from "@linon/core/view";
 
 const scratch = join(homedir(), "tmp", "memory", "behavior-tests");
 let root = "";

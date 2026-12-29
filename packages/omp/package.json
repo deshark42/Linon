@@ -1,0 +1,22 @@
+{
+  "name": "omp-linon",
+  "version": "0.1.0",
+  "private": true,
+  "license": "SEE LICENSE IN LICENSE",
+  "description": "Reversible context compression for omp",
+  "type": "module",
+  "main": "./src/index.ts",
+  "omp": {
+    "extensions": [
+      "./src/index.ts"
+    ]
+  },
+  "dependencies": {
+    "@linon/core": "workspace:*",
+    "@oh-my-pi/pi-agent-core": "19.8.12",
+    "@oh-my-pi/pi-ai": "19.8.12",
+    "@oh-my-pi/pi-catalog": "19.8.12",
+    "@oh-my-pi/pi-coding-agent": "19.8.12",
+    "@oh-my-pi/pi-utils": "19.8.12"
+  }
+}
