@@ -1,14 +1,16 @@
-# omp-context-tree
+# Linon
 
-omp-context-tree 帮助 Agent 在一段长会话中保留近期原文，逐层概括更早的交流。Agent 可以提前写好摘要，等到需要重建上下文时，插件再用摘要替换部分历史。这样可以继续复用已发送的请求前缀。Agent 随时可以取回原文，核对用户要求和当时的决策理由。
+Linon 帮助 Agent 在长会话中保留近期原文，逐层概括更早的交流。Agent 可以提前写好摘要，等到需要重建上下文时，插件再用摘要替换部分历史。这样可以继续复用已发送的请求前缀。Agent 随时可以取回原文，核对用户要求和当时的决策理由。
 
 设计依据见 [Step 与展示策略](.agents/notes/implemented/architecture/2026-12-25-step-based-context-compression.md)、[二叉摘要树](.agents/notes/implemented/architecture/2026-12-22-binary-summary-tree.md)、[额外原文预算](.agents/notes/implemented/architecture/2026-12-26-original-text-token-budget.md)、[原文选择算法](.agents/notes/implemented/architecture/2026-12-26-time-weighted-original-selection.md)和 [omp 上下文适配](.agents/notes/implemented/architecture/2026-12-24-omp-context-adapter.md)。
 
 ## 快速开始
 
-需要 Bun 1.4.4 或更新版本，以及 omp 19.8.12。在本仓库的 checkout 中先安装依赖：
+当前支持 [omp](https://github.com/can1357/oh-my-pi)。需要 Bun 1.4.4 或更新版本，以及 omp 19.8.12。先克隆仓库并安装依赖。
 
 ```sh
+git clone https://github.com/deshark42/Linon.git
+cd Linon
 bun install --frozen-lockfile
 ```
 
@@ -17,11 +19,11 @@ bun install --frozen-lockfile
 选择一种方式加载入口：
 
 ```sh
-omp -e ./src/omp/index.ts          # 仅本次命令
-omp plugin install <本仓库路径>     # 链接 checkout，之后启动的会话可用
+omp -e ./src/omp/index.ts  # 仅本次命令
+omp plugin install .       # 链接当前仓库，之后启动的会话可用
 ```
 
-`omp plugin install` 对本地路径按链接方式注册，不复制源码；改动 `src/` 后新会话直接生效。移除用 `omp plugin uninstall omp-context-tree`。
+`omp plugin install .` 会把当前目录链接到 omp，改动 `src/` 后新会话直接生效。Linon 在 omp 中的注册名是 `linon`，卸载时运行 `omp plugin uninstall linon`。
 
 支持的安装形态是上述 checkout 链接安装。本包为 `private`，不发布到 npm，也不支持 npm/git 打包安装：打包产物不会包含 devDependencies，编译版 omp 的 SDK 子路径回退将无法工作。
 
@@ -226,6 +228,10 @@ OMP_CONTEXT_EXTRA_ORIGINAL_TOKENS=4000 OMP_CONTEXT_RETENTION_HORIZON=150 omp -e 
 从分级提醒功能上线前的版本升级时，当前数据库中已有的摘要和修正记录仍可使用。旧的展示快照会被跳过，插件重新选择要展示的历史，重新计算提醒进度。首次请求的缓存命中率可能因此下降。
 
 插件只打开属于当前会话、格式受支持的数据库。版本不符或表结构损坏时，插件拒绝写入，保留原文件。数据库丢失后，插件不会从会话记录推断原有摘要和展示状态。
+
+## 许可证
+
+本项目采用 [MIT + No Capture License（MITNC-1.1）](LICENSE)。`NC` 代表 No Capture。许可允许符合条件的个人和组织商用、修改和分发，排除条款见第 2 节。
 
 ## Agent Notes
 
