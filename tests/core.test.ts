@@ -2498,16 +2498,16 @@ describe("independent failures and snapshots", () => {
 });
 
 describe("compressBatch summary budget", () => {
-  test("stores a summary at exactly the 256-token limit unchanged", () => {
+  test("stores a summary at exactly the 512-token limit unchanged", () => {
     const events = timeline(10);
     const ops: Operation[] = [];
-    const summary = summaryWithTokens(256);
+    const summary = summaryWithTokens(512);
     const { results, added, next } = run(ops, events, rid(5), [
       { callId: "exact", source: "s0-4", summary },
     ]);
     expect(nodeOf(results.get("exact")).summary).toBe(summary);
-    expect(measuredOf(results.get("exact"))).toEqual({ tokens: 256, exact: true });
-    expect(prompts.success("n0", 256, true)).toBe("Saved n0 (256/256 tokens).");
+    expect(measuredOf(results.get("exact"))).toEqual({ tokens: 512, exact: true });
+    expect(prompts.success("n0", 512, true)).toBe("Saved n0 (512/512 tokens).");
     expect(added).toHaveLength(1);
     expect(next.nodes.get("n0")?.summary).toBe(summary);
     expect(next.nextLeaf).toBe(1);
@@ -2526,7 +2526,7 @@ describe("compressBatch summary budget", () => {
     const measured = measuredOf(results.get("tiny"));
     expect(measured).toEqual({ tokens: expected, exact: true });
     expect(prompts.success("n0", measured.tokens, measured.exact)).toBe(
-      `Saved n0 (${expected}/256 tokens).`,
+      `Saved n0 (${expected}/512 tokens).`,
     );
     expect(next.nodes.get("n0")?.summary).toBe(summary);
   });
@@ -2543,7 +2543,7 @@ describe("compressBatch summary budget", () => {
     const measured = measuredOf(results.get("cjk"));
     expect(measured).toEqual({ tokens: expected, exact: true });
     expect(prompts.success("n0", measured.tokens, measured.exact)).toBe(
-      `Saved n0 (${expected}/256 tokens).`,
+      `Saved n0 (${expected}/512 tokens).`,
     );
     expect(next.nodes.get("n0")?.summary).toBe(summary);
   });
@@ -2563,21 +2563,21 @@ describe("compressBatch summary budget", () => {
       checker,
     );
     expect(measuredOf(results.get("bound"))).toEqual({ tokens: 200, exact: false });
-    expect(prompts.success("n0", 200, false)).toBe("Saved n0 (≤200/256 tokens).");
+    expect(prompts.success("n0", 200, false)).toBe("Saved n0 (≤200/512 tokens).");
     expect(added).toHaveLength(1);
   });
 
-  test("rejects 257-token and far-over-limit summaries with their actual count and excess", () => {
+  test("rejects 513-token and far-over-limit summaries with their actual count and excess", () => {
     const events = timeline(10);
     const ops: Operation[] = [];
-    const oneOver = summaryWithTokens(257);
+    const oneOver = summaryWithTokens(513);
     const farOver = summaryWithTokens(1000);
     const { results, added, next } = run(ops, events, rid(5), [
       { callId: "one-over", source: "s0-4", summary: oneOver },
       { callId: "far-over", source: "s0-4", summary: farOver },
     ]);
-    expect(errorOf(results.get("one-over"))).toContain("257/256 tokens");
-    expect(errorOf(results.get("far-over"))).toContain("1000/256 tokens");
+    expect(errorOf(results.get("one-over"))).toContain("513/512 tokens");
+    expect(errorOf(results.get("far-over"))).toContain("1000/512 tokens");
     expect(errorOf(results.get("one-over"))).not.toContain("1 token over");
     expect(added).toHaveLength(0);
     expect(next.nextLeaf).toBe(0);
@@ -2589,10 +2589,10 @@ describe("compressBatch summary budget", () => {
     const ops: Operation[] = [];
     const summary = "要約：日本語の内容";
     const { results, added, next } = run(ops, events, rid(5), [
-      { callId: "too-long", source: "s0-4", summary: summaryWithTokens(300) },
+      { callId: "too-long", source: "s0-4", summary: summaryWithTokens(513) },
       { callId: "valid", source: "s0-4", summary },
     ]);
-    expect(errorOf(results.get("too-long"))).toContain("300/256 tokens");
+    expect(errorOf(results.get("too-long"))).toContain("513/512 tokens");
     expect(nodeOf(results.get("valid")).id).toBe("n0");
     expect(createdIds(added)).toEqual(["n0"]);
     expect(next.nodes.get("n0")?.summary).toBe(summary);
@@ -2600,28 +2600,47 @@ describe("compressBatch summary budget", () => {
     expect(next.nextStep).toBe(5);
   });
 
-  test("keeps a merge pending when its summary is too long", () => {
+  test("keeps a merge pending when its summary is too long and accepts a 512-token retry", () => {
     const { events, ops } = seededLeaves(2);
     const { results, added, next } = run(ops, events, rid(15), [
-      { callId: "merge", source: ["n0", "n1"], summary: summaryWithTokens(257) },
+      { callId: "merge", source: ["n0", "n1"], summary: summaryWithTokens(513) },
     ]);
-    expect(errorOf(results.get("merge"))).toContain("257/256 tokens");
+    expect(errorOf(results.get("merge"))).toContain("513/512 tokens");
     expect(added).toHaveLength(0);
     expect(next.nodes.size).toBe(2);
     expect(pendingMerges(next)).toEqual([["n0", "n1", "n0-1"]]);
+
+    const exact = summaryWithTokens(512);
+    const retried = run(ops, events, rid(15), [
+      { callId: "retry", source: ["n0", "n1"], summary: exact },
+    ]);
+    expect(nodeOf(retried.results.get("retry")).id).toBe("n0-1");
+    expect(nodeOf(retried.results.get("retry")).summary).toBe(exact);
+    expect(measuredOf(retried.results.get("retry"))).toEqual({ tokens: 512, exact: true });
+    expect(retried.next.nodes.get("n0-1")?.summary).toBe(exact);
+    expect(pendingMerges(retried.next)).toEqual([]);
   });
 
-  test("does not replace the previous text when a revision summary is too long", () => {
+  test("does not replace the previous text when a revision summary is too long and accepts a 512-token retry", () => {
     const events = timeline(20);
     const ops: Operation[] = [];
     leaf(ops, "n0", 0, 4, rid(5), "zero");
     const { results, added, next } = run(ops, events, rid(10), [
-      { callId: "revise", source: "n0", summary: summaryWithTokens(257), revision: true },
+      { callId: "revise", source: "n0", summary: summaryWithTokens(513), revision: true },
     ]);
-    expect(errorOf(results.get("revise"))).toContain("257/256 tokens");
+    expect(errorOf(results.get("revise"))).toContain("513/512 tokens");
     expect(added).toHaveLength(0);
     expect(next.nodes.get("n0")?.summary).toBe("zero");
     expect(next.nextLeaf).toBe(1);
+
+    const exact = summaryWithTokens(512);
+    const retried = run(ops, events, rid(15), [
+      { callId: "retry", source: "n0", summary: exact, revision: true },
+    ]);
+    expect(nodeOf(retried.results.get("retry")).id).toBe("n0");
+    expect(nodeOf(retried.results.get("retry")).summary).toBe(exact);
+    expect(measuredOf(retried.results.get("retry"))).toEqual({ tokens: 512, exact: true });
+    expect(retried.next.nodes.get("n0")?.summary).toBe(exact);
   });
 
   test("restores and reads historical summaries that exceed the limit", () => {
@@ -2662,8 +2681,8 @@ describe("compressBatch summary budget", () => {
       checker,
     );
     expect(errorOf(results.get("conservative"))).toContain("conservative upper bound");
-    expect(errorOf(results.get("conservative"))).toContain("999/256 tokens");
-    expect(errorOf(results.get("conservative"))).not.toContain("743 tokens over");
+    expect(errorOf(results.get("conservative"))).toContain("999/512 tokens");
+    expect(errorOf(results.get("conservative"))).not.toContain("487 tokens over");
     expect(added).toHaveLength(0);
   });
 });

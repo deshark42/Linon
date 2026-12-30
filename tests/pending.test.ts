@@ -15,7 +15,7 @@ import {
   type RecordInput,
   type State,
 } from "@linon/core";
-import { prompts } from "@linon/core/prompts";
+import { prompts, summaryTokenLimit } from "@linon/core/prompts";
 
 type Call = { callId: string; source: unknown; summary: unknown; revision?: true };
 type Results = Map<string, Outcome>;
@@ -24,6 +24,12 @@ type Session = { events: HistoryEvent[]; ops: Change[]; state: State };
 const tokenizer = new Tokenizer();
 const body = (i: number): string => `content ${String(i).padStart(3, "0")}`;
 const rid = (i: number): string => `a${i}`;
+
+/** Exactly the shared limit; each " a" counts as one token. */
+const limitSummary = " a".repeat(summaryTokenLimit);
+
+/** One token past the shared limit; each " a" counts as one token. */
+const overLimitSummary = " a".repeat(summaryTokenLimit + 1);
 const range = (start: number, end: number): string => start === end
   ? `s${start}`
   : `s${start}-${end}`;
@@ -543,9 +549,9 @@ describe("pending revisions and deletions", () => {
 
   test("does not let an over-limit duplicate edit release the other edit", () => {
     const edits: Call[][] = [
-      [revise("bad", "s13-20", " a".repeat(257)), revise("good", "s13-20", "valid body")],
-      [revise("good", "s13-20", "valid body"), revise("bad", "s13-20", " a".repeat(257))],
-      [revise("bad", "s13-20", " a".repeat(257)), revise("drop", "s13-20", null)],
+      [revise("bad", "s13-20", overLimitSummary), revise("good", "s13-20", "valid body")],
+      [revise("good", "s13-20", "valid body"), revise("bad", "s13-20", overLimitSummary)],
+      [revise("bad", "s13-20", overLimitSummary), revise("drop", "s13-20", null)],
     ];
     for (const calls of edits) {
       const session = seeded();
@@ -602,14 +608,27 @@ describe("pending revisions and deletions", () => {
     expect(next.nodes.get("n2")).toMatchObject({ start: 13, end: 20, summary: "revised body" });
     expect(next.nodes.get("n3")).toMatchObject({ start: 21, end: 25, summary: "pending b" });
     expect(pendingRanges(next)).toEqual([]);
+
+    const accepted = run(seeded(), rid(40), [
+      note("fill", 6, 12, "fill body"),
+      revise("fix", "s13-20", limitSummary),
+    ]);
+    expect(pendingOf(accepted.results.get("fix"))).toBe("s13-20");
+    expect(tokensOf(accepted.results.get("fix"))).toBe(summaryTokenLimit);
+    expect(accepted.next.nodes.get("n2")).toMatchObject({
+      start: 13,
+      end: 20,
+      summary: limitSummary,
+    });
+    expect(pendingRanges(accepted.next)).toEqual([]);
   });
 
   test("rejects an over-limit pending revision without changing the body", () => {
     const session = seeded();
     const { results, next } = run(session, rid(40), [
-      revise("fix", "s13-20", " a".repeat(257)),
+      revise("fix", "s13-20", overLimitSummary),
     ]);
-    expect(errorOf(results.get("fix"))).toContain("257/256 tokens");
+    expect(errorOf(results.get("fix"))).toContain("513/512 tokens");
     expect(next.pending?.get(13)?.summary).toBe("pending a");
   });
 });
@@ -762,9 +781,9 @@ describe("pending persistence and interruption", () => {
     ];
     const session: Session = { events, ops, state: restore(events, ops) };
     const { results, added, next } = run(session, rid(50), [
-      revise("too-long", "n0", " a".repeat(257)),
+      revise("too-long", "n0", overLimitSummary),
     ]);
-    expect(errorOf(results.get("too-long"))).toContain("257/256 tokens");
+    expect(errorOf(results.get("too-long"))).toContain("513/512 tokens");
     expect(added).toHaveLength(0);
     expect(next.nextStep).toBe(13);
     expect(pendingRanges(next)).toEqual(["s13-20", "s21-25"]);

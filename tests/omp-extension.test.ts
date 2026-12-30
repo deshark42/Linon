@@ -1638,7 +1638,7 @@ describe("omp extension agent rebuilds", () => {
     "fails ctx_rebuild when another parallel tool fails",
     async () => {
       await withEnv({ OMP_CONTEXT_EXTRA_ORIGINAL_TOKENS: "0" }, async () => {
-        const longSummary = "overflow ".repeat(400).trim();
+        const longSummary = "overflow ".repeat(summaryTokenLimit + 1).trim();
         const { session, server } = await startHarness(
           [
             reply("ALPHA_RAW"),
@@ -3685,7 +3685,7 @@ describe("omp extension summary token limits", () => {
     "rejects overlong notes and revisions while keeping the saved summary",
     async () => {
       await withEnv({ OMP_CONTEXT_EXTRA_ORIGINAL_TOKENS: "0" }, async () => {
-        const longSummary = "overflow ".repeat(400).trim();
+        const longSummary = "overflow ".repeat(summaryTokenLimit + 1).trim();
         const retrySummary = " detail".repeat(summaryTokenLimit);
         const { session, server } = await startHarness(
           [
@@ -3706,7 +3706,7 @@ describe("omp extension summary token limits", () => {
         const tokenizer = new Tokenizer(scriptedModel(server.url));
         expect(tokenizer.countTokens(retrySummary, "strict")).toBe(summaryTokenLimit);
         const tokens = tokenizer.countTokens(longSummary, "strict");
-        expect(tokens).toBeGreaterThan(summaryTokenLimit);
+        expect(tokens).toBe(summaryTokenLimit + 1);
         const expected = prompts.errors.summaryTooLong(tokens, true);
 
         const failedNote = findResult(session, "ctx_note", (result) => result.isError === true);

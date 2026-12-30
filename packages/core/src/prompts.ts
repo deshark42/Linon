@@ -1,4 +1,4 @@
-export const summaryTokenLimit = 256;
+export const summaryTokenLimit = 512;
 
 export function tokenCount(tokens: number): string {
   return `${tokens.toLocaleString('en-US')} ${tokens === 1 ? 'token' : 'tokens'}`;
@@ -72,7 +72,7 @@ export const prompts = {
     'Use `"s0"` for a single step or `"s0-5"` for an inclusive range. A range cannot cross user messages. Split it into separate summaries at each user message boundary.',
     'To merge two summaries, pass their IDs in order, e.g. `["n0", "n1"]`.',
   ].join('\n\n'),
-  summary: `A concise, self-contained summary of at most ${summaryTokenLimit} tokens.`,
+  summary: `A concise, self-contained summary of at most ${summaryTokenLimit} tokens. Use only as much space as needed. A single sentence may be enough.`,
   reviseTarget: 'A saved summary ID like `"n1"` or `"n0-3"`, or the exact range of a pending summary like `"s13-20"`.',
   replacementSummary: `The complete replacement, at most ${summaryTokenLimit} tokens. Pass \`null\` to discard a pending summary.`,
   target: 'A single step `"s5"`, an inclusive range `"s5-9"`, the messages between s4 and s5 `"g5"`, or a summary `"n0"` or `"n0-1"`.',

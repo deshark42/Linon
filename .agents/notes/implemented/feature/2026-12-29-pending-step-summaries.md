@@ -14,7 +14,7 @@ Agent 在一条回复里并行提交四份 `ctx_note`。第二份超出长度上
 
 ### 从暂存到提交
 
-1. `ctx_note` 只接受本次回复前已完成的连续 Step，范围不能跨越真实用户消息，不能与正式叶子重叠。正文遵守[每份 256 tokens 的写入上限](../architecture/2026-12-26-summary-token-limit.md)。范围或正文不合法时直接失败。
+1. `ctx_note` 只接受本次回复前已完成的连续 Step，范围不能跨越真实用户消息，不能与正式叶子重叠。正文遵守[每份 512 tokens 的写入上限](../architecture/2026-12-26-summary-token-limit.md)。范围或正文不合法时直接失败。
 2. 同一批先按 Step 顺序处理能接上的范围，保留现有的乱序提交能力。整批处理后仍有缺口，合法的后续范围可以暂存。单独一次调用主动跳过前面的 Step 也可以暂存。暂存区内的范围始终互不重叠。
 3. 每次正式写入叶子后，从最早未覆盖的 Step 继续查找。若有恰好从这里开始的暂存摘要，按原范围和最新正文自动提交，直到遇到下一个缺口。每份成功写入后才移出暂存区。写入失败时保留该份及后续暂存摘要，已成功的叶子不回滚。
 4. 只暂存叶子。合并调用仍可等待同批依赖，批次结束时依赖不满足就返回失败。父摘要依赖实际的节点 ID，不能把对未来编号的猜测带到另一条回复。合并资格仍遵循[按需建树](../architecture/2026-12-27-demand-driven-summary-tree.md)。
@@ -58,10 +58,10 @@ Step 范围必须精确匹配一份现存的暂存摘要。范围不匹配、目
 
 | 同一条回复中的范围 | 各自回执 |
 |---|---|
-| `s0-5` | `Saved n0 (120/256 tokens).` |
-| `s6-12` | `Summary too long (270/256 tokens). Please try shortening or splitting the summary.` |
-| `s13-20` | `Pending s13-20 (160/256 tokens).` |
-| `s21-25` | `Pending s21-25 (180/256 tokens).` |
+| `s0-5` | `Saved n0 (120/512 tokens).` |
+| `s6-12` | `Summary too long (513/512 tokens). Please try shortening or splitting the summary.` |
+| `s13-20` | `Pending s13-20 (160/512 tokens).` |
+| `s21-25` | `Pending s21-25 (180/512 tokens).` |
 
 上例中，`s21-25` 的回执还会提示补齐 `s6-12`。`ctx_status` 和自动提醒按起始 Step 从小到大列出暂存范围，暂存区为空时省略这个区块。
 
@@ -77,7 +77,7 @@ s21-25
 Agent 随后只提交 `s6-12`，得到以下回执。
 
 ```text
-Saved n1 (185/256 tokens).
+Saved n1 (185/512 tokens).
 
 Automatically saved:
 n2: s13-20
