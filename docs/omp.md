@@ -18,15 +18,6 @@ omp plugin install omp-linon@0.1.2
 
 重启 omp 后，直接开始对话即可。想确认插件已加载，可以在主会话里完整输入 `/ctx-stats` 并按 Enter。这个命令不会出现在自动补全列表中。
 
-### 从 #omp 分支迁移
-
-从 0.1.2 起，Linon 改用 npm 分发，`#omp` 分支不再更新，请不要再从该分支安装。如果你此前从该分支安装过，先卸载旧插件，再安装 npm 版本，然后重启 omp。
-
-```sh
-omp plugin uninstall omp-linon
-omp plugin install omp-linon
-```
-
 ## 日常使用
 
 Linon 自动管理上下文。你可以照常向 Agent 提出要求，例如“继续之前的方案，但先找出我当时对交付日期的原话”。Agent 可以按需找回原文，你无需记住摘要编号。
