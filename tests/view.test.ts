@@ -1203,21 +1203,20 @@ describe('prepareView', () => {
     expect(noticeSteps(resumed.view)).toEqual([11]);
   });
 
-  test('reminds every 40 completed steps', () => {
+  test('reminds every 25 completed steps without a new leaf summary', () => {
     const { view: initial } = run([], timeline(0), undefined);
-    const at39 = run([], timeline(39, { 38: 1_000 }), initial, { now: 1_000 });
-    expect(reminderSteps(at39.view)).toEqual([]);
-    const at40 = run([], timeline(40, { 39: 1_000 }), initial, { now: 2_000 });
-    expect(reminderSteps(at40.view)).toEqual([39]);
-    expect(reminderTexts(at40.view)[0]).toContain(prompts.hint);
-    expect(reminderTexts(at40.view)[0]).not.toContain('will rebuild automatically');
-    expect(reminderTexts(at40.view)[0]!.startsWith('<context-reminder>\n')).toBe(true);
-    expect(reminderTexts(at40.view)[0]!.endsWith(`\n\n${prompts.hint}\n</context-reminder>`)).toBe(
-      true,
-    );
-    expect(at40.view.reminders[0]!.atGapEnd).toBeUndefined();
-    const at80 = run([], timeline(80, { 79: 1_000 }), at40.view, { now: 3_000 });
-    expect(reminderSteps(at80.view)).toEqual([39, 79]);
+    const at24 = run([], timeline(24, { 23: 1_000 }), initial, { now: 1_000 });
+    expect(reminderSteps(at24.view)).toEqual([]);
+    const at25 = run([], timeline(25, { 24: 1_000 }), at24.view, { now: 2_000 });
+    expect(reminderSteps(at25.view)).toEqual([24]);
+    const text = reminderTexts(at25.view)[0]!;
+    expect(text).toContain(prompts.hint);
+    expect(text).not.toContain('`ctx_rebuild`');
+    expect(text.startsWith('<context-reminder>\n')).toBe(true);
+    expect(text.endsWith(`\n\n${prompts.hint}\n</context-reminder>`)).toBe(true);
+    expect(at25.view.reminders[0]!.atGapEnd).toBeUndefined();
+    const at50 = run([], timeline(50, { 49: 1_000 }), at25.view, { now: 3_000 });
+    expect(reminderSteps(at50.view)).toEqual([24, 49]);
   });
 
   test('includes pending leaf merges in a periodic reminder', () => {
@@ -1239,9 +1238,9 @@ describe('prepareView', () => {
     expect(text.split(leafTwo)).toHaveLength(2);
     expect(text).not.toContain('n0-1');
     expect(text).not.toContain('n2-3');
-    expect(text).not.toContain('ctx_note');
+    expect(text).toContain('`ctx_note`');
     expect(text).not.toContain('→');
-    expect(text).toContain(prompts.hint);
+    expect(text).toContain(`${prompts.hint}\n${prompts.mergeHint}`);
   });
 
   test('includes the higher merge in a staged reminder', () => {
@@ -1292,7 +1291,8 @@ describe('prepareView', () => {
     expect(text.split(higher)).toHaveLength(2);
     expect(text).not.toContain('n0-3');
     expect(text).not.toContain(prompts.pendingSummariesLabel);
-    expect(text).not.toContain('ctx_note');
+    expect(text).toContain('`ctx_note`');
+    expect(text).toContain('`ctx_rebuild`');
     expect(text).not.toContain('→');
     expect(text).toContain(prompts.rebuildHint(1, 115_200));
     expect(text).toContain(`Context: 96,000 tokens`);
@@ -1343,10 +1343,10 @@ describe('prepareView', () => {
     const leaf = leafOp('n0', 0, 18, 'r19');
     const created = run([leaf], timeline(20, { 19: 1_000 }), initial, { now: 1_000 });
     expect(created.view.reminderAnchor).toBe(20);
-    const at59 = run([leaf], timeline(59, { 58: 1_000 }), created.view, { now: 2_000 });
-    expect(reminderSteps(at59.view)).toEqual([]);
-    const at60 = run([leaf], timeline(60, { 59: 1_000 }), created.view, { now: 3_000 });
-    expect(reminderSteps(at60.view)).toEqual([59]);
+    const at44 = run([leaf], timeline(44, { 43: 1_000 }), created.view, { now: 2_000 });
+    expect(reminderSteps(at44.view)).toEqual([]);
+    const at45 = run([leaf], timeline(45, { 44: 1_000 }), at44.view, { now: 3_000 });
+    expect(reminderSteps(at45.view)).toEqual([44]);
   });
 
   test('does not restart the periodic count after a parent merge', () => {
@@ -1358,8 +1358,8 @@ describe('prepareView', () => {
     const ops = [left, right, mergeOp('n0-1', left.node, right.node, 'r30')];
     const merged = run(ops, timeline(31, { 30: 1_000 }), created.view, { now: 2_000 });
     expect(merged.view.reminderAnchor).toBe(20);
-    const at60 = run(ops, timeline(60, { 59: 1_000 }), merged.view, { now: 3_000 });
-    expect(reminderSteps(at60.view)).toEqual([59]);
+    const at45 = run(ops, timeline(45, { 44: 1_000 }), merged.view, { now: 3_000 });
+    expect(reminderSteps(at45.view)).toEqual([44]);
   });
 
   test('does not restart the periodic count after a pending write', () => {
@@ -1368,9 +1368,9 @@ describe('prepareView', () => {
     const staged = runChanges(ops, timeline(20, { 19: 1_000 }), initial, { now: 1_000 });
     expect(staged.view.reminderAnchor).toBe(0);
     expect(reminderSteps(staged.view)).toEqual([]);
-    const due = runChanges(ops, timeline(40, { 39: 1_000 }), staged.view, { now: 2_000 });
-    expect(due.view.reminderAnchor).toBe(40);
-    expect(reminderSteps(due.view)).toEqual([39]);
+    const due = runChanges(ops, timeline(25, { 24: 1_000 }), staged.view, { now: 2_000 });
+    expect(due.view.reminderAnchor).toBe(25);
+    expect(reminderSteps(due.view)).toEqual([24]);
   });
 
   test('keeps the periodic count when only a stage reminder fires', () => {
@@ -1382,25 +1382,25 @@ describe('prepareView', () => {
     expect(staged.view.stage).toBe(1);
     expect(staged.view.reminderAnchor).toBe(0);
     expect(reminderSteps(staged.view)).toEqual([10]);
-    const due = run([], timeline(40, { 39: 1_000 }), staged.view, { now: 3_000 });
-    expect(reminderSteps(due.view)).toEqual([10, 39]);
+    const due = run([], timeline(25, { 24: 1_000 }), staged.view, { now: 3_000 });
+    expect(reminderSteps(due.view)).toEqual([10, 24]);
   });
 
   test('emits only the staged reminder when a periodic reminder is due at the same time', () => {
     const { view: initial } = run([], timeline(0), undefined);
-    const due = run([], timeline(40, { 39: 1_000 }), initial, {
+    const due = run([], timeline(25, { 24: 1_000 }), initial, {
       now: 1_000,
       estimatedTokens: 96_000,
     });
     expect(due.view.stage).toBe(1);
-    expect(due.view.reminderAnchor).toBe(40);
-    expect(reminderSteps(due.view)).toEqual([39]);
+    expect(due.view.reminderAnchor).toBe(25);
+    expect(reminderSteps(due.view)).toEqual([24]);
     expect(reminderTexts(due.view)).toHaveLength(1);
     expect(reminderTexts(due.view)[0]).toContain(prompts.rebuildHint(1, 115_200));
-    const next = run([], timeline(41, { 40: 1_000 }), due.view, { now: 2_000 });
-    expect(reminderSteps(next.view)).toEqual([39]);
-    const later = run([], timeline(80, { 79: 1_000 }), next.view, { now: 3_000 });
-    expect(reminderSteps(later.view)).toEqual([39, 79]);
+    const next = run([], timeline(26, { 25: 1_000 }), due.view, { now: 2_000 });
+    expect(reminderSteps(next.view)).toEqual([24]);
+    const later = run([], timeline(50, { 49: 1_000 }), next.view, { now: 3_000 });
+    expect(reminderSteps(later.view)).toEqual([24, 49]);
   });
 
   test('applies the new model threshold when judging post-switch usage', () => {
@@ -1577,7 +1577,7 @@ describe('prepareView manual rebuild', () => {
       expect.stringContaining('<context-reminder>'),
     ]);
     expect(manual.view.reminders[1]!.text).toContain(prompts.hint);
-    expect(manual.view.reminders[1]!.text).not.toContain('will rebuild automatically');
+    expect(manual.view.reminders[1]!.text).not.toContain('`ctx_rebuild`');
     expect(noticeSteps(manual.view)).toEqual([69]);
     expect(reminderSteps(manual.view)).toEqual([69]);
     expect(manual.view.reminderAnchor).toBe(70);

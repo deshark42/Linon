@@ -26,7 +26,7 @@ export const defaultConfig: ViewConfig = {
   extraOriginalTokens: 8_000,
   retentionHorizon: 100,
   visibleSummaries: defaultVisibleSummaries,
-  reminderSteps: 40,
+  reminderSteps: 25,
   thresholdRatio: 0.75,
   thresholdTokens: 128_000,
   fileOperations: 32,

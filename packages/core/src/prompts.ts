@@ -8,18 +8,28 @@ function summaryUsage(tokens: number, exact: boolean): string {
   return `${exact ? '' : '≤'}${tokens}/${summaryTokenLimit} tokens`;
 }
 
+const rebuildAtNextPause = 'Call `ctx_rebuild` at the next natural pause in the conversation.';
+
+function rebuildDeadline(forceThreshold: number): string {
+  return `You must rebuild before context usage reaches ${tokenCount(Math.ceil(forceThreshold))}.`;
+}
+
 export const prompts = {
   system: (threshold: number, forceThreshold: number): string => [
     '# Context Management',
+    'You are responsible for managing your own context throughout the conversation. Do so proactively and without interrupting the natural flow of the conversation.',
     'A step consists of one assistant message and the results of any tools it calls. The harness marks the end of each step with a tag like `<step-end id="s0" />`.',
-    'Use `ctx_note` to summarize related steps together. The harness saves summaries in order from `s0`, holding later ones until you fill any gaps. When context is rebuilt, each saved summary may replace the steps it covers. Write it so that you can pick up the conversation where you left off.',
+    'Use `ctx_note` regularly to summarize related steps together. Choose natural boundaries in the conversation. Do not wait until your context is nearly full to start summarizing.',
+    'The harness saves summaries in order from `s0`, holding later ones until you fill any gaps. Adjacent summaries can be merged into higher-level summaries. Resolve pending merges as they become available.',
+    'When context is rebuilt, each summary may replace everything it covers. Preserve the details, nuances and connections you are likely to need later. Write each summary so that you can continue the conversation naturally without having to retrieve the original messages.',
+    'Saving summaries alone does not free up context. Use `ctx_rebuild` to apply them. Unsummarized steps remain in full after a rebuild.',
     Math.ceil(threshold) < Math.ceil(forceThreshold)
-      ? `At ${tokenCount(Math.ceil(threshold))}, the harness will remind you to rebuild your context. Choose a natural pause in the conversation to call \`ctx_rebuild\`. The harness will issue up to three more reminders before automatically rebuilding at ${tokenCount(Math.ceil(forceThreshold))}.`
-      : `The harness rebuilds automatically at ${tokenCount(Math.ceil(forceThreshold))}.`,
+      ? `At ${tokenCount(Math.ceil(threshold))}, the harness will remind you to rebuild your context. ${rebuildAtNextPause} ${rebuildDeadline(forceThreshold)}`
+      : rebuildDeadline(forceThreshold),
   ].join('\n\n'),
   rebuildNotice: (fileOperations?: string): string => [
     '<context-rebuilt>',
-    'The harness has rebuilt your context. Some earlier steps may now appear as summaries.',
+    'Your context has been rebuilt. Some earlier steps may now appear as summaries.',
     ...(fileOperations ? [
       '',
       '<file-working-set>',
@@ -42,10 +52,15 @@ export const prompts = {
   },
   note: [
     'Summarize what you said, did and learned during the specified steps. Include relevant harness messages within the range.',
-    'When merging step summaries, include the user and harness messages preceding each group of steps. After a context rebuild, a higher-level summary may replace everything it covers, including user messages.',
+    'Preserve information that may matter later, even if it is not immediately relevant. A good summary lets you continue the conversation without revisiting the original messages.',
+    'When merging summaries, include the user and harness messages preceding each group of steps. A higher-level summary may replace everything it covers, including user messages.',
   ].join('\n\n'),
   revise: 'Replace a summary or discard a pending one. After correcting a saved summary, check its ancestors and revise them if necessary.',
-  zoom: 'Read earlier messages or expand a summary by one level. A step summary returns the original steps. A merged summary returns its two child summaries and any messages it covers directly.',
+  zoom: [
+    'Retrieve original messages or expand a summary by one level when essential details are missing from your current context.',
+    'A step summary returns the original steps. A merged summary returns its two child summaries and any messages it covers directly.',
+    'Original steps may consume substantial context. Retrieve only the specific details you need.',
+  ].join('\n\n'),
   search: 'Search messages and lower-level summaries hidden by the summaries in your current context. Returns excerpts, newest first, with their sources and IDs for `ctx_zoom`.',
   searchHit: (id: string, source: string, excerpt: string): string => `${id} [${source}]: ${excerpt}`,
   status: 'Check context usage, the next unsummarized step, pending summaries and upcoming merges.',
@@ -53,8 +68,11 @@ export const prompts = {
   rebuildRequested: 'Done.',
   rebuildRetry: 'The harness could not rebuild context. You can retry with `ctx_rebuild`.',
   projectionFailed: 'The harness could not apply the saved context view to this request. Check the visible history before continuing.',
-  source: 'Use `"s0"` for a single step or `"s0-5"` for an inclusive range containing no user messages. To merge summaries, pass the two IDs in the order shown, e.g. `["n0", "n1"]`.',
-  summary: `One sentence or paragraph, at most ${summaryTokenLimit} tokens.`,
+  source: [
+    'Use `"s0"` for a single step or `"s0-5"` for an inclusive range. A range cannot cross user messages. Split it into separate summaries at each user message boundary.',
+    'To merge two summaries, pass their IDs in order, e.g. `["n0", "n1"]`.',
+  ].join('\n\n'),
+  summary: `A concise, self-contained summary of at most ${summaryTokenLimit} tokens.`,
   reviseTarget: 'A saved summary ID like `"n1"` or `"n0-3"`, or the exact range of a pending summary like `"s13-20"`.',
   replacementSummary: `The complete replacement, at most ${summaryTokenLimit} tokens. Pass \`null\` to discard a pending summary.`,
   target: 'A single step `"s5"`, an inclusive range `"s5-9"`, the messages between s4 and s5 `"g5"`, or a summary `"n0"` or `"n0-1"`.',
@@ -87,14 +105,15 @@ export const prompts = {
   ancestorsLabel: 'Ancestors:',
   ancestor: (id: string, summary: string): string => `${id}: ${summary}`,
   merge: (left: string, right: string): string => `${left}, ${right}`,
-  hint: 'Consider summarizing completed steps at a natural pause.',
+  hint: 'Use `ctx_note` now to summarize completed steps. Group related steps together and preserve what you are likely to need later in the conversation.',
+  mergeHint: 'Resolve the pending merges above.',
   rebuildHint: (stage: number, forceThreshold: number): string => {
-    const limit = `The harness will rebuild automatically at ${tokenCount(Math.ceil(forceThreshold))}.`;
+    const limit = rebuildDeadline(forceThreshold);
     switch (stage) {
-      case 1: return `Consider \`ctx_rebuild\` at a natural pause. ${limit}`;
-      case 2: return `Prepare to call \`ctx_rebuild\` soon. ${limit}`;
-      case 3: return `Call \`ctx_rebuild\` before starting more work. ${limit}`;
-      default: return `Final reminder. ${limit} Save essential details and call \`ctx_rebuild\` now.`;
+      case 1: return `Use \`ctx_note\` to catch up on unsummarized steps and resolve pending merges. ${rebuildAtNextPause}\n\n${limit}`;
+      case 2: return `Prepare to rebuild your context soon. Summarize any remaining steps with \`ctx_note\`, resolve pending merges and call \`ctx_rebuild\`.\n\n${limit}`;
+      case 3: return `Prioritize context management now. Summarize outstanding steps with \`ctx_note\` and call \`ctx_rebuild\` before continuing the conversation.\n\n${limit}`;
+      default: return `Final reminder. Save essential context with \`ctx_note\` and call \`ctx_rebuild\` immediately.\n\n${limit} Unsummarized steps will remain in full.`;
     }
   },
   noResults: 'No matches on this page of hidden history.',

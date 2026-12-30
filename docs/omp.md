@@ -46,13 +46,13 @@ Cache hit rate  87.50%
 
 ## 什么时候自动重建
 
-一次 Agent 回复及其全部工具调用和结果算一步（Step）。默认每完成 **40 步**，Linon 提醒 Agent 整理摘要。写好摘要后，当前对话仍保留原文，直到重建时才决定替换哪些内容。Agent 也可以随时主动重建，例如在一项调查结束后。
+一次 Agent 回复及其全部工具调用和结果算一步（Step）。默认连续完成 **25 步**仍未提交新的叶子摘要时，Linon 会提醒 Agent 整理摘要。写好摘要后，当前对话仍保留原文，直到重建时才决定替换哪些内容。Agent 也可以随时主动重建，例如在一项调查结束后。
 
 Linon 根据模型窗口扣除输出预留量后的可用输入预算，决定何时提醒和强制重建。
 
 | 时机 | 默认触发点 |
 |---|---|
-| 首次提醒 Agent 考虑重建 | 可用输入预算的 75% 与 128,000 tokens 中较小的值 |
+| 首次提醒 Agent 在下一个自然停顿处重建 | 可用输入预算的 75% 与 128,000 tokens 中较小的值 |
 | 强制使用已有摘要重建 | 可用输入预算的 90% 与 192,000 tokens 中较小的值 |
 
 例如，可用输入预算为 256,000 tokens 时，Linon 依次在 128,000、160,000、176,000、184,000 tokens 提醒，在 192,000 tokens 强制重建。切换模型或两次对话请求间隔超过 72 小时，也会在下一次请求前重建。
@@ -84,7 +84,7 @@ OMP_CONTEXT_EXTRA_ORIGINAL_TOKENS=4000 OMP_CONTEXT_RETENTION_HORIZON=150 omp
 | `OMP_CONTEXT_RETENTION_HORIZON` | `100` | 原文保留权重降至零的步数，取正整数。暂停会话不增加步数 |
 | `OMP_CONTEXT_VISIBLE_SUMMARIES` | `96` | 重建时可见摘要的目标数量，暂时无法合并时可以超过 |
 | `OMP_CONTEXT_FILE_OPERATIONS` | `32` | 重建后列出的文件读写次数，取正整数。记录计入上下文用量，不扣额外原文预算 |
-| `OMP_CONTEXT_REMINDER_STEPS` | `40` | 两次日常摘要提醒之间的步数，与原文预算独立 |
+| `OMP_CONTEXT_REMINDER_STEPS` | `25` | 两次日常摘要提醒之间的步数，与原文预算独立 |
 | `OMP_CONTEXT_THRESHOLD_RATIO` | `0.75` | 首次重建提醒占可用输入预算的比例，大于 0 且不超过 1 |
 | `OMP_CONTEXT_THRESHOLD_TOKENS` | `128000` | 首次重建提醒的绝对上限，单位为 tokens |
 

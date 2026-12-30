@@ -2290,6 +2290,10 @@ describe("renderSummary and status", () => {
     expect(output.split(preview)).toHaveLength(2);
     expect(output).not.toContain("\n\n\n");
     expect(output).not.toContain("n2-3");
+
+    const periodic = status(state, "periodic");
+    expect(periodic).toContain(preview);
+    expect(periodic).not.toContain(prompts.mergeHint);
   });
 
   test("reports a higher merge when the visible budget needs it and omits it from the preview", () => {

@@ -344,11 +344,8 @@ function systemPayload(server: ScriptedResponsesServer, index: number): string {
 
 function thresholdValues(payload: string): string[] {
   const threshold = /At ([\d,]+) tokens?, the harness will remind you/.exec(payload);
-  const force =
-    /(?:The harness rebuilds automatically at|automatically rebuilding at) ([\d,]+) tokens?\./.exec(
-      payload,
-    );
-  return [threshold?.[1], force?.[1]].filter((value): value is string => value !== undefined);
+  const deadline = /before context usage reaches ([\d,]+) tokens?\./.exec(payload);
+  return [threshold?.[1], deadline?.[1]].filter((value): value is string => value !== undefined);
 }
 
 function reminderTexts(server: ScriptedResponsesServer, index: number): string[] {
@@ -1687,6 +1684,10 @@ describe("omp extension agent rebuilds", () => {
         third.map((entry) => entry.text),
       );
       expect(fourth[3]!.text).toContain(prompts.rebuildHint(4, 192_000));
+      for (const text of [systemPayload(server, 4), ...fourth.map((entry) => entry.text)]) {
+        expect(text).toContain("`ctx_rebuild`");
+        expect(text).not.toMatch(/automatically rebuild|rebuild\w* (?:your context )?automatically/i);
+      }
       const fourthTokens = reminderTokens(fourth[3]!.text);
       expect(fourthTokens).toBeGreaterThanOrEqual(184_000);
       expect(fourthTokens).toBeLessThan(192_000);
@@ -2506,6 +2507,7 @@ describe("omp extension subagents", () => {
         async () => {
           const parent = await startHarness([reply("PARENT_BASELINE")]);
           await parent.session.prompt("parent baseline");
+          const noticeText = prompts.rebuildNotice().split("\n")[1]!;
           const child = await startHarness(
             [
               {
@@ -2523,7 +2525,7 @@ describe("omp extension subagents", () => {
                 { name: "ctx_zoom", arguments: { target: "s0" } },
                 {
                   name: "ctx_search",
-                  arguments: { keyword: "<context-rebuilt>\nThe harness has rebuilt your context." },
+                  arguments: { keyword: `<context-rebuilt>\n${noticeText}` },
                 },
               ),
               reply("CHILD_RECOVERED"),
@@ -2569,7 +2571,7 @@ describe("omp extension subagents", () => {
           const zoom = findResult(child.session, "ctx_zoom");
           expect(zoom.isError).not.toBe(true);
           expect(messageText(zoom)).toContain("CHILD_ORIGINAL_MARK");
-          expect(messageText(zoom)).not.toContain("The harness has rebuilt your context.");
+          expect(messageText(zoom)).not.toContain(noticeText);
           expect(serializedBody(child.server, 4)).toContain("CHILD_ORIGINAL_MARK");
           expect(serializedBody(child.server, 4)).not.toContain("CHILD_SECOND_MARK");
 
@@ -2577,10 +2579,10 @@ describe("omp extension subagents", () => {
           expect(rebuiltSearch.isError).not.toBe(true);
           expect(messageText(rebuiltSearch)).toBe(prompts.noResults);
           for (const result of toolResults(child.session)) {
-            expect(messageText(result)).not.toContain("The harness has rebuilt your context.");
+            expect(messageText(result)).not.toContain(noticeText);
           }
           const rawMessages = child.session.messages.map(messageText).join("\n");
-          expect(rawMessages).not.toContain("The harness has rebuilt your context.");
+          expect(rawMessages).not.toContain(noticeText);
         },
       );
     },

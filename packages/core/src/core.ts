@@ -1202,7 +1202,7 @@ export function status(state: State, reminder?: StatusReminder): string {
   if (reminder === undefined) return lines.join('\n');
   const hint =
     reminder === 'periodic'
-      ? prompts.hint
+      ? prompts.hint + (pending.length > 0 ? `\n${prompts.mergeHint}` : '')
       : prompts.rebuildHint(reminder.stage, reminder.forceThreshold);
   return `${REMINDER_OPEN}\n${lines.join('\n')}\n\n${hint}\n${REMINDER_CLOSE}`;
 }
