@@ -26,7 +26,7 @@ packages/
 .agents/         Agent Notes 契约、笔记树与技能
 .github/         GitHub Actions 工作流
 docs/            开发与维护指南、上下文工具参考
-scripts/         插件构建、发布和 Agent Notes 检查脚本
+scripts/         插件构建、分发检查和 Agent Notes 检查脚本
 tests/           bun:test 单元与集成测试
 package.json     工作区声明和仓库级命令
 tsconfig.json    工作区、测试和构建脚本的严格类型检查配置
@@ -77,14 +77,50 @@ npm run verify
 
 ## 构建和发布
 
-在仓库根目录运行以下命令，生成 `dist/omp/` 并用独立的 omp 配置验证六个上下文工具能否加载。
+发布工作流使用 Bun 1.4.4 和 Node.js 24（npm 11.5.1 或更高版本）。在仓库根目录运行以下命令，生成 `dist/omp/`，用独立的 omp 配置验证六个上下文工具能否加载，并生成待发布的 tarball。
 
 ```sh
+bun install --frozen-lockfile
+bun run typecheck
 bun run build:omp
 bash scripts/check-omp.sh
 ```
 
-[`master` 上的发布工作流](../.github/workflows/publish-omp.yml)在检查通过后才更新 `omp` 分支。该分支只存放 `package.json`、`LICENSE` 和 `dist/index.js`。修改源码请在 `master` 上进行。分支用途和依赖边界见[分发决策](../.agents/notes/implemented/process/2026-12-29-omp-distribution.md)。
+`dist/omp/` 只包含 `package.json`、从仓库根目录复制的 `README.md`、`LICENSE` 和 `dist/index.js`。`check-omp.sh` 通过后，`dist/omp-linon.tgz` 就是工作流上传并发布的唯一文件。发布前可以在本地检查 tarball 内容：
+
+```sh
+npm publish ./dist/omp-linon.tgz --dry-run --access public --ignore-scripts --registry=https://registry.npmjs.org
+```
+
+### 标签与工作流
+
+[`publish-omp.yml`](../.github/workflows/publish-omp.yml) 只在推送稳定的 `vX.Y.Z` 标签时运行，不使用分支触发，也不再更新 `omp` 分支。标签必须与 `packages/omp/package.json` 的 `version` 完全一致：版本为 `0.1.2` 时只能推送 `v0.1.2`。
+
+工作流在 GitHub 托管的 Ubuntu 运行器上分构建和发布两个任务。构建任务不申请 OIDC 权限，只把通过检查的 `dist/omp-linon.tgz` 交给发布任务。发布任务通过 GitHub Actions OIDC（`id-token: write`）和 npm trusted publisher 直接运行：
+
+```sh
+npm publish ./dist/omp-linon.tgz --access public --ignore-scripts --registry=https://registry.npmjs.org
+```
+
+包发布到 `registry.npmjs.org`，provenance 在工作流发布时由 OIDC 自动生成。工作流不配置 environment，也不读取 npm secret。
+
+### 首次手动发布
+
+npm 要求包已经存在才能配置 trusted publisher。本项目选择先手动发布 `0.1.2`；npm 也提供 staging 发布流程，但这里不使用 staging。
+
+1. 在本地按上面的命令构建、检查并确认 `dist/omp-linon.tgz`。
+2. 在已登录 npm 账户的终端中手动发布该 tarball：
+
+   ```sh
+   npm publish ./dist/omp-linon.tgz --access public --ignore-scripts --registry=https://registry.npmjs.org
+   ```
+
+3. 在 npm 的 trusted publisher 设置中选择 GitHub Actions，仓库填写 `deshark42/Linon`，工作流文件名填写 `publish-omp.yml`，environment 留空。
+4. 在允许的操作中显式勾选 `npm publish`，不能只允许 stage publish。
+
+首次手动发布后不要为同一版本推送 `v0.1.2` 标签，否则工作流会再次发布已存在的版本而失败。后续发布先提升 `packages/omp/package.json` 的版本，再推送与之一致的标签，由工作流自动发布。详见 [npm trusted publishers](https://docs.npmjs.com/trusted-publishers)。
+
+分发方式和迁移理由见 [omp npm 分发决策](../.agents/notes/implemented/process/2026-12-30-omp-npm-distribution.md)。
 
 ## Agent Notes
 

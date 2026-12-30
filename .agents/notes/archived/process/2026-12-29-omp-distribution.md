@@ -1,6 +1,7 @@
 # Agent Note: 用独立 Git 分支分发 omp 插件
 
 Status: implemented
+Archived: 2026-12-30
 
 ## 问题
 

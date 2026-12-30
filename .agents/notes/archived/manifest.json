@@ -1,4 +1,6 @@
 {
   "version": 1,
-  "files": {}
+  "files": {
+    "process/2026-12-29-omp-distribution.md": "sha256:649731736a878dc46151b20c6800146c4c0e0b18540aa540edbf6a6ee84ee6c3"
+  }
 }

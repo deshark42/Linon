@@ -4,13 +4,28 @@
 
 ## 安装
 
-安装 [omp](https://github.com/can1357/oh-my-pi) 后，在终端运行以下命令。
+安装 [omp](https://github.com/can1357/oh-my-pi) 后，在终端运行以下命令。Linon 通过 npm 包 `omp-linon` 分发。
 
 ```sh
-omp plugin install github:deshark42/Linon#omp
+omp plugin install omp-linon
+```
+
+需要固定版本时，可以指定版本号：
+
+```sh
+omp plugin install omp-linon@0.1.2
 ```
 
 重启 omp 后，直接开始对话即可。想确认插件已加载，可以在主会话里完整输入 `/ctx-stats` 并按 Enter。这个命令不会出现在自动补全列表中。
+
+### 从 #omp 分支迁移
+
+从 0.1.2 起，Linon 改用 npm 分发，`#omp` 分支不再更新，请不要再从该分支安装。如果你此前从该分支安装过，先卸载旧插件，再安装 npm 版本，然后重启 omp。
+
+```sh
+omp plugin uninstall omp-linon
+omp plugin install omp-linon
+```
 
 ## 日常使用
 

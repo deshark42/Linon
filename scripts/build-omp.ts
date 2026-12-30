@@ -9,26 +9,26 @@ const distDir = resolve(root, 'dist')
 const outDir = resolve(distDir, 'omp')
 const bundleDir = resolve(outDir, 'dist')
 
-const {
-  name,
-  version,
-  description,
-  license,
-  type,
-  private: isPrivate,
-  main,
-} = adapter
+const { name, version, description, license, type, main } = adapter
 
 const distribution = {
   name,
   version,
-  private: isPrivate,
-  license,
   description,
+  keywords: ['omp', 'plugin', 'context', 'compression', 'agent'],
+  license,
   type,
   main: './dist/index.js',
   omp: {
     extensions: ['./dist/index.js'],
+  },
+  repository: {
+    type: 'git',
+    url: 'git+https://github.com/deshark42/Linon.git',
+  },
+  homepage: 'https://github.com/deshark42/Linon#readme',
+  bugs: {
+    url: 'https://github.com/deshark42/Linon/issues',
   },
 }
 
@@ -58,4 +58,5 @@ await writeFile(
   resolve(outDir, 'package.json'),
   `${JSON.stringify(distribution, null, 2)}\n`,
 )
+await copyFile(resolve(root, 'README.md'), resolve(outDir, 'README.md'))
 await copyFile(resolve(root, 'LICENSE'), resolve(outDir, 'LICENSE'))

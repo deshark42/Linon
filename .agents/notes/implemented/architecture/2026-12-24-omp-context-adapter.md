@@ -10,7 +10,7 @@ omp 保存的会话记录、界面显示的内容和模型收到的消息并不�
 
 [二叉摘要树](2026-12-22-binary-summary-tree.md)定义通用的节点和工具语义。[按 Step 压缩长会话](2026-12-25-step-based-context-compression.md)取代了按事件注入前缀和改写原生回复的规则。此处保留 omp 19.8.12 的来源判断、分支隔离、存储和原生压缩边界。自动管理覆盖[各 Agent 的独立会话](2026-12-26-agent-session-isolation.md)，手动命令和用量显示仅适用于终端 TUI 主会话。
 
-`packages/omp` 以 `omp-linon` 注册扩展。它负责把 omp 原生消息转换成核心可处理的记录，并在 `packages/omp/src/prompts.ts` 中维护终端命令反馈。[独立分发分支](../process/2026-12-29-omp-distribution.md)将共享核心与适配层打包，运行时由 omp 提供宿主模块。
+`packages/omp` 以 `omp-linon` 注册扩展。它负责把 omp 原生消息转换成核心可处理的记录，并在 `packages/omp/src/prompts.ts` 中维护终端命令反馈。[按版本发布的 npm 分发](../process/2026-12-30-omp-npm-distribution.md)将共享核心与适配层打包成单个包，运行时由 omp 提供宿主模块。
 
 ### 关闭 omp 原生压缩
 
