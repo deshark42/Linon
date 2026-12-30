@@ -90,6 +90,7 @@ function tool(snapshot: QuerySnapshot): DecompressDefinition {
   const host: ToolHost = {
     snapshot: async () => snapshot,
     compress: async () => ({ error: "unused" }),
+    requestRebuild: async () => ({ queued: true }),
   };
   const tools = new Map<string, unknown>();
   const pi = {

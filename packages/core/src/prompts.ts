@@ -22,7 +22,7 @@ export const prompts = {
     'Use `ctx_note` regularly to summarize related steps together. Choose natural boundaries in the conversation. Do not wait until your context is nearly full to start summarizing.',
     'The harness saves summaries in order from `s0`, holding later ones until you fill any gaps. Adjacent summaries can be merged into higher-level summaries. Resolve pending merges as they become available.',
     'When context is rebuilt, each summary may replace everything it covers. Preserve the details, nuances and connections you are likely to need later. Write each summary so that you can continue the conversation naturally without having to retrieve the original messages.',
-    'Saving summaries alone does not free up context. Use `ctx_rebuild` to apply them. Unsummarized steps remain in full after a rebuild.',
+    'Saving summaries alone does not free up context. Resolve pending merges, then use `ctx_rebuild` to apply summaries. Unsummarized steps remain in full after a rebuild.',
     Math.ceil(threshold) < Math.ceil(forceThreshold)
       ? `At ${tokenCount(Math.ceil(threshold))}, the harness will remind you to rebuild your context. ${rebuildAtNextPause} ${rebuildDeadline(forceThreshold)}`
       : rebuildDeadline(forceThreshold),
@@ -64,7 +64,7 @@ export const prompts = {
   search: 'Search messages and lower-level summaries hidden by the summaries in your current context. Returns excerpts, newest first, with their sources and IDs for `ctx_zoom`.',
   searchHit: (id: string, source: string, excerpt: string): string => `${id} [${source}]: ${excerpt}`,
   status: 'Check context usage, the next unsummarized step, pending summaries and upcoming merges.',
-  rebuild: 'Request a context rebuild using saved summaries. You can call this at any time, including alongside `ctx_note`. The harness waits for all tools in this response to finish before rebuilding.',
+  rebuild: 'Request a context rebuild using saved summaries. Fails if any pending merges remain or another tool in the same response fails; resolve merges with `ctx_note` first. The harness waits for all tools in this response to finish before checking pending merges and rebuilding.',
   rebuildRequested: 'Done.',
   rebuildRetry: 'The harness could not rebuild context. You can retry with `ctx_rebuild`.',
   projectionFailed: 'The harness could not apply the saved context view to this request. Check the visible history before continuing.',
@@ -163,6 +163,18 @@ export const prompts = {
     formalDelete: (id: string): string => `Cannot delete ${id}. Only pending summaries can be discarded.`,
     invalidRevision: 'Provide a saved summary ID or the exact step range of a pending summary.',
     pendingPersist: (range: string, detail: string): string => `Could not store the change to ${range}. ${detail}`,
+    pendingMerges: (pairs: readonly (readonly [string, string, string])[]): string => [
+      'Resolve all pending merges before calling `ctx_rebuild`.',
+      '',
+      'Pending merges:',
+      ...pairs.map(([left, right]) => `${left}, ${right}`),
+    ].join('\n'),
+    otherToolFailures: (tools: readonly string[]): string => [
+      'Cannot rebuild context while another tool call in this response failed.',
+      '',
+      'Failed tool calls:',
+      ...tools,
+    ].join('\n'),
     outsideBranch: 'The requested history is unavailable.',
     emptyGap: 'No messages in this gap.',
   },

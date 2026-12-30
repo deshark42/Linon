@@ -1275,7 +1275,7 @@ describe("omp extension", () => {
   );
 
   test(
-    "rebuilds after a mixed response that saves a note and requests a rebuild",
+    "fails rebuild in a mixed response with a failed note and rebuilds on retry",
     async () => {
       await withEnv({ OMP_CONTEXT_EXTRA_ORIGINAL_TOKENS: "0" }, async () => {
         const scratch = join(homedir(), "tmp", "memory");
@@ -1306,7 +1306,9 @@ describe("omp extension", () => {
               ],
             },
             reply("gamma done"),
+            calls({ name: "ctx_rebuild", arguments: {} }),
             reply("delta done"),
+            reply("epsilon done"),
           ],
           { dir },
         );
@@ -1314,8 +1316,6 @@ describe("omp extension", () => {
 
         await session.prompt("alpha");
         await session.prompt("beta");
-        // The mixed response's ordinary tool and note finish before the queued
-        // rebuild, which is projected into the continuation request.
         expect(server.requestCount).toBe(3);
         expect(rebuiltNotices(server, 1)).toEqual([]);
         expect(reminderTexts(server, 1)).toEqual([]);
@@ -1325,43 +1325,46 @@ describe("omp extension", () => {
         expect(messageText(invalid)).not.toContain("Context error:");
         const note = findResult(session, "ctx_note", (result) => result.isError !== true);
         expect(details(note).node).toBe("n0");
-        const queued = findResult(session, "ctx_rebuild");
-        expect(queued.isError).not.toBe(true);
+        const failed = findResult(session, "ctx_rebuild");
+        expect(failed.isError).toBe(true);
+        expect(messageText(failed)).toBe(prompts.errors.otherToolFailures(["ctx_note"]));
+        expect(details(failed).error).toBe(prompts.errors.otherToolFailures(["ctx_note"]));
+        expect(rebuiltNotices(server, 2)).toEqual([]);
+        expect(serializedBody(server, 2)).toContain("reply zero");
+        expect(serializedBody(server, 2)).toContain("MIXED_READ_MARK");
+
+        await session.prompt("gamma");
+        expect(server.requestCount).toBe(5);
+        const queued = findResult(session, "ctx_rebuild", (result) => result.isError !== true);
         expect(messageText(queued)).toBe(prompts.rebuildRequested);
         expect(details(queued).rebuild).toBe("queued");
 
-        const rebuilt = serializedBody(server, 2);
+        const rebuilt = serializedBody(server, 4);
         expect(rebuilt).not.toContain("reply zero");
         expect(rebuilt).toContain("reply one");
         expect(rebuilt).toContain("MIXED_READ_MARK");
         expect(rebuilt).toContain("[n0 | s0]\\n\\nleaf zero");
         expect(count(rebuilt, "[n0 | s0]")).toBe(1);
-        expect(markerIds(server, 2)).toEqual([1]);
-        const notice = rebuiltNotices(server, 2);
+        expect(markerIds(server, 4)).toContain(1);
+        expect(markerIds(server, 4)).not.toContain(0);
+        const notice = rebuiltNotices(server, 4);
         expect(notice).toHaveLength(1);
         const rebuiltNotice = prompts.rebuildNotice(
           prompts.fileOperation(1, "read", "read the mixed marker", ["mixed.txt"]),
         );
         expect(notice[0]!.text).toBe(rebuiltNotice);
-        const lastMarker = stepMarkers(server, 2).at(-1);
+        const lastMarker = stepMarkers(server, 4).at(-1);
         expect(lastMarker).toBeDefined();
         expect(notice[0]!.position).toBe(lastMarker!.position + 1);
-        expect(reminderTexts(server, 2)).toEqual([]);
+        expect(reminderTexts(server, 4)).toEqual([]);
 
-        await session.prompt("gamma");
-        expect(server.requestCount).toBe(4);
-        const reused = rebuiltNotices(server, 3);
+        await session.prompt("delta");
+        expect(server.requestCount).toBe(6);
+        const reused = rebuiltNotices(server, 5);
         expect(reused).toHaveLength(1);
         expect(reused[0]!.text).toBe(rebuiltNotice);
         expect(reused[0]!.position).toBe(notice[0]!.position);
-        expectAppendOnly(server, 2, 3);
-
-        await session.prompt("delta");
-        expect(server.requestCount).toBe(5);
-        const next = rebuiltNotices(server, 4);
-        expect(next).toHaveLength(1);
-        expect(next[0]!.position).toBe(notice[0]!.position);
-        expectAppendOnly(server, 3, 4);
+        expectAppendOnly(server, 4, 5);
       });
     },
     30_000,
@@ -1572,6 +1575,171 @@ describe("omp extension", () => {
 
 describe("omp extension agent rebuilds", () => {
   test(
+    "fails ctx_rebuild while pending merges remain and rebuilds after merging",
+    async () => {
+      await withEnv({ OMP_CONTEXT_EXTRA_ORIGINAL_TOKENS: "0" }, async () => {
+        const { session, server } = await startHarness([
+          reply("ALPHA_RAW", { input: 100, output: 700 }),
+          reply("BRAVO_RAW", { input: 100, output: 700 }),
+          calls(
+            { name: "ctx_note", arguments: { source: "s0", summary: "leaf zero" } },
+            { name: "ctx_note", arguments: { source: "s1", summary: "leaf one" } },
+            { name: "ctx_rebuild", arguments: {} },
+          ),
+          reply("AFTER_SUMMARIES"),
+          calls({ name: "ctx_rebuild", arguments: {} }),
+          reply("AFTER_REJECTED"),
+          calls(
+            { name: "ctx_note", arguments: { source: ["n0", "n1"], summary: "merged zero-one" } },
+            { name: "ctx_rebuild", arguments: {} },
+          ),
+          reply("AFTER_MERGE"),
+        ]);
+
+        await session.prompt("alpha");
+        await session.prompt("bravo");
+        await session.prompt("gamma");
+        expect(server.requestCount).toBe(4);
+        const pendingPairs: [string, string, string][] = [["n0", "n1", "n0-1"]];
+        const first = findResult(session, "ctx_rebuild");
+        expect(first.isError).toBe(true);
+        expect(messageText(first)).toBe(prompts.errors.pendingMerges(pendingPairs));
+        expect(rebuiltNotices(server, 3)).toEqual([]);
+        expect(serializedBody(server, 3)).toContain("ALPHA_RAW");
+        expect(serializedBody(server, 3)).toContain("BRAVO_RAW");
+
+        await session.prompt("delta");
+        expect(server.requestCount).toBe(6);
+        const second = findResult(session, "ctx_rebuild");
+        expect(second.isError).toBe(true);
+        expect(messageText(second)).toBe(prompts.errors.pendingMerges(pendingPairs));
+        expect(rebuiltNotices(server, 5)).toEqual([]);
+        expect(serializedBody(server, 5)).toContain("ALPHA_RAW");
+        expect(serializedBody(server, 5)).toContain("BRAVO_RAW");
+
+        await session.prompt("epsilon");
+        expect(server.requestCount).toBe(8);
+        const third = findResult(session, "ctx_rebuild");
+        expect(third.isError).not.toBe(true);
+        expect(messageText(third)).toBe(prompts.rebuildRequested);
+        expect(details(third).rebuild).toBe("queued");
+        const rebuilt = serializedBody(server, 7);
+        expect(rebuilt).toContain("[n0 | s0]\\n\\nleaf zero");
+        expect(rebuilt).toContain("[n1 | s1]\\n\\nleaf one");
+        expect(rebuilt).not.toContain("ALPHA_RAW");
+        expect(rebuilt).not.toContain("BRAVO_RAW");
+        expect(rebuiltNotices(server, 7)).toHaveLength(1);
+      });
+    },
+    30_000,
+  );
+
+  test(
+    "fails ctx_rebuild when another parallel tool fails",
+    async () => {
+      await withEnv({ OMP_CONTEXT_EXTRA_ORIGINAL_TOKENS: "0" }, async () => {
+        const longSummary = "overflow ".repeat(400).trim();
+        const { session, server } = await startHarness(
+          [
+            reply("ALPHA_RAW"),
+            calls(
+              { name: "ctx_note", arguments: { source: "s0", summary: longSummary } },
+              { name: "ctx_rebuild", arguments: {} },
+            ),
+            reply("AFTER_FAILED_REBUILD"),
+            reply("AFTER_SECOND"),
+          ],
+          { mode: "tui", ui: recordingUi([]) },
+        );
+
+        await session.prompt("alpha");
+        await session.prompt("bravo");
+        expect(server.requestCount).toBe(3);
+        const note = findResult(session, "ctx_note");
+        expect(note.isError).toBe(true);
+        const rebuild = findResult(session, "ctx_rebuild");
+        expect(rebuild.isError).toBe(true);
+        expect(messageText(rebuild)).toBe(prompts.errors.otherToolFailures(["ctx_note"]));
+        expect(details(rebuild).error).toBe(prompts.errors.otherToolFailures(["ctx_note"]));
+        expect(rebuiltNotices(server, 2)).toEqual([]);
+        expect(serializedBody(server, 2)).toContain("ALPHA_RAW");
+      });
+    },
+    30_000,
+  );
+
+  test(
+    "fails ctx_rebuild when a non-context parallel tool fails",
+    async () => {
+      await withEnv({ OMP_CONTEXT_EXTRA_ORIGINAL_TOKENS: "0" }, async () => {
+        const { session, server } = await startHarness(
+          [
+            reply("ALPHA_RAW"),
+            calls(
+              {
+                name: "read",
+                arguments: { path: "missing.txt", i: "read a missing file" },
+              },
+              { name: "ctx_rebuild", arguments: {} },
+            ),
+            reply("AFTER_FAILED_REBUILD"),
+            reply("AFTER_SECOND"),
+          ],
+          { mode: "tui", ui: recordingUi([]) },
+        );
+
+        await session.prompt("alpha");
+        await session.prompt("bravo");
+        expect(server.requestCount).toBe(3);
+        const read = findResult(session, "read");
+        expect(read.isError).toBe(true);
+        const rebuild = findResult(session, "ctx_rebuild");
+        expect(rebuild.isError).toBe(true);
+        expect(messageText(rebuild)).toBe(prompts.errors.otherToolFailures(["read"]));
+        expect(rebuiltNotices(server, 2)).toEqual([]);
+        expect(serializedBody(server, 2)).toContain("ALPHA_RAW");
+      });
+    },
+    30_000,
+  );
+
+  test(
+    "rebuilds when a non-context parallel tool succeeds",
+    async () => {
+      await withEnv({ OMP_CONTEXT_EXTRA_ORIGINAL_TOKENS: "0" }, async () => {
+        const { session, server, dir } = await startHarness(
+          [
+            reply("ALPHA_RAW"),
+            calls(
+              {
+                name: "read",
+                arguments: { path: "present.txt", i: "read a present file" },
+              },
+              { name: "ctx_rebuild", arguments: {} },
+            ),
+            reply("AFTER_SUCCESSFUL_REBUILD"),
+            reply("AFTER_SECOND"),
+          ],
+          { mode: "tui", ui: recordingUi([]) },
+        );
+        writeFileSync(join(dir, "present.txt"), "PRESENT_MARK");
+
+        await session.prompt("alpha");
+        await session.prompt("bravo");
+        expect(server.requestCount).toBe(3);
+        const read = findResult(session, "read");
+        expect(read.isError).not.toBe(true);
+        const rebuild = findResult(session, "ctx_rebuild");
+        expect(rebuild.isError).not.toBe(true);
+        expect(messageText(rebuild)).toBe(prompts.rebuildRequested);
+        expect(details(rebuild).rebuild).toBe("queued");
+        expect(rebuiltNotices(server, 2)).toHaveLength(1);
+      });
+    },
+    30_000,
+  );
+
+  test(
     "coalesces duplicate rebuild requests and rebuilds again on a later request",
     async () => {
       const { session, server } = await startHarness([
@@ -1754,6 +1922,10 @@ describe("omp extension agent rebuilds", () => {
           calls(
             { name: "ctx_revise", arguments: { target: "n0", summary: "leaf v2" } },
             { name: "ctx_note", arguments: { source: "s1-2", summary: "later leaf" } },
+            {
+              name: "ctx_note",
+              arguments: { source: ["n0", "n1"], summary: "merged v2 and later" },
+            },
             { name: "ctx_zoom", arguments: { target: "s0" } },
             { name: "ctx_status", arguments: {} },
             { name: "ctx_rebuild", arguments: {} },
@@ -1770,7 +1942,12 @@ describe("omp extension agent rebuilds", () => {
         await session.prompt("gamma");
         expect(server.requestCount).toBe(5);
         expect(details(findResult(session, "ctx_revise")).node).toBe("n0");
-        expect(details(findResult(session, "ctx_note")).node).toBe("n1");
+        expect(
+          toolResults(session)
+            .filter((result) => result.toolName === "ctx_note")
+            .slice(-2)
+            .map((result) => details(result).node),
+        ).toEqual(["n1", "n0-1"]);
         expect(messageText(findResult(session, "ctx_zoom"))).toContain("ALPHA_RAW");
         expect(messageText(findResult(session, "ctx_zoom"))).not.toContain("leaf v2");
         const status = messageText(findResult(session, "ctx_status"));

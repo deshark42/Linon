@@ -18,11 +18,11 @@
     },
     "packages/core": {
       "name": "@linon/core",
-      "version": "0.1.0",
+      "version": "0.1.1",
     },
     "packages/omp": {
       "name": "omp-linon",
-      "version": "0.1.0",
+      "version": "0.1.1",
       "dependencies": {
         "@linon/core": "workspace:*",
         "@oh-my-pi/pi-agent-core": "19.8.12",

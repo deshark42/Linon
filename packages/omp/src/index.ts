@@ -6,6 +6,7 @@ import { isSideRequestStart } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { outputFitHeadway } from "@oh-my-pi/pi-catalog/compat/output-limits";
 import {
   compressBatch,
+  pendingMerges,
   restore,
   type Change,
   type CompressResult,
@@ -31,7 +32,7 @@ import { ompPrompts } from "./prompts.ts";
 import { createRetentionMeter } from "./retention.ts";
 import { NativeCompactionPolicy, nativeCompactionCommand, readViewConfig } from "./settings.ts";
 import { registerStats } from "./stats.ts";
-import { registerTools, type QuerySnapshot, type ToolHost } from "./tools.ts";
+import { registerTools, type QuerySnapshot, type RebuildResult, type ToolHost } from "./tools.ts";
 
 /**
  * A host can bind these hooks without admitting any extension-contributed
@@ -67,16 +68,23 @@ interface BatchCall {
 
 class PendingResponse {
   readonly calls = new Set<string>();
+  readonly allCalls = new Set<string>();
+  readonly names = new Map<string, string>();
+  readonly failed = new Map<string, string>();
   readonly anchorCalls = new Set<string>();
   readonly compressOrder: string[] = [];
   readonly entered = new Map<string, CompressArguments>();
+  readonly rebuilds = new Set<string>();
   readonly ended = new Set<string>();
+  readonly work = Promise.withResolvers<{ error: unknown } | undefined>();
+  readonly #waiters: (() => void)[] = [];
   snapshot?: Promise<QuerySnapshot>;
   batch?: Promise<Map<string, CompressResult>>;
   resolveBatch?: (results: Map<string, CompressResult>) => void;
   rejectBatch?: (error: unknown) => void;
   started = false;
   wanted = false;
+  cancelled = false;
 
   constructor(
     readonly generation: number,
@@ -85,7 +93,40 @@ class PendingResponse {
   ) {}
 
   get complete(): boolean {
-    return this.calls.size > 0 && [...this.calls].every((id) => this.ended.has(id));
+    return this.allCalls.size > 0 && [...this.allCalls].every((id) => this.ended.has(id));
+  }
+
+  notify(): void {
+    for (const resolve of this.#waiters.splice(0)) resolve();
+  }
+
+  cancel(): void {
+    this.cancelled = true;
+    this.notify();
+  }
+
+  #peers(callId: string): string[] {
+    return [...this.allCalls].filter(
+      (id) => id !== callId && this.names.get(id) !== "ctx_rebuild",
+    );
+  }
+
+  async waitForOtherCalls(callId: string): Promise<void> {
+    while (!this.cancelled) {
+      if (this.#peers(callId).every((id) => this.ended.has(id))) return;
+      const { promise, resolve } = Promise.withResolvers<void>();
+      this.#waiters.push(resolve);
+      await promise;
+    }
+  }
+
+  failedPeers(callId: string): string[] {
+    const failed = new Set<string>();
+    for (const id of this.#peers(callId)) {
+      const name = this.failed.get(id);
+      if (name !== undefined) failed.add(name);
+    }
+    return [...failed];
   }
 }
 
@@ -357,8 +398,38 @@ class ContextRuntime implements ToolHost {
     return results.get(callId) ?? { error: prompts.errors.outsideBranch };
   }
 
+  async requestRebuild(callId: string, ctx: ExtensionContext): Promise<RebuildResult> {
+    const response = this.#response(callId, ctx);
+    if (response.generation !== this.#generation) {
+      return { error: prompts.errors.outsideBranch };
+    }
+    response.allCalls.add(callId);
+    response.names.set(callId, "ctx_rebuild");
+    response.rebuilds.add(callId);
+    this.#maybeStart(response);
+    const outcome = await response.work.promise;
+    if (outcome !== undefined && "error" in outcome) throw outcome.error;
+    if (response.generation !== this.#generation) {
+      return { error: prompts.errors.outsideBranch };
+    }
+    await response.waitForOtherCalls(callId);
+    if (response.cancelled || response.generation !== this.#generation) {
+      return { error: prompts.errors.outsideBranch };
+    }
+    const failures = response.failedPeers(callId);
+    if (failures.length > 0) {
+      return { error: prompts.errors.otherToolFailures(failures) };
+    }
+    const anchor = this.#anchor(response);
+    const ops = this.#load(response.ctx, anchor.events);
+    const state = restore(anchor.events, ops);
+    this.#applyView(state, this.#viewFor());
+    const pending = pendingMerges(state);
+    return pending.length > 0 ? { pending } : { queued: true };
+  }
+
   onToolCall(callId: string, toolName: string, parentCallId: string | undefined, ctx: ExtensionContext): void {
-    if (CONTEXT_TOOLS[toolName] !== true) return;
+    const contextTool = CONTEXT_TOOLS[toolName] === true;
     let response = parentCallId === undefined ? this.#current : this.#byParent.get(parentCallId);
     // A started response already froze its call list. A late announcement gets
     // its own batch instead of being dropped; this also keeps a response's
@@ -368,21 +439,36 @@ class ContextRuntime implements ToolHost {
       if (parentCallId === undefined) this.#current = response;
       else this.#byParent.set(parentCallId, response);
     }
-    response.calls.add(callId);
-    response.anchorCalls.add(callId);
-    if (parentCallId !== undefined) response.anchorCalls.add(parentCallId);
-    if (toolName === "ctx_note" || toolName === "ctx_revise") response.compressOrder.push(callId);
+    response.allCalls.add(callId);
+    response.names.set(callId, toolName);
+    response.notify();
+    if (contextTool) {
+      response.calls.add(callId);
+      response.anchorCalls.add(callId);
+      if (parentCallId !== undefined) response.anchorCalls.add(parentCallId);
+      if (toolName === "ctx_note" || toolName === "ctx_revise") response.compressOrder.push(callId);
+    }
     this.#byCall.set(callId, response);
   }
 
-  onToolEnd(callId: string): void {
+  onToolEnd(callId: string, toolName: string, isError: boolean): void {
     const response = this.#byCall.get(callId);
     if (response === undefined) return;
+    if (isError) response.failed.set(callId, toolName);
     response.ended.add(callId);
+    response.notify();
     this.#maybeStart(response);
     if (!response.complete) return;
     this.#release(response);
-    for (const id of response.calls) this.#byCall.delete(id);
+    for (const id of response.allCalls) {
+      if (this.#byCall.get(id) === response) this.#byCall.delete(id);
+    }
+    if (
+      response.parentCallId !== undefined &&
+      this.#byParent.get(response.parentCallId) === response
+    ) {
+      this.#byParent.delete(response.parentCallId);
+    }
     if (this.#current === response) this.#current = undefined;
   }
 
@@ -548,7 +634,9 @@ class ContextRuntime implements ToolHost {
     ]);
     if (this.#current !== undefined) responses.add(this.#current);
     for (const response of responses) {
+      response.cancel();
       response.resolveBatch?.(new Map());
+      response.work.resolve(undefined);
       this.#release(response);
     }
   }
@@ -833,16 +921,6 @@ class ContextRuntime implements ToolHost {
       this.#pendingBatches.add(response);
       const settle = (): void => {
         this.#pendingBatches.delete(response);
-        if (response.parentCallId !== undefined) {
-          if (this.#byParent.get(response.parentCallId) === response) {
-            this.#byParent.delete(response.parentCallId);
-          }
-        }
-        for (const id of response.calls) {
-          if (this.#byCall.get(id) === response) this.#byCall.delete(id);
-        }
-        this.#release(response);
-        if (this.#current === response) this.#current = undefined;
       };
       response.resolveBatch = (results) => {
         settle();
@@ -858,9 +936,10 @@ class ContextRuntime implements ToolHost {
   }
 
   #maybeStart(response: PendingResponse): void {
-    if (response.started || !response.wanted) return;
+    if (response.started) return;
     if (response.generation !== this.#generation) {
       response.resolveBatch?.(new Map());
+      response.work.resolve(undefined);
       return;
     }
     // A response's context-tool calls are announced before dispatch, then
@@ -869,7 +948,17 @@ class ContextRuntime implements ToolHost {
     // invalid, skipped). A call that entered cannot emit tool_execution_end
     // until this batch returns, so entering is its readiness signal.
     for (const id of response.calls) {
-      if (!response.entered.has(id) && !response.ended.has(id)) return;
+      if (
+        !response.entered.has(id) &&
+        !response.rebuilds.has(id) &&
+        !response.ended.has(id)
+      ) {
+        return;
+      }
+    }
+    if (!response.wanted) {
+      response.work.resolve(undefined);
+      return;
     }
     this.#startBatch(response);
   }
@@ -877,6 +966,7 @@ class ContextRuntime implements ToolHost {
   #startBatch(response: PendingResponse): void {
     if (response.generation !== this.#generation) {
       response.resolveBatch?.(new Map());
+      response.work.resolve(undefined);
       return;
     }
     response.started = true;
@@ -893,11 +983,18 @@ class ContextRuntime implements ToolHost {
     }
     if (calls.length === 0) {
       response.resolveBatch?.(new Map());
+      response.work.resolve(undefined);
       return;
     }
     void this.#runCompress(response, calls).then(
-      (results) => response.resolveBatch?.(results),
-      (error) => response.rejectBatch?.(error),
+      (results) => {
+        response.resolveBatch?.(results);
+        response.work.resolve(undefined);
+      },
+      (error) => {
+        response.rejectBatch?.(error);
+        response.work.resolve({ error });
+      },
     );
   }
 
@@ -1080,7 +1177,7 @@ export default function memoryContextExtension(pi: ExtensionAPI): void {
   });
 
   pi.on("tool_execution_end", (event) => {
-    runtime.onToolEnd(event.toolCallId);
+    runtime.onToolEnd(event.toolCallId, event.toolName, event.isError === true);
   });
 
   pi.on("before_agent_start", (event, ctx) => {

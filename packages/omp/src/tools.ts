@@ -21,6 +21,11 @@ export interface QuerySnapshot {
   state: State;
 }
 
+export type RebuildResult =
+  | { queued: true }
+  | { pending: [string, string, string][] }
+  | { error: string };
+
 export interface ToolHost {
   snapshot(callId: string, ctx: ExtensionContext): Promise<QuerySnapshot>;
   compress(
@@ -31,6 +36,7 @@ export interface ToolHost {
     signal: AbortSignal | undefined,
     ctx: ExtensionContext,
   ): Promise<CompressResult>;
+  requestRebuild(callId: string, ctx: ExtensionContext): Promise<RebuildResult>;
 }
 
 type ToolResult = AgentToolResult<unknown>;
@@ -216,8 +222,20 @@ export function registerTools(pi: ExtensionAPI, host: ToolHost): void {
     loadMode: "essential",
     approval: "write",
     parameters: rebuildParameters,
-    async execute() {
-      return textResult(prompts.rebuildRequested, { rebuild: "queued" });
+    async execute(toolCallId, _params, _signal, _onUpdate, ctx) {
+      try {
+        const result = await host.requestRebuild(toolCallId, ctx);
+        if ("error" in result) {
+          return textResult(result.error, { error: result.error }, true);
+        }
+        if ("pending" in result) {
+          const text = prompts.errors.pendingMerges(result.pending);
+          return textResult(text, { error: text, pending: result.pending }, true);
+        }
+        return textResult(prompts.rebuildRequested, { rebuild: "queued" });
+      } catch (error) {
+        return failure(error);
+      }
     },
   });
 
