@@ -98,7 +98,6 @@ export const prompts = {
   tokenUnit: 'tokens',
   visibleSummariesLabel: 'Visible summaries:',
   nextStepLabel: 'Next unsummarized step:',
-  nextLeafLabel: 'Next leaf:',
   predictedLabel: (nextLeaf: number): string => `After saving n${nextLeaf}:`,
   pendingSummariesLabel: 'Pending summaries:',
   pendingLabel: 'Pending merges:',

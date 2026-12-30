@@ -819,7 +819,7 @@ describe("pending persistence and interruption", () => {
 });
 
 describe("pending visibility", () => {
-  test("lists pending ranges after the next leaf without advancing coverage", () => {
+  test("lists pending ranges below the header without advancing coverage", () => {
     const session = fresh();
     const staged = run(session, rid(30), [
       note("a", 13, 20, "secret pending body"),
@@ -829,7 +829,6 @@ describe("pending visibility", () => {
       `${prompts.contextLabel} 0 ${prompts.tokenUnit}`,
       `${prompts.visibleSummariesLabel} 0`,
       `${prompts.nextStepLabel} s0`,
-      `${prompts.nextLeafLabel} n0`,
       "",
       prompts.pendingSummariesLabel,
       "s13-20",
@@ -847,8 +846,9 @@ describe("pending visibility", () => {
       pendingOp(21, 25, "pending b", rid(26)),
     ]);
     const output = status(state);
-    expect(output).toContain(`${prompts.nextLeafLabel} n2`);
-    expect(output).toContain(`${prompts.pendingSummariesLabel}\ns13-20\ns21-25`);
+    expect(output).toContain(
+      `${prompts.nextStepLabel} s10\n\n${prompts.pendingSummariesLabel}\ns13-20\ns21-25`,
+    );
     expect(output.indexOf(prompts.pendingSummariesLabel)).toBeLessThan(
       output.indexOf(prompts.pendingLabel),
     );

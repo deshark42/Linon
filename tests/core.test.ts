@@ -2176,7 +2176,7 @@ describe("renderSummary and status", () => {
     expect(renderSummary(parentNode)).toBe("[n0-1 | s0-9]\n\nparent body");
   });
 
-  test("reports usage, display budget and the next compression position", () => {
+  test("reports usage, visible summaries and the next unsummarized step", () => {
     const events = timeline(30, index => (index === 29 ? 142356 : undefined));
     const ops: Operation[] = [];
     leaf(ops, "n0", 0, 4, rid(5));
@@ -2190,7 +2190,6 @@ describe("renderSummary and status", () => {
       `${prompts.contextLabel} 142,356 ${prompts.tokenUnit}`,
       `${prompts.visibleSummariesLabel} 2`,
       `${prompts.nextStepLabel} s15`,
-      `${prompts.nextLeafLabel} n3`,
       "",
       prompts.predictedLabel(3),
       prompts.merge("n2", "n3"),
@@ -2207,7 +2206,6 @@ describe("renderSummary and status", () => {
       `${prompts.contextLabel} 5 ${prompts.tokenUnit}`,
       `${prompts.visibleSummariesLabel} 0`,
       `${prompts.nextStepLabel} s0`,
-      `${prompts.nextLeafLabel} n0`,
     ].join("\n"));
 
     const periodic = status(state, "periodic");
@@ -2226,7 +2224,6 @@ describe("renderSummary and status", () => {
           `${prompts.contextLabel} 160,000 ${prompts.tokenUnit}`,
           `${prompts.visibleSummariesLabel} 0`,
           `${prompts.nextStepLabel} s0`,
-          `${prompts.nextLeafLabel} n0`,
         ].join("\n") +
         `\n\n${prompts.rebuildHint(2, 192_000)}\n</context-reminder>`,
     );
@@ -2234,7 +2231,7 @@ describe("renderSummary and status", () => {
     expect(reminder).not.toContain(prompts.rebuildHint(1, 192_000));
   });
 
-  test("separates remaining merges from the next leaf's preview", () => {
+  test("separates pending merges from the after-saving preview", () => {
     const events = timeline(30);
     const ops: Operation[] = [];
     for (let index = 0; index < 5; index += 1) {
@@ -2249,7 +2246,6 @@ describe("renderSummary and status", () => {
       `${prompts.contextLabel} 0 ${prompts.tokenUnit}`,
       `${prompts.visibleSummariesLabel} 0`,
       `${prompts.nextStepLabel} s25`,
-      `${prompts.nextLeafLabel} n5`,
       "",
       prompts.pendingLabel,
       first,

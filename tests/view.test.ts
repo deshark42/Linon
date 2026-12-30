@@ -1210,10 +1210,16 @@ describe('prepareView', () => {
     const at25 = run([], timeline(25, { 24: 1_000 }), at24.view, { now: 2_000 });
     expect(reminderSteps(at25.view)).toEqual([24]);
     const text = reminderTexts(at25.view)[0]!;
-    expect(text).toContain(prompts.hint);
+    expect(text).toBe([
+      '<context-reminder>',
+      `${prompts.contextLabel} 0 ${prompts.tokenUnit}`,
+      `${prompts.visibleSummariesLabel} 0`,
+      `${prompts.nextStepLabel} s25`,
+      '',
+      prompts.hint,
+      '</context-reminder>',
+    ].join('\n'));
     expect(text).not.toContain('`ctx_rebuild`');
-    expect(text.startsWith('<context-reminder>\n')).toBe(true);
-    expect(text.endsWith(`\n\n${prompts.hint}\n</context-reminder>`)).toBe(true);
     expect(at25.view.reminders[0]!.atGapEnd).toBeUndefined();
     const at50 = run([], timeline(50, { 49: 1_000 }), at25.view, { now: 3_000 });
     expect(reminderSteps(at50.view)).toEqual([24, 49]);
@@ -1309,7 +1315,7 @@ describe('prepareView', () => {
     expect(view.stage).toBe(1);
     const text = reminderTexts(view)[0]!;
     expect(text).toContain(
-      `${prompts.nextLeafLabel} n0\n\n${prompts.pendingSummariesLabel}\ns13-20\ns21-25`,
+      `${prompts.nextStepLabel} s0\n\n${prompts.pendingSummariesLabel}\ns13-20\ns21-25`,
     );
     expect(text).toContain('Context: 96,000 tokens');
     expect(text.endsWith(`\n\n${prompts.rebuildHint(1, 115_200)}\n</context-reminder>`)).toBe(
@@ -1323,9 +1329,8 @@ describe('prepareView', () => {
     const { view } = runChanges(ops, timeline(40, { 39: 1_000 }), initial, { now: 1_000 });
     expect(reminderSteps(view)).toEqual([39]);
     const text = reminderTexts(view)[0]!;
-    expect(text).toContain(`${prompts.pendingSummariesLabel}\ns13-20\ns21-25`);
-    expect(text.indexOf(prompts.nextLeafLabel)).toBeLessThan(
-      text.indexOf(prompts.pendingSummariesLabel),
+    expect(text).toContain(
+      `${prompts.nextStepLabel} s0\n\n${prompts.pendingSummariesLabel}\ns13-20\ns21-25`,
     );
     expect(text).not.toContain('pending s13');
     expect(text).toContain(prompts.hint);

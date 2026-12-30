@@ -1177,7 +1177,6 @@ export function status(state: State, reminder?: StatusReminder): string {
     `${prompts.contextLabel} ${formatCount(tokens)} ${prompts.tokenUnit}`,
     `${prompts.visibleSummariesLabel} ${state.visible.length}`,
     `${prompts.nextStepLabel} s${state.nextStep}`,
-    `${prompts.nextLeafLabel} n${state.nextLeaf}`,
   ];
   const pendingStaged = pendingSummaries(state);
   if (pendingStaged.length > 0) {

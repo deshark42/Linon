@@ -67,7 +67,6 @@ Step 范围必须精确匹配一份现存的暂存摘要。范围不匹配、目
 
 ```text
 Next unsummarized step: s6
-Next leaf: n1
 
 Pending summaries:
 s13-20

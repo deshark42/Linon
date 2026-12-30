@@ -649,8 +649,7 @@ describe("omp extension", () => {
 
       const status = findResult(session, "ctx_status");
       const statusText = messageText(status);
-      expect(statusText).toContain(prompts.nextLeafLabel);
-      expect(statusText).toContain("n2");
+      expect(statusText).toContain(`${prompts.nextStepLabel} s4`);
       expect(statusText).not.toContain("<context-reminder>");
       expect(statusText).not.toContain(prompts.hint);
       expect(statusText).not.toContain(prompts.rebuildHint(1, 192_000));
@@ -3817,11 +3816,9 @@ describe("omp extension pending summaries", () => {
       expect(messageText(statuses[0]!)).not.toContain(prompts.pendingSummariesLabel);
       expect(messageText(statuses[0]!)).toContain(`${prompts.nextStepLabel} s0`);
       expect(messageText(statuses[1]!)).toContain(`${prompts.pendingSummariesLabel}\ns1`);
-      expect(messageText(statuses[1]!)).toContain(`${prompts.nextLeafLabel} n0`);
       const finalStatus = messageText(statuses[2]!);
       expect(finalStatus).not.toContain(prompts.pendingSummariesLabel);
       expect(finalStatus).toContain(`${prompts.nextStepLabel} s2`);
-      expect(finalStatus).toContain(`${prompts.nextLeafLabel} n2`);
     },
     30_000,
   );
@@ -4051,7 +4048,7 @@ describe("omp extension pending summaries", () => {
         const status = findResult(session, "ctx_status");
         expect(messageText(status)).toContain(`${prompts.pendingSummariesLabel}\ns1`);
         expect(messageText(status)).not.toContain("s3");
-        expect(messageText(status)).toContain(`${prompts.nextLeafLabel} n0`);
+        expect(messageText(status)).toContain(`${prompts.nextStepLabel} s0`);
 
         const zoom = findResult(session, "ctx_zoom");
         expect(messageText(zoom)).toContain("BRAVO_RAW");
@@ -4148,7 +4145,6 @@ describe("omp extension pending summaries", () => {
       const status = messageText(findResult(session, "ctx_status"));
       expect(status).not.toContain(prompts.pendingSummariesLabel);
       expect(status).toContain(`${prompts.nextStepLabel} s3`);
-      expect(status).toContain(`${prompts.nextLeafLabel} n1`);
     },
     30_000,
   );
