@@ -2738,6 +2738,50 @@ describe("omp extension subagents", () => {
   );
 
   test(
+    "side turns reuse the projected main display",
+    async () => {
+      await withEnv(
+        {
+          OMP_CONTEXT_EXTRA_ORIGINAL_TOKENS: "0",
+          OMP_CONTEXT_THRESHOLD_TOKENS: "1",
+        },
+        async () => {
+          const { session, server } = await startHarness([
+            reply("MAIN_ORIGINAL_MARK", { input: 100, output: 1 }),
+            calls({ name: "ctx_note", arguments: { source: "s0", summary: "MAIN_SUMMARY_MARK" } }),
+            reply("noted", { input: 100, output: 1 }),
+            reply("MAIN_SECOND_MARK", { input: 100, output: 1 }),
+            reply("SIDE_REPLY", { input: 100, output: 1 }),
+            reply("MAIN_THIRD_MARK", { input: 100, output: 1 }),
+          ]);
+
+          await session.prompt("alpha");
+          await session.prompt("note alpha");
+          await session.setModel(scriptedVariantModel(server.url));
+          await session.prompt("bravo");
+          await session.runEphemeralTurn({ promptText: "SIDE_PROMPT_MARK" });
+          await session.prompt("charlie");
+
+          expect(server.requestCount).toBe(6);
+          const side = serializedBody(server, 4);
+          expect(side).toContain("SIDE_PROMPT_MARK");
+          expect(side).toContain("[n0 | s0]\\n\\nMAIN_SUMMARY_MARK");
+          expect(side).not.toContain("MAIN_ORIGINAL_MARK");
+          expect(markerIds(server, 4)).toEqual([1, 2, 3]);
+          expectAppendOnly(server, 3, 4);
+
+          const next = serializedBody(server, 5);
+          expect(next).toContain("[n0 | s0]\\n\\nMAIN_SUMMARY_MARK");
+          expect(next).not.toContain("MAIN_ORIGINAL_MARK");
+          expect(next).not.toContain("SIDE_PROMPT_MARK");
+          expect(markerIds(server, 5)).toEqual([1, 2, 3]);
+        },
+      );
+    },
+    30_000,
+  );
+
+  test(
     "side turns do not advance a subagent's reminders or pressure",
     async () => {
       await withEnv(

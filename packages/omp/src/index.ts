@@ -1094,8 +1094,7 @@ export default function memoryContextExtension(pi: ExtensionAPI): void {
   });
 
   pi.on("context", (event, ctx) => {
-    const sideRequest = event.messages.some((message) => isSideRequestStart(message));
-    if (sideRequest || !runtime.prepare(ctx)) return undefined;
+    if (!runtime.prepare(ctx)) return undefined;
     try {
       const projected = runtime.projection(ctx, event.messages);
       // Persist only after projection succeeds: a failed projection never
