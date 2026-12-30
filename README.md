@@ -1,5 +1,7 @@
 # Linon
 
+*Never lose the thread.*
+
 [![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-red.svg)](LICENSE)
 
 Linon 为 AI Agent 提供**可逆的上下文压缩**，让 Agent 能够在同一段对话中持续工作。
